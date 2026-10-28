@@ -88,7 +88,8 @@ def ConvertTVMFFIAPIToABI
   // clang-format on
   let dependentDialects = ["mlir::arith::ArithDialect",
                            "mlir::cf::ControlFlowDialect",
-                           "mlir::func::FuncDialect", "mlir::scf::SCFDialect",
+                           "trident::dlpack::DLPackDialect", "mlir::func::FuncDialect",
+                           "mlir::gpu::GPUDialect", "mlir::scf::SCFDialect",
                            "trident::tvm_ffi::abi::TVMFFIABIDialect",
                            "trident::tvm_ffi::api::TVMFFIAPIDialect",
                            "trident::tvm_ffi::monad::TVMFFIMonadDialect"];
