@@ -647,7 +647,8 @@ public:
                                                          typeConverter);
     target.addDynamicallyLegalOp<mlir::cf::BranchOp, mlir::cf::CondBranchOp,
                                  mlir::cf::SwitchOp>([&](mlir::Operation *op) {
-      return typeConverter.isLegal(op->getOperands());
+      return mlir::isLegalForBranchOpInterfaceTypeConversionPattern(
+          op, typeConverter);
     });
     target
         .addLegalDialect<mlir::BuiltinDialect, mlir::LLVM::LLVMDialect,
