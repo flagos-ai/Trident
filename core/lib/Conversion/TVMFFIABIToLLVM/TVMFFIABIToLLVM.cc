@@ -643,8 +643,12 @@ public:
         patterns, typeConverter);
     mlir::populateCallOpTypeConversionPattern(patterns, typeConverter);
     mlir::populateReturnOpTypeConversionPattern(patterns, typeConverter);
-    mlir::cf::populateCFStructuralTypeConversionsAndLegality(typeConverter,
-                                                             patterns, target);
+    mlir::populateBranchOpInterfaceTypeConversionPattern(patterns,
+                                                         typeConverter);
+    target.addDynamicallyLegalOp<mlir::cf::BranchOp, mlir::cf::CondBranchOp,
+                                 mlir::cf::SwitchOp>([&](mlir::Operation *op) {
+      return typeConverter.isLegal(op->getOperands());
+    });
     target
         .addLegalDialect<mlir::BuiltinDialect, mlir::LLVM::LLVMDialect,
                          mlir::arith::ArithDialect,
