@@ -32,6 +32,7 @@ from trident.core import (
     register_all_passes,
 )
 from trident.core.dialects import transform, tvm_ffi
+from trident.core.dialects.transform import interpreter as transform_interpreter
 from trident.core.execution_engine import ExecutionEngine
 from trident.ffi import Exception
 from trident.utils.runtime import find_runtime_libraries
@@ -303,7 +304,7 @@ class TridentGraphModule:
                             source_attributes[attr_name]
                         )
 
-                transform.interpreter.copy_symbols_and_merge_into(
+                transform_interpreter.copy_symbols_and_merge_into(
                     combined.operation,
                     sub_mod.operation,
                 )
