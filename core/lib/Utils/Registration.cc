@@ -26,6 +26,7 @@
 #include <mlir/InitAllDialects.h>
 #include <mlir/InitAllExtensions.h>
 #include <mlir/Pass/PassRegistry.h>
+#include <mlir/Target/LLVMIR/Dialect/All.h>
 
 void trident::conversion::registerAllDialects(mlir::DialectRegistry &registry) {
   // Register base dialects before extensions and external interfaces.
