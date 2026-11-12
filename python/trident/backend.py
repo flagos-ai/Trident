@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import gc
 import inspect
 import operator
@@ -89,6 +90,7 @@ class TridentGraphModule:
     ) -> None:
         self._signature: Final[inspect.Signature] = inspect.signature(fn)
         self.fn: Final[Callable[..., Any]] = fn
+        functools.update_wrapper(self, fn, updated=())
         self.dynamic: Final[bool] = dynamic
         self.ctx: Final[ir.Context] = ir.Context()
         register_all_dialects(self.ctx)
@@ -96,9 +98,6 @@ class TridentGraphModule:
         self._sub_modules: list[ir.Module] = []
         self._dispatcher: Root = Root()
         self.executor: Callable[..., Any] = self.compile
-
-    def __name__(self) -> str:
-        return self.fn.__name__
 
     def compile(self, *args: Any, **kwargs: Any) -> Any:
         """Export and import one specialization, then rebuild its dispatcher."""
