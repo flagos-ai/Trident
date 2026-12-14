@@ -47,6 +47,55 @@ def view_reshape(x):
 
 
 class DirectAllocationsTest(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_like_exact_strides(self):
+        inputs = [
+            torch.empty_strided((2, 1, 3), (3, 99, 1), device="cuda"),
+            torch.empty((1, 4, 1, 1), device="cuda", memory_format=torch.channels_last),
+            torch.empty((0, 4, 3), device="cuda").transpose(1, 2),
+        ]
+        self.assertEqual(inputs[0].stride(), (3, 99, 1))
+        self.assertEqual(inputs[1].stride(), (4, 1, 4, 4))
+        self.assertEqual(inputs[2].stride(), (12, 1, 3))
+        for function in (allocate_like, allocate_zeros_like):
+            compiled = trident.jit(function)
+            for x in inputs:
+                with self.subTest(function=function.__name__, strides=x.stride()):
+                    expected = function(x)
+                    for _ in range(3):
+                        actual = compiled(x)
+                        self.assertEqual(actual.shape, expected.shape)
+                        self.assertEqual(actual.stride(), expected.stride())
+                        if function is allocate_zeros_like:
+                            self.assertTrue(torch.equal(actual, expected))
+
+    def test_omitted_defaults_guard_miss(self):
+        def with_defaults(x, bias=None, scale=3):
+            return (x if bias is None else x + bias) * scale
+
+        compiled = trident.jit(with_defaults, dynamic=False)
+        compile_arg_counts = []
+        original_compile = compiled.compile
+
+        def record_compile(*args, **kwargs):
+            compile_arg_counts.append(len(args))
+            return original_compile(*args, **kwargs)
+
+        compiled.compile = record_compile
+        compiled.executor = record_compile
+        for count, size in enumerate((2, 3, 4), start=1):
+            x = torch.arange(size, dtype=torch.float32)
+            self.assertTrue(torch.equal(compiled(x), with_defaults(x)))
+            self.assertEqual(compile_arg_counts, [1] * count)
+        self.assertEqual(len(compiled._sub_modules), 3)
+        x = torch.arange(4, dtype=torch.float32)
+        self.assertTrue(torch.equal(compiled(x), with_defaults(x)))
+        self.assertEqual(len(compiled._sub_modules), 3)
+        self.assertEqual(compile_arg_counts, [1, 1, 1])
+        self.assertTrue(torch.equal(compiled(x, None, 2), with_defaults(x, None, 2)))
+        self.assertEqual(compile_arg_counts, [1, 1, 1, 3])
+        self.assertEqual(len(compiled._sub_modules), 4)
+
     def test_metadata(self):
         functions = [
             allocate_like,
@@ -134,3 +183,39 @@ class DirectAllocationsTest(unittest.TestCase):
                     function(-1)
             result = function(8)
             self.assertEqual(torch.from_dlpack(result).shape, (8, 8))
+
+    def test_compiled_negative_dtype(self):
+        # Supply the dtype through MLIR so Dynamo cannot reject it first.
+        fixture = (
+            Path(__file__).resolve().parents[2]
+            / "core/test/Dialect/TVMFFI/API/direct-allocations.mlir"
+        )
+        source = fixture.read_text().replace(
+            "@allocate()", "@allocate(%dtype: !tvm_ffi_abi.int)"
+        )
+        source = source.replace(
+            '"trident.aten.empty.memory_format"(%sizes, %none,',
+            '"trident.aten.empty.memory_format"(%sizes, %dtype,',
+            1,
+        ).replace(
+            "(!tvm_ffi_api.array<!tvm_ffi_abi.int>, !tvm_ffi_abi.none,",
+            "(!tvm_ffi_api.array<!tvm_ffi_abi.int>, !tvm_ffi_abi.int,",
+            1,
+        )
+        with ir.Context() as context:
+            register_all_dialects(context)
+            register_all_passes()
+            module = ir.Module.parse(source)
+            passmanager.PassManager.parse(
+                "builtin.module(trident-lowering-pipeline)"
+            ).run(module.operation)
+            engine = ExecutionEngine(
+                module, opt_level=3, shared_libs=find_runtime_libraries()
+            )
+            engine.initialize()
+            function = tvm_ffi.Function.__from_mlir_packed_safe_call__(
+                engine.raw_lookup("__tvm_ffi_allocate"), keep_alive_object=engine
+            )
+            with self.assertRaisesRegex(RuntimeError, "invalid torch dtype"):
+                function(-1)
+            self.assertEqual(torch.from_dlpack(function(6)).dtype, torch.float32)

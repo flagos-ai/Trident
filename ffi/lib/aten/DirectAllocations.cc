@@ -6,7 +6,9 @@
 #include <ATen/ops/empty_strided.h>
 #include <ATen/ops/zeros.h>
 #include <ATen/ops/zeros_like.h>
+#include <atomic>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <tvm/ffi/any.h>
@@ -39,19 +41,41 @@ private:
   at::Tensor tensor_;
 };
 
-static void (*gATenTensorObjDeleter)(void *, int) = nullptr;
+std::atomic<void (*)(void *, int)> gATenTensorObjDeleter{nullptr};
+
+constexpr int32_t kUnsetIntOption = std::numeric_limits<int32_t>::min();
+
+bool hasCanonicalContiguousStrides(const DLTensor &t) {
+  if (t.ndim == 0 || t.strides == nullptr)
+    return true;
+  int64_t expected = 1;
+  for (int32_t i = t.ndim - 1; i >= 0; --i) {
+    if (t.shape[i] <= 0 || t.strides[i] != expected)
+      return false;
+    expected *= t.shape[i];
+  }
+  return true;
+}
+
+void validateIntOptions(int32_t scalarType, int32_t pinMemory) {
+  if (scalarType < 0 && scalarType != kUnsetIntOption)
+    throw std::runtime_error("invalid torch dtype");
+  if (pinMemory < 0 && pinMemory != kUnsetIntOption)
+    throw std::runtime_error("invalid pin_memory value");
+}
 
 inline bool isATenTensorObj(const tvm::ffi::TensorObj *obj) {
-  return gATenTensorObjDeleter != nullptr &&
-         reinterpret_cast<const TVMFFIObject *>(obj)->deleter ==
-             gATenTensorObjDeleter;
+  auto deleter = gATenTensorObjDeleter.load(std::memory_order_relaxed);
+  return deleter != nullptr &&
+         reinterpret_cast<const TVMFFIObject *>(obj)->deleter == deleter;
 }
 
 inline void storeTensor(at::Tensor &&tensor, TVMFFIAny *output) {
   auto obj = tvm::ffi::make_object<ATenTensorObj>(std::move(tensor));
-  if (gATenTensorObjDeleter == nullptr) {
-    gATenTensorObjDeleter =
-        reinterpret_cast<const TVMFFIObject *>(obj.get())->deleter;
+  if (gATenTensorObjDeleter.load(std::memory_order_relaxed) == nullptr) {
+    gATenTensorObjDeleter.store(
+        reinterpret_cast<const TVMFFIObject *>(obj.get())->deleter,
+        std::memory_order_relaxed);
   }
   *output = tvm::ffi::detail::AnyUnsafe::MoveAnyToTVMFFIAny(
       tvm::ffi::Any(tvm::ffi::Tensor(std::move(obj))));
@@ -59,15 +83,16 @@ inline void storeTensor(at::Tensor &&tensor, TVMFFIAny *output) {
 
 inline at::TensorOptions
 makeFastOptions(int32_t scalarType, uint64_t packedDevice, int32_t pinMemory) {
+  validateIntOptions(scalarType, pinMemory);
   at::TensorOptions opts;
-  if (scalarType >= 0)
+  if (scalarType != kUnsetIntOption)
     opts = opts.dtype(static_cast<at::ScalarType>(scalarType));
   if (packedDevice != 0) {
     DLDevice dl{};
     std::memcpy(&dl, &packedDevice, sizeof(dl));
     opts = opts.device(at::dlDeviceToTorchDevice(dl.device_type, dl.device_id));
   }
-  if (pinMemory >= 0)
+  if (pinMemory != kUnsetIntOption)
     opts = opts.pinned_memory(pinMemory != 0);
   return opts;
 }
@@ -86,6 +111,8 @@ template <class T> std::optional<T> enumOption(tvm::ffi::AnyView value) {
 }
 
 std::vector<int64_t> dimensions(void *object) {
+  if (object == nullptr)
+    throw std::runtime_error("null dimensions object");
   auto array = view(kTVMFFIArray, reinterpret_cast<int64_t>(object))
                    .cast<tvm::ffi::Array<tvm::ffi::Any>>();
   std::vector<int64_t> dims;
@@ -157,12 +184,15 @@ extern "C" int32_t trident_c_allocate_empty_like(void *selfObject,
                                                  TVMFFIAny *output) {
   *output = TVMFFIAny{};
   TVM_FFI_SAFE_CALL_BEGIN();
+  if (selfObject == nullptr)
+    throw std::runtime_error("null tensor object");
   const auto *selfTensor = static_cast<const tvm::ffi::TensorObj *>(selfObject);
-  // Contiguous CUDA tensors never carry pinned memory or non-strided layouts:
-  // read DLTensor metadata directly without ToDLPack/fromDLPack heap bounce.
+  validateIntOptions(scalarType, pinMemory);
+  // Read canonical CUDA metadata directly to avoid the DLPack heap bounce.
   if (selfTensor->device.device_type == kDLCUDA && pinMemory <= 0 &&
-      selfTensor->dtype.lanes == 1 && tvm::ffi::IsContiguous(*selfTensor)) {
-    at::ScalarType st = scalarType >= 0
+      selfTensor->dtype.lanes == 1 &&
+      hasCanonicalContiguousStrides(*selfTensor)) {
+    at::ScalarType st = scalarType != kUnsetIntOption
                             ? static_cast<at::ScalarType>(scalarType)
                             : at::toScalarType(selfTensor->dtype);
     auto opts = at::TensorOptions().dtype(st).device(
@@ -171,8 +201,10 @@ extern "C" int32_t trident_c_allocate_empty_like(void *selfObject,
         at::empty(at::IntArrayRef(selfTensor->shape, selfTensor->ndim), opts),
         output);
   } else {
-    auto self = at::fromDLPack(selfTensor->ToDLPack());
-    if (scalarType < 0 && pinMemory < 0) {
+    auto self = isATenTensorObj(selfTensor)
+                    ? static_cast<const ATenTensorObj *>(selfTensor)->tensor()
+                    : at::fromDLPack(selfTensor->ToDLPack());
+    if (scalarType == kUnsetIntOption && pinMemory == kUnsetIntOption) {
       storeTensor(at::empty_like(self), output);
     } else {
       storeTensor(
@@ -189,10 +221,14 @@ extern "C" int32_t trident_c_allocate_zeros_like(void *selfObject,
                                                  TVMFFIAny *output) {
   *output = TVMFFIAny{};
   TVM_FFI_SAFE_CALL_BEGIN();
+  if (selfObject == nullptr)
+    throw std::runtime_error("null tensor object");
   const auto *selfTensor = static_cast<const tvm::ffi::TensorObj *>(selfObject);
+  validateIntOptions(scalarType, pinMemory);
   if (selfTensor->device.device_type == kDLCUDA && pinMemory <= 0 &&
-      selfTensor->dtype.lanes == 1 && tvm::ffi::IsContiguous(*selfTensor)) {
-    at::ScalarType st = scalarType >= 0
+      selfTensor->dtype.lanes == 1 &&
+      hasCanonicalContiguousStrides(*selfTensor)) {
+    at::ScalarType st = scalarType != kUnsetIntOption
                             ? static_cast<at::ScalarType>(scalarType)
                             : at::toScalarType(selfTensor->dtype);
     auto opts = at::TensorOptions().dtype(st).device(
@@ -201,8 +237,10 @@ extern "C" int32_t trident_c_allocate_zeros_like(void *selfObject,
         at::zeros(at::IntArrayRef(selfTensor->shape, selfTensor->ndim), opts),
         output);
   } else {
-    auto self = at::fromDLPack(selfTensor->ToDLPack());
-    if (scalarType < 0 && pinMemory < 0) {
+    auto self = isATenTensorObj(selfTensor)
+                    ? static_cast<const ATenTensorObj *>(selfTensor)->tensor()
+                    : at::fromDLPack(selfTensor->ToDLPack());
+    if (scalarType == kUnsetIntOption && pinMemory == kUnsetIntOption) {
       storeTensor(at::zeros_like(self), output);
     } else {
       storeTensor(
@@ -217,7 +255,11 @@ extern "C" int32_t trident_c_view(void *selfObject, int64_t rank,
                                   const int64_t *sizes, TVMFFIAny *output) {
   *output = TVMFFIAny{};
   TVM_FFI_SAFE_CALL_BEGIN();
+  if (selfObject == nullptr)
+    throw std::runtime_error("null tensor object");
   const auto *selfTensor = static_cast<const tvm::ffi::TensorObj *>(selfObject);
+  if (rank > 0 && sizes == nullptr)
+    throw std::runtime_error("null sizes pointer");
   // Zero-cost no-op view when shape already matches identically.
   if (selfTensor->ndim == rank) {
     bool same = true;
@@ -251,6 +293,10 @@ extern "C" int32_t trident_c_view_array(void *selfObject, void *sizeObject,
                                         TVMFFIAny *output) {
   *output = TVMFFIAny{};
   TVM_FFI_SAFE_CALL_BEGIN();
+  if (selfObject == nullptr)
+    throw std::runtime_error("null tensor object");
+  if (sizeObject == nullptr)
+    throw std::runtime_error("null dimensions object");
   auto dims = dimensions(sizeObject);
   return trident_c_view(selfObject, static_cast<int64_t>(dims.size()),
                         dims.data(), output);
@@ -276,8 +322,13 @@ trident_c_allocate(int32_t kind, int64_t rank, const int64_t *sizes,
   auto memory = view(memoryTag, memoryBits);
   at::Tensor tensor;
   if (kind == 2 || kind == 4) {
-    auto self = at::fromDLPack(
-        static_cast<const tvm::ffi::TensorObj *>(selfObject)->ToDLPack());
+    if (selfObject == nullptr)
+      throw std::runtime_error("null tensor object");
+    const auto *selfTensor =
+        static_cast<const tvm::ffi::TensorObj *>(selfObject);
+    auto self = isATenTensorObj(selfTensor)
+                    ? static_cast<const ATenTensorObj *>(selfTensor)->tensor()
+                    : at::fromDLPack(selfTensor->ToDLPack());
     bool defaults = (dtype == nullptr && layout == nullptr &&
                      device == nullptr && pin == nullptr && memory == nullptr);
     if (kind == 2) {
@@ -300,6 +351,8 @@ trident_c_allocate(int32_t kind, int64_t rank, const int64_t *sizes,
       sizes = sizeStorage.data();
       rank = static_cast<int64_t>(sizeStorage.size());
     }
+    if (rank > 0 && sizes == nullptr)
+      throw std::runtime_error("null sizes pointer");
     at::IntArrayRef shape(sizes, rank);
     auto options = buildOptions(dtype, layout, device, pin);
     if (kind == 0) {
@@ -311,6 +364,8 @@ trident_c_allocate(int32_t kind, int64_t rank, const int64_t *sizes,
         if (strideStorage.size() != static_cast<size_t>(rank))
           throw std::runtime_error("size/stride rank mismatch");
       }
+      if (rank > 0 && strides == nullptr)
+        throw std::runtime_error("null strides pointer");
       tensor =
           at::empty_strided(shape, at::IntArrayRef(strides, rank), options);
     } else if (kind == 3) {

@@ -305,7 +305,8 @@ void populateLowerTVMFFIMonadConversionPatterns(
         return mlir::FunctionType::get(context, inputs, outputs);
       });
 
-  target.addIllegalOp<CallOp, BindOp, FailOp, PureOp, UnpackOp, YieldOp>();
+  target.addIllegalOp<CallOp, BindOp, DirectAllocationOp, FailOp, PureOp,
+                      UnpackOp, YieldOp>();
   target.markUnknownOpDynamicallyLegal([&](mlir::Operation *operation) -> bool {
     return converter.isLegal(operation) &&
            llvm::all_of(operation->getRegions(),

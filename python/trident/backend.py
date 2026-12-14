@@ -476,6 +476,24 @@ class TridentGraphModule:
                 f"        return _compile({call_str})\n"
                 f"    return r\n"
             )
+        if n_req < n_total:
+            # Keep omitted defaults omitted when Dynamo binds a recompilation.
+            # Native invocation still receives the complete parameter list.
+            ns["_self"] = self
+            ns["_defaults"] = defaults
+            ns["_len"] = len
+            prelude = (
+                "def _fast(*orig_args):\n"
+                f"    if _len(orig_args) < {n_req} or _len(orig_args) > {n_total}:\n"
+                "        return _self.executor(*orig_args)\n"
+            )
+            if n_total:
+                prelude += (
+                    f"    {call_str}{',' if n_total == 1 else ''} = "
+                    f"orig_args + _defaults[_len(orig_args) - {n_req}:]\n"
+                )
+            body = prelude + body.split("\n", 1)[1]
+            body = body.replace(f"_compile({call_str})", "_compile(*orig_args)")
         exec(body, ns)
         return ns["_fast"]
 

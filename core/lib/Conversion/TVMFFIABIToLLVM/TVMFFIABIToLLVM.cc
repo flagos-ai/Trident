@@ -50,6 +50,7 @@
 #include <tvm/ffi/c_api.h>
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <tuple>
 #include <utility>
@@ -389,6 +390,38 @@ public:
     auto origArgs = op.getArguments();
     int64_t rank = op.getRank();
     int kind = op.getKind();
+    auto hasType = [&](size_t index, auto typeTag) {
+      using Type = decltype(typeTag);
+      return index < origArgs.size() &&
+             mlir::isa<Type>(origArgs[index].getType());
+    };
+    auto hasIntegerDimensions = [&](size_t start, size_t count) {
+      return start <= origArgs.size() && count <= origArgs.size() - start &&
+             llvm::all_of(origArgs.slice(start, count), [](mlir::Value value) {
+               return mlir::isa<tvm_ffi::abi::IntType>(value.getType());
+             });
+    };
+    if (kind == 2 || kind == 4 || kind == 5) {
+      if (!hasType(0, tvm_ffi::abi::TensorType{}))
+        return op.emitOpError("expected an ABI tensor operand");
+    }
+    if (kind == 5) {
+      if (rank >= 0) {
+        if (!hasIntegerDimensions(1, rank))
+          return op.emitOpError("expected ABI integer dimensions");
+      } else if (!hasType(1, tvm_ffi::abi::ArrayType{})) {
+        return op.emitOpError("expected an ABI sizes array operand");
+      }
+    } else if (kind == 0 || kind == 1 || kind == 3) {
+      if (rank >= 0) {
+        if (!hasIntegerDimensions(0, rank) ||
+            (kind == 1 && !hasIntegerDimensions(rank, rank)))
+          return op.emitOpError("expected ABI integer dimensions and strides");
+      } else if (!hasType(0, tvm_ffi::abi::ArrayType{}) ||
+                 (kind == 1 && !hasType(1, tvm_ffi::abi::ArrayType{}))) {
+        return op.emitOpError("expected ABI sizes and strides array operands");
+      }
+    }
     auto nativeDimensions = [&](mlir::ValueRange dims) -> mlir::Value {
       auto buffer =
           mlir::LLVM::AllocaOp::create(rw, loc, ptr, i64,
@@ -447,12 +480,12 @@ public:
     };
     auto extractScalarType = [&](size_t idx) -> mlir::Value {
       if (isNone(idx))
-        return c32(-1);
+        return c32(std::numeric_limits<int32_t>::min());
       return mlir::LLVM::TruncOp::create(rw, loc, i32, payload(args[idx]));
     };
     auto extractPinMemory = [&](size_t idx) -> mlir::Value {
       if (isNone(idx))
-        return c32(-1);
+        return c32(std::numeric_limits<int32_t>::min());
       return mlir::LLVM::TruncOp::create(rw, loc, i32, payload(args[idx]));
     };
     auto extractPackedDevice = [&](size_t idx) -> mlir::Value {

@@ -68,6 +68,18 @@ class DirectAllocationsPass final
       int kind = classifyDirectAllocation(name, arguments.size());
       if (kind < 0)
         continue;
+      auto isTensor = [](mlir::Value value) {
+        return mlir::isa<TensorType, abi::TensorType>(value.getType());
+      };
+      auto isArray = [](mlir::Value value) {
+        return mlir::isa<ArrayType, abi::ArrayType>(value.getType());
+      };
+      // Dynamic operands must retain the runtime-checked FFI call.
+      if (((kind == 2 || kind == 4) && !isTensor(arguments[0])) ||
+          (kind == 5 && (!isTensor(arguments[0]) || !isArray(arguments[1]))) ||
+          ((kind == 0 || kind == 3) && !isArray(arguments[0])) ||
+          (kind == 1 && (!isArray(arguments[0]) || !isArray(arguments[1]))))
+        continue;
       mlir::Value value = callResult;
       llvm::SmallVector<mlir::Operation *> casts;
       while (value.hasOneUse()) {
@@ -107,9 +119,15 @@ class FlattenDirectAllocationsPass final
       if (kind == 2 || kind == 4 || op.getRankAttr().getInt() != -1)
         return;
       auto args = op.getArguments();
+      auto hasIntegerElements = [](ArrayCreateOp array) {
+        return array &&
+               llvm::all_of(array.getElements(), [](mlir::Value value) {
+                 return mlir::isa<abi::IntType>(value.getType());
+               });
+      };
       if (kind == 5) {
         auto sizes = args[1].getDefiningOp<ArrayCreateOp>();
-        if (!sizes)
+        if (!hasIntegerElements(sizes))
           return;
         mlir::IRRewriter rw(&getContext());
         rw.setInsertionPoint(op);
@@ -125,12 +143,12 @@ class FlattenDirectAllocationsPass final
         return;
       }
       auto sizes = args[0].getDefiningOp<ArrayCreateOp>();
-      if (!sizes)
+      if (!hasIntegerElements(sizes))
         return;
       ArrayCreateOp strides;
       if (kind == 1) {
         strides = args[1].getDefiningOp<ArrayCreateOp>();
-        if (!strides ||
+        if (!hasIntegerElements(strides) ||
             strides.getElements().size() != sizes.getElements().size())
           return;
       }
@@ -195,28 +213,8 @@ struct UnboxScfIfTupleResults final
     if (!anyUnbox)
       return mlir::failure();
 
-    // Never leave an scf.if with all-ABI result types if any element is an
-    // opaque ABI object: ConvertTVMFFIAPIToABI treats all-ABI scf.if/scf.yield
-    // as already legal and would skip inserting boundary IncRef/DecRef ops.
-    bool hasOpaqueAbiResult = false;
-    bool hasApiResult = false;
-    auto inspectType = [&](mlir::Type t) {
-      if (mlir::isa<TVMFFIAPIDialect>(t.getDialect()))
-        hasApiResult = true;
-      else if (mlir::isa<TVMFFICOpaqueABIType>(t))
-        hasOpaqueAbiResult = true;
-    };
-    for (unsigned i = 0, e = op.getNumResults(); i < e; ++i) {
-      if (!unbox[i]) {
-        inspectType(op.getResult(i).getType());
-      } else {
-        for (mlir::Type elemTy :
-             mlir::cast<TupleType>(op.getResult(i).getType()).getTypes())
-          inspectType(elemTy);
-      }
-    }
-    if (hasOpaqueAbiResult && !hasApiResult)
-      return mlir::failure();
+    // Opaque object types belong to the API dialect, so unboxing still
+    // requires API-to-ABI conversion and its boundary refcount operations.
 
     mlir::Location loc = op.getLoc();
     llvm::SmallVector<mlir::Type> newResultTypes;
