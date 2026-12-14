@@ -99,3 +99,16 @@ def TVMFFIMonad_YieldOp : TVMFFIMonad_Op<"yield", [Terminator]> {
   let assemblyFormat = "attr-dict ($values^ `:` type($values))?";
   let hasVerifier = 1;
 }
+
+def TVMFFIMonad_KernelPlanLaunchOp
+    : TVMFFIMonad_Op<"kernel_plan_launch", [AttrSizedOperandSegments]> {
+  let summary =
+      "Dispatch and launch a tuned kernel plan returning Result<None>";
+  let arguments = (ins I64Attr:$plan_id,
+      Variadic<AnyTVMFFIAnyABIType>:$arguments,
+      Variadic<TVMFFIABI_IntType>:$grids);
+  let results = (outs TVMFFIMonad_ResultType:$result);
+  let assemblyFormat =
+      "$plan_id `args` `(` $arguments `)` `grids` `(` $grids `)` "
+      "attr-dict `:` functional-type(operands, $result)";
+}

@@ -521,3 +521,15 @@ def TVMFFIABI_UpcastOp
   let assemblyFormat = "$value `:` type($value) `->` type($result) attr-dict";
   let hasFolder = 1;
 }
+
+def TVMFFIABI_KernelPlanLaunchOp
+    : TVMFFIABI_Op<"kernel_plan_launch", [AttrSizedOperandSegments]> {
+  let summary = "Dispatch and launch a tuned kernel plan with ABI operands";
+  let arguments = (ins I64Attr:$plan_id,
+      Variadic<AnyTVMFFIABIValueType>:$arguments,
+      Variadic<TVMFFIABI_IntType>:$grids);
+  let results = (outs TVMFFIABI_BoolType:$success, TVMFFIABI_AnyType:$value);
+  let assemblyFormat =
+      "$plan_id `args` `(` $arguments `)` `grids` `(` $grids `)` "
+      "attr-dict `:` functional-type(operands, results)";
+}

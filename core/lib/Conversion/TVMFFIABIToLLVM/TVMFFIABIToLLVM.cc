@@ -356,6 +356,70 @@ public:
   }
 };
 
+class ConvertKernelPlanLaunchOp final
+    : public mlir::OpConversionPattern<tvm_ffi::abi::KernelPlanLaunchOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult
+  matchAndRewrite(tvm_ffi::abi::KernelPlanLaunchOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    if (op.getGrids().size() % 3 != 0 ||
+        !llvm::all_of(op.getGrids(), [](mlir::Value value) {
+          return mlir::isa<tvm_ffi::abi::IntType>(value.getType());
+        }))
+      return op.emitOpError("expected triples of ABI integer grid dimensions");
+    auto loc = op.getLoc();
+    auto module = op->getParentOfType<mlir::ModuleOp>();
+    auto ptr = mlir::LLVM::LLVMPointerType::get(rw.getContext());
+    auto i32 = rw.getI32Type();
+    auto i64 = rw.getI64Type();
+    auto any = tvm_ffi::TVMFFICABIType::getLLVMType(rw.getContext());
+    auto c64 = [&](int64_t v) -> mlir::Value {
+      return mlir::LLVM::ConstantOp::create(rw, loc, i64, v);
+    };
+    auto args = adaptor.getArguments();
+    auto grids = adaptor.getGrids();
+    auto argBuffer = mlir::LLVM::AllocaOp::create(
+        rw, loc, ptr, any, c64(std::max<size_t>(1, args.size())));
+    for (auto [index, arg] : llvm::enumerate(args)) {
+      auto slot = mlir::LLVM::GEPOp::create(
+          rw, loc, ptr, any, argBuffer,
+          llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(index)});
+      mlir::LLVM::StoreOp::create(rw, loc, arg, slot);
+    }
+    auto gridBuffer = mlir::LLVM::AllocaOp::create(
+        rw, loc, ptr, i64, c64(std::max<size_t>(1, grids.size())));
+    for (auto [index, grid] : llvm::enumerate(grids)) {
+      auto slot = mlir::LLVM::GEPOp::create(
+          rw, loc, ptr, i64, gridBuffer,
+          llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(index)});
+      auto payload = mlir::LLVM::ExtractValueOp::create(
+          rw, loc, grid, llvm::ArrayRef<int64_t>{2});
+      mlir::LLVM::StoreOp::create(rw, loc, payload, slot);
+    }
+    auto signature =
+        mlir::LLVM::LLVMFunctionType::get(i32, {i64, i64, ptr, i64, ptr});
+    auto declaration = utils::detail::getOrCreateCAPIImpl(
+        module, "trident_c_kernel_plan_launch", signature);
+    if (mlir::failed(declaration))
+      return op.emitError("incompatible kernel plan launch ABI");
+    auto status = mlir::LLVM::CallOp::create(rw, loc, *declaration,
+                                             llvm::ArrayRef<mlir::Value>{
+                                                 c64(op.getPlanId()),
+                                                 c64(args.size()), argBuffer,
+                                                 c64(grids.size()), gridBuffer})
+                      .getResult();
+    auto ok = mlir::LLVM::ICmpOp::create(
+        rw, loc, mlir::LLVM::ICmpPredicate::eq, status,
+        mlir::LLVM::ConstantOp::create(rw, loc, i32, 0));
+    auto flag = createConstantABI(rw, loc, kTVMFFIBool,
+                                  mlir::LLVM::ZExtOp::create(rw, loc, i64, ok));
+    auto none = createConstantABI(rw, loc, kTVMFFINone, c64(0));
+    rw.replaceOp(op, {flag, none});
+    return mlir::success();
+  }
+};
+
 class ConvertFunctionCallOp final
     : public mlir::OpConversionPattern<tvm_ffi::abi::FunctionCallOp> {
 public:
@@ -1065,8 +1129,9 @@ void populateTVMFFIABIToLLVMConversionPatterns(
   patterns
       .add<ConvertAsOp, ConvertConstantDTypeOp, ConvertConstantDeviceOp,
            ConvertConstantRawStrOp, ConvertEqOp, ConvertExceptionOp,
-           ConvertFunctionCallOp, ConvertFunctionGetGlobalOp, ConvertGetOp,
-           ConvertIsaOp, ConvertPackGetOp, ConvertPackSizeOp,
+           ConvertKernelPlanLaunchOp, ConvertFunctionCallOp,
+           ConvertFunctionGetGlobalOp, ConvertGetOp, ConvertIsaOp,
+           ConvertPackGetOp, ConvertPackSizeOp,
            ConvertRefOp<tvm_ffi::abi::ObjectDecRefOp,
                         &conversion::utils::getOrCreateTVMFFIObjectDecRef>,
            ConvertRefOp<tvm_ffi::abi::ObjectIncRefOp,

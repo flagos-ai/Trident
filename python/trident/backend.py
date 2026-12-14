@@ -7,14 +7,18 @@ import copy
 import gc
 import inspect
 import operator
+from contextlib import nullcontext
+from unittest.mock import patch
 from collections.abc import Callable
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Final
 
 import sympy
 import torch
+import triton
 import tvm_ffi as runtime
 import tvm_ffi.utils as runtime_utils
+from torch._higher_order_ops.triton_kernel_wrap import TritonHOPifier
 from torch.export._trace import _extract_fake_inputs
 from torch.export.graph_signature import (
     InputKind,
@@ -42,6 +46,13 @@ from .guards import parse_guards
 from .guards.scope import Scope
 from .guards.tree import Root
 from .importer import TridentFxImporter
+from .kernel_plan import (
+    _consume_kernel_plan_error,
+    capture_tuner_stack,
+    record_tuner_lineage,
+    remember_tuner,
+    unwrap,
+)
 
 if TYPE_CHECKING:
     from torch.export.dynamic_shapes import _DimHint
@@ -61,6 +72,70 @@ def _map_containers(value: Any, convert: Callable[[Any], Any]) -> Any:
         return convert(value)
 
 
+def _uses_only_kernel_plans(module: torch.fx.GraphModule) -> bool:
+    from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+
+    launches = []
+    for child in module.modules():
+        if not isinstance(child, torch.fx.GraphModule):
+            continue
+        for node in child.graph.nodes:
+            if node.op != "call_function" or getattr(
+                node.target, "__name__", ""
+            ) not in (
+                "triton_kernel_wrapper_functional",
+                "triton_kernel_wrapper_mutation",
+            ):
+                continue
+            function = kernel_side_table.get_kernel(node.kwargs["kernel_idx"])
+            knodes = node.kwargs["kwargs"]
+            dynamic = any(
+                not p.is_constexpr
+                and isinstance(knodes.get(p.name), torch.fx.Node)
+                and isinstance(knodes[p.name].meta.get("val"), torch.SymInt)
+                for p in unwrap(function).params
+            )
+            launches.append(
+                (isinstance(function, triton.runtime.Autotuner) or dynamic)
+                and not node.kwargs.get("tma_descriptor_metadata")
+            )
+    return bool(launches) and all(launches)
+
+
+def _capture_kernel_dispatch(original: Any) -> Any:
+    def capture(self: Any, variable: Any, args: Any, kwargs: Any, tx: Any) -> Any:
+        tuner = variable.kernel
+        stack = capture_tuner_stack()
+        root = stack[0] if stack else None
+        if root is None:
+            current = tuner
+            while not isinstance(current, triton.JITFunction):
+                if isinstance(current, triton.runtime.Autotuner):
+                    root = current
+                    break
+                current = current.fn
+        remember_tuner(root)
+        record_tuner_lineage(tuner, root)
+        saved = {
+            name: getattr(tuner, name)
+            for name in ("early_config_prune", "perf_model")
+            if hasattr(tuner, name)
+        }
+        stack.append(root)
+        try:
+            # Dynamo otherwise prunes using the trace shape and loses candidate
+            # grids; heuristic wrappers also lose the source of these callbacks.
+            for name in saved:
+                setattr(tuner, name, None)
+            return original(self, variable, args, kwargs, tx)
+        finally:
+            stack.pop()
+            for name, value in saved.items():
+                setattr(tuner, name, value)
+
+    return capture
+
+
 class TridentGraphModule:
     """Imports a Torch FX graph into MLIR and executes through TVM FFI.
 
@@ -77,7 +152,9 @@ class TridentGraphModule:
             kind = result.get_kind()
             if kind == "GuardMiss":
                 return self.compile(*args, **kwargs)
-            raise RuntimeError(f"Compiled execution failed: {kind}")
+            raise RuntimeError(
+                _consume_kernel_plan_error() or f"Compiled execution failed: {kind}"
+            )
         return result
 
     def __init__(
@@ -93,6 +170,7 @@ class TridentGraphModule:
         register_all_dialects(self.ctx)
         register_all_passes()
         self._sub_modules: list[ir.Module] = []
+        self._plan_tables: list[Any] = []
         self._dispatcher: Root = Root()
         self.executor: Callable[..., Any] = self.compile
 
@@ -105,11 +183,26 @@ class TridentGraphModule:
 
         bound: inspect.BoundArguments = self._signature.bind(*args, **kwargs)
         bound.apply_defaults()
-        exported_gm, gs = torch._dynamo.export(
-            self.fn,
-            aten_graph=True,
-            assume_static_by_default=not self.dynamic,
-        )(*args, **kwargs)
+        prune_capture = (
+            patch.object(
+                TritonHOPifier,
+                "call_triton_kernel",
+                _capture_kernel_dispatch(TritonHOPifier.call_triton_kernel),
+            )
+            if self.dynamic
+            else nullcontext()
+        )
+        with (
+            prune_capture,
+            torch._inductor.config.patch(
+                unsafe_ignore_unsupported_triton_autotune_args=True
+            ),
+        ):
+            exported_gm, gs = torch._dynamo.export(
+                self.fn,
+                aten_graph=True,
+                assume_static_by_default=not self.dynamic,
+            )(*args, **kwargs)
         fake_args, fake_kwargs, fake_mode = _extract_fake_inputs(
             exported_gm, args, kwargs
         )
@@ -184,13 +277,38 @@ class TridentGraphModule:
             dynamic_shapes=dynamic_shapes,
             strict=False,
         )
-        warmup_result = torch.fx.Interpreter(exported_program.module()).run(
-            *pytree.tree_leaves(exported_program.example_inputs)
+        execute_plans = _uses_only_kernel_plans(exported_program.graph_module)
+        if execute_plans:
+            # Plan imports do not need a trace-shape binary. Execute the compiled
+            # graph once so the first invocation populates its plan tables.
+            self._output_spec = exported_program.call_spec.out_spec
+            warmup_result = None
+        else:
+            try:
+                warmup_result = torch.fx.Interpreter(exported_program.module()).run(
+                    *pytree.tree_leaves(exported_program.example_inputs)
+                )
+            finally:
+                # Autotuner.run clears nargs only on success. A failing warmup
+                # must not leave invocation tensors retained by the side table.
+                from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+
+                for child in exported_program.graph_module.modules():
+                    if not isinstance(child, torch.fx.GraphModule):
+                        continue
+                    for node in child.graph.nodes:
+                        if node.op == "call_function" and "kernel_idx" in node.kwargs:
+                            tuner = kernel_side_table.get_kernel(
+                                node.kwargs["kernel_idx"]
+                            )
+                            while isinstance(tuner, triton.runtime.Autotuner):
+                                tuner.nargs = None
+                                tuner = tuner.fn
+            self._output_spec = pytree.tree_structure(warmup_result)
+
+        importer = TridentFxImporter(
+            context=self.ctx, specialization_id=index, plan_tables=self._plan_tables
         )
-
-        self._output_spec: pytree.TreeSpec = pytree.tree_structure(warmup_result)
-
-        importer = TridentFxImporter(context=self.ctx, specialization_id=index)
         main_func_name = f"main_{index}"
 
         # Describe original parameters and execution-local FX input bindings.
@@ -272,7 +390,7 @@ class TridentGraphModule:
         self._sub_modules.append(importer.module)
         self.executor = self.stub_compile()
         gc.collect()
-        return warmup_result
+        return self.executor(*args, **kwargs) if execute_plans else warmup_result
 
     def stub_compile(self) -> Callable[..., Any]:
         """Build the combined module and semantic dispatcher, lower it,
@@ -357,7 +475,10 @@ class TridentGraphModule:
             if isinstance(result, Exception):
                 kind = result.get_kind()
                 if kind != "GuardMiss":
-                    raise RuntimeError(f"Compiled execution failed: {kind}")
+                    raise RuntimeError(
+                        _consume_kernel_plan_error()
+                        or f"Compiled execution failed: {kind}"
+                    )
                 return result
             count = self._output_spec.num_leaves
             leaves: list[Any] = (

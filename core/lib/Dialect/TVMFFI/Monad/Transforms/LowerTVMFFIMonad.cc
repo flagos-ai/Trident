@@ -133,6 +133,23 @@ public:
   }
 };
 
+class LowerKernelPlanLaunchOp final
+    : public mlir::OpConversionPattern<KernelPlanLaunchOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult
+  matchAndRewrite(KernelPlanLaunchOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rw) const override {
+    auto launch = api::KernelPlanLaunchOp::create(
+        rw, op.getLoc(), abi::BoolType::get(rw.getContext()),
+        api::AnyType::get(rw.getContext()), op.getPlanIdAttr(),
+        adaptor.getArguments(), adaptor.getGrids());
+    rw.replaceOpWithNewOp<api::TupleConstructOp>(
+        op, resultTupleType(rw.getContext()), launch.getResults());
+    return mlir::success();
+  }
+};
+
 class LowerBindOp final : public mlir::OpConversionPattern<BindOp> {
 public:
   using OpConversionPattern::OpConversionPattern;
@@ -289,7 +306,8 @@ void populateLowerTVMFFIMonadConversionPatterns(
         return mlir::FunctionType::get(context, inputs, outputs);
       });
 
-  target.addIllegalOp<CallOp, BindOp, FailOp, PureOp, UnpackOp, YieldOp>();
+  target.addIllegalOp<CallOp, BindOp, KernelPlanLaunchOp, FailOp, PureOp,
+                      UnpackOp, YieldOp>();
   target.markUnknownOpDynamicallyLegal([&](mlir::Operation *operation) -> bool {
     return converter.isLegal(operation) &&
            llvm::all_of(operation->getRegions(),
@@ -306,9 +324,9 @@ void populateLowerTVMFFIMonadConversionPatterns(
                (body.empty() ||
                 converter.isLegal(body.front().getArgumentTypes()));
       });
-  patterns.add<LowerBindOp, LowerCallOp, LowerExecuteRegionOp, LowerFailOp,
-               LowerPureOp, LowerUnpackOp, LowerYieldOp,
-               GenericOpPattern<mlir::func::CallOp>,
+  patterns.add<LowerBindOp, LowerCallOp, LowerKernelPlanLaunchOp,
+               LowerExecuteRegionOp, LowerFailOp, LowerPureOp, LowerUnpackOp,
+               LowerYieldOp, GenericOpPattern<mlir::func::CallOp>,
                GenericOpPattern<mlir::func::ReturnOp>>(converter, context);
   // Preserve yield attributes instead of using the upstream structural rewrite.
   patterns.add<GenericOpPattern<mlir::scf::YieldOp>>(converter, context,
