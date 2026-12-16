@@ -400,7 +400,7 @@ class DispatcherTreeTest(unittest.TestCase):
             for _ in range(2):
                 module = self._build_dispatcher(dispatcher)
                 self.assertNotIn("tvm_ffi_api.pack.size", f"{module}")
-                self.assertNotIn("tvm_ffi_api.isa", f"{module}")
+                self.assertEqual(f"{module}".count("tvm_ffi_api.isa"), 1)
                 self.assertEqual(f"{module}".count("tvm_ffi_arith.ge"), 1)
             previous = f"{module}"
             dispatcher.add(
@@ -432,7 +432,21 @@ class DispatcherTreeTest(unittest.TestCase):
             for index, signature in enumerate(signatures):
                 dispatcher.add((), signature, f"run_{index}")
             self.assertEqual(len(dispatcher.children), len(signatures))
-            self._build_dispatcher(dispatcher)
+            module = self._build_dispatcher(dispatcher)
+            self.assertEqual(f"{module}".count("tvm_ffi_api.isa"), 10)
+
+    def test_string_signature_uses_concrete_runtime_tags(self) -> None:
+        with new_context(), ir.Location.unknown():
+            dispatcher = Root()
+            dispatcher.add((), {"value": tvm_ffi.api.StrType.get()}, "run")
+            text = f"{self._build_dispatcher(dispatcher)}"
+            self.assertEqual(text.count("tvm_ffi_api.isa"), 3)
+            for target in (
+                "!tvm_ffi_abi.raw_str",
+                "!tvm_ffi_abi.small_str",
+                "!tvm_ffi_abi.str",
+            ):
+                self.assertIn(f"is {target}", text)
 
 
 class GuardParsingTest(unittest.TestCase):
@@ -476,6 +490,15 @@ class GuardParsingTest(unittest.TestCase):
         self.assertEqual(tuple(code.priority for code in codes), (1, 1, 2, 2))
         _, _, *remaining = codes
         self.assertEqual(tuple(code.text for code in remaining), (general, other))
+
+    def test_container_length_precedes_nested_index(self) -> None:
+        nested = "L['shape'][0] == 16"
+        length = "len(L['shape']) == 0"
+        codes = parse_guards(
+            [FakeGuard("SEQUENCE_LENGTH", [nested, length], "L['shape']")]
+        )
+        self.assertEqual(tuple(code.text for code in codes), (length, nested))
+        self.assertEqual(tuple(code.priority for code in codes), (1, 2))
 
     def test_constant_values(self) -> None:
         supported = (

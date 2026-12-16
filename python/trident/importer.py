@@ -10,6 +10,7 @@ ATen call order, tensor aliases, and mutations are preserved.
 from __future__ import annotations
 
 import operator
+import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import cached_property, reduce
 from typing import Any, TypeAlias, cast
@@ -28,7 +29,13 @@ from torch.utils import _pytree as pytree
 from trident.core import ir
 from trident.core.dialects import arith, cf, gpu, scf, tvm_ffi
 from trident.utils.containers import container_read
-from trident.utils.monad import BindScope, ScopeStack, checked_call, pure
+from trident.utils.monad import (
+    BindScope,
+    ScopeStack,
+    checked_call,
+    if_with_else,
+    pure,
+)
 from trident.utils.types import array_type, value_type
 from trident.utils.values import (
     arithmetic,
@@ -37,6 +44,11 @@ from trident.utils.values import (
 )
 
 from .guards.scope import Scope
+
+try:
+    from triton._flagtree_backend import FLAGTREE_BACKEND
+except ImportError:
+    FLAGTREE_BACKEND = ""
 
 ImportedValue: TypeAlias = (
     ir.Value
@@ -200,6 +212,110 @@ class TridentFxImporter:
     @cached_property
     def _convert_torch_enum(self) -> runtime.Function:
         return runtime.get_global_func("trident.runtime.torch_enum_to_int")
+
+    def _import_binary(
+        self,
+        kernel: triton.compiler.CompiledKernel,
+        node: torch.fx.Node,
+        loc: ir.Location,
+    ) -> ir.Attribute:
+        # Each imported specialization gets a unique symbol namespace from the
+        # graph module.  FX node names are unique within an imported graph, so the
+        # pair is sufficient to keep binaries distinct after module merging.
+        binary_name = f"_trident_s{self.specialization_id}_{node.name}"
+        if FLAGTREE_BACKEND == "hcu":
+            return self._import_hcu_binary(kernel, binary_name, loc)
+
+        cubin = kernel.asm["cubin"]
+        module_op = self.module.operation
+        module_op.attributes["gpu.container_module"] = ir.UnitAttr.get()
+        if all(
+            not isinstance(op, gpu.BinaryOp) or op.sym_name != binary_name
+            for op in self.module.body.operations
+        ):
+            cubin_mlir: str = "".join(f"\\{byte:02X}" for byte in cubin)
+            gpu_object = ir.Attribute.parse(
+                f'#gpu.object<#nvvm.target<chip = "sm_{kernel.metadata.target.arch}">, '
+                f'"{cubin_mlir}">'
+            )
+            with ir.InsertionPoint(self.module.body):
+                gpu.binary(
+                    binary_name,
+                    ir.ArrayAttr.get([gpu_object]),
+                    offloading_handler=ir.Attribute.parse("#gpu.select_object"),
+                    loc=loc,
+                )
+        return ir.Attribute.parse(f"@{binary_name}::@{kernel.metadata.name}")
+
+    def _import_hcu_binary(
+        self,
+        kernel: triton.compiler.CompiledKernel,
+        binary_name: str,
+        loc: ir.Location,
+    ) -> ir.Attribute:
+        metadata = kernel.metadata
+        target = metadata.target
+        if target.backend != "hip":
+            raise RuntimeError(
+                f"FlagTree Hcu produced an unexpected target backend: {target.backend!r}"
+            )
+        arch = str(target.arch)
+        if re.fullmatch(r"gfx[0-9a-z]+", arch) is None:
+            raise RuntimeError(f"unsupported Hcu target architecture: {arch!r}")
+        if int(getattr(metadata, "num_ctas", 1)) != 1:
+            raise NotImplementedError(
+                "Trident Hcu runtime does not support clustered launches"
+            )
+        if bool(getattr(metadata, "launch_cooperative_grid", False)):
+            raise NotImplementedError(
+                "Trident Hcu runtime does not support cooperative launches"
+            )
+        if int(getattr(metadata, "profile_scratch_size", 0) or 0) != 0:
+            raise NotImplementedError(
+                "Trident Hcu runtime does not support profiling scratch storage"
+            )
+        if int(getattr(metadata, "global_scratch_size", 0) or 0) != 0:
+            raise NotImplementedError(
+                "Trident Hcu runtime does not support global scratch storage"
+            )
+        if getattr(metadata, "kernel_init_hooks", None):
+            raise NotImplementedError(
+                "Trident Hcu runtime does not support kernel initialization hooks"
+            )
+        if bool(getattr(metadata, "use_dushmem", False)) or bool(
+            getattr(metadata, "use_nvshmem", False)
+        ):
+            raise NotImplementedError(
+                "Trident Hcu runtime does not support device-side SHMEM"
+            )
+        if any(getattr(metadata, "tensordesc_meta", ()) or ()):
+            raise NotImplementedError(
+                "Trident Hcu runtime does not support tensor descriptors"
+            )
+
+        hsaco = kernel.asm["hsaco"]
+        if not isinstance(hsaco, (bytes, bytearray)):
+            raise TypeError(
+                f"expected Hcu hsaco to contain bytes, got {type(hsaco).__name__}"
+            )
+        module_op = self.module.operation
+        module_op.attributes["gpu.container_module"] = ir.UnitAttr.get()
+        if all(
+            not isinstance(op, gpu.BinaryOp) or op.sym_name != binary_name
+            for op in self.module.body.operations
+        ):
+            hsaco_mlir = "".join(f"\\{byte:02X}" for byte in hsaco)
+            gpu_object = ir.Attribute.parse(
+                f'#gpu.object<#rocdl.target<chip = "{arch}">, "{hsaco_mlir}">'
+            )
+            with ir.InsertionPoint(self.module.body):
+                gpu.binary(
+                    binary_name,
+                    ir.ArrayAttr.get([gpu_object]),
+                    offloading_handler=ir.Attribute.parse("#gpu.select_object"),
+                    loc=loc,
+                )
+        return ir.Attribute.parse(f"@{binary_name}::@{metadata.name}")
 
     def argument(self, value: Any) -> ir.Value:
         """Import a non-container value without opening a failure scope."""
@@ -403,8 +519,8 @@ class TridentFxImporter:
                 [packed_result] = packed_outputs_results
                 packed_success, packed_payload = tvm_ffi.monad.unpack(packed_result)
                 packed_success = tvm_ffi.abi.to(packed_success)
-                packed_outcome = scf.IfOp(
-                    native(packed_success), [packed_any_type], has_else=True
+                packed_outcome = if_with_else(
+                    native(packed_success), [packed_any_type]
                 )
                 with ir.InsertionPoint(packed_outcome.then_block):
                     scf.yield_([packed_payload])
@@ -738,6 +854,21 @@ class TridentFxImporter:
                             kernel: triton.compiler.CompiledKernel | None = (
                                 kernel_cache.get(key)
                             )
+                            if kernel is None:
+                                # Triton backends may inject compile options in
+                                # JITFunction.run() after the binder call above.
+                                # In that case the key reconstructed from the FX
+                                # metadata does not identify the warmed cache
+                                # entry. Compile the already-resolved
+                                # specialization without launching it and use
+                                # the returned kernel directly.
+                                kernel = function.run(
+                                    grid=(1,),
+                                    warmup=True,
+                                    **binder_args,
+                                    **config_kwargs,
+                                    **runtime_kwargs,
+                                )
                             assert kernel is not None, (
                                 f"failed to get compiled Triton kernel for {node.name}"
                             )
@@ -770,6 +901,18 @@ class TridentFxImporter:
                                 ), (
                                     f"compiled Triton signature does not match its source parameter order: expected {(name, triton_type)!r}, got {(compiled_name, compiled_type)!r}"
                                 )
+                                if FLAGTREE_BACKEND == "hcu" and (
+                                    isinstance(triton_type, tuple)
+                                    or (
+                                        isinstance(triton_type, str)
+                                        and triton_type.startswith("tensordesc")
+                                    )
+                                ):
+                                    raise NotImplementedError(
+                                        "Trident Hcu runtime does not support "
+                                        "tuple-valued or tensor-descriptor "
+                                        "kernel arguments"
+                                    )
                                 if triton_type == "constexpr":
                                     constexpr_value = _constant_value_attribute(
                                         descriptor, name
@@ -864,36 +1007,7 @@ class TridentFxImporter:
                                         launch_result_types,
                                         self.build_arguments(grid),
                                     )
-                                    cubin = kernel.asm["cubin"]
-                                    binary_name = f"_trident_s{self.specialization_id}_{node.name}"
-                                    module_op = self.module.operation
-                                    module_op.attributes["gpu.container_module"] = (
-                                        ir.UnitAttr.get()
-                                    )
-                                    if all(
-                                        not isinstance(op, gpu.BinaryOp)
-                                        or op.sym_name != binary_name
-                                        for op in self.module.body.operations
-                                    ):
-                                        cubin_mlir: str = "".join(
-                                            f"\\{byte:02X}" for byte in cubin
-                                        )
-                                        gpu_object = ir.Attribute.parse(
-                                            f'#gpu.object<#nvvm.target<chip = "sm_{kernel.metadata.target.arch}">, '
-                                            f'"{cubin_mlir}">'
-                                        )
-                                        with ir.InsertionPoint(self.module.body):
-                                            gpu.binary(
-                                                binary_name,
-                                                ir.ArrayAttr.get([gpu_object]),
-                                                offloading_handler=ir.Attribute.parse(
-                                                    "#gpu.select_object"
-                                                ),
-                                                loc=loc,
-                                            )
-                                    symbol = ir.Attribute.parse(
-                                        f"@{binary_name}::@{kernel.metadata.name}"
-                                    )
+                                    symbol = self._import_binary(kernel, node, loc)
                                     launched = tvm_ffi.api.kernel_launch(
                                         tvm_ffi.monad.ResultType.get(
                                             tvm_ffi.abi.NoneType.get()
@@ -965,10 +1079,9 @@ class TridentFxImporter:
                             ) as scope:
                                 payloads = scope.arguments
                                 *operand_values, condition = payloads
-                                conditional = scf.IfOp(
+                                conditional = if_with_else(
                                     native(condition),
                                     branch_types,
-                                    has_else=True,
                                 )
 
                                 for block, graph in (

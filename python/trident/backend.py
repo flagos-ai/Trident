@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import gc
 import inspect
 import operator
@@ -32,6 +33,7 @@ from trident.core import (
     register_all_passes,
 )
 from trident.core.dialects import transform, tvm_ffi
+from trident.core.dialects.transform import interpreter as transform_interpreter
 from trident.core.execution_engine import ExecutionEngine
 from trident.ffi import Exception
 from trident.utils.runtime import find_runtime_libraries
@@ -88,6 +90,7 @@ class TridentGraphModule:
     ) -> None:
         self._signature: Final[inspect.Signature] = inspect.signature(fn)
         self.fn: Final[Callable[..., Any]] = fn
+        functools.update_wrapper(self, fn, updated=())
         self.dynamic: Final[bool] = dynamic
         self.ctx: Final[ir.Context] = ir.Context()
         register_all_dialects(self.ctx)
@@ -95,9 +98,6 @@ class TridentGraphModule:
         self._sub_modules: list[ir.Module] = []
         self._dispatcher: Root = Root()
         self.executor: Callable[..., Any] = self.compile
-
-    def __name__(self) -> str:
-        return self.fn.__name__
 
     def compile(self, *args: Any, **kwargs: Any) -> Any:
         """Export and import one specialization, then rebuild its dispatcher."""
@@ -288,16 +288,22 @@ class TridentGraphModule:
         )
         for sub_mod in self._sub_modules:
             with self.ctx, sub_mod.operation.location:
-                for attr_name in sub_mod.operation.attributes:
+                source_attributes = sub_mod.operation.attributes
+                for attribute in source_attributes:
+                    attr_name = (
+                        attribute
+                        if isinstance(attribute, str)
+                        else str(attribute.name)
+                    )
                     if (
                         attr_name not in combined.operation.attributes
                         and not attr_name.startswith("sym_name")
                     ):
                         combined.operation.attributes[attr_name] = (
-                            sub_mod.operation.attributes[attr_name]
+                            source_attributes[attr_name]
                         )
 
-                transform.interpreter.copy_symbols_and_merge_into(
+                transform_interpreter.copy_symbols_and_merge_into(
                     combined.operation,
                     sub_mod.operation,
                 )

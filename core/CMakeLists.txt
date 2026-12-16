@@ -6,9 +6,13 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-find_package(CUDAToolkit REQUIRED)
 find_package(Python REQUIRED COMPONENTS Interpreter Development)
 find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
+
+set(FLAGTREE_BACKEND "$ENV{FLAGTREE_BACKEND}")
+if(NOT FLAGTREE_BACKEND)
+  find_package(CUDAToolkit REQUIRED)
+endif()
 
 execute_process(
   COMMAND "${Python3_EXECUTABLE}" -c
@@ -47,6 +51,15 @@ find_package(tvm_ffi CONFIG REQUIRED)
 list(APPEND CMAKE_MODULE_PATH "${LLVM_CMAKE_DIR}" "${MLIR_CMAKE_DIR}")
 include(TableGen)
 include(HandleLLVMOptions)
+
+# DTK Clang diagnoses the standard-conforming implicit return at the end of
+# void setters emitted by MLIR TableGen. This warning is specific to the HCU
+# toolchain; keep the suppression out of other backend builds.
+if(FLAGTREE_BACKEND STREQUAL "hcu")
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wno-return-type-void-func>")
+endif()
+
 set(LLVM_RUNTIME_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/bin")
 set(LLVM_LIBRARY_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
@@ -59,7 +72,48 @@ include(${MLIR_CMAKE_DIR}/AddMLIRPython.cmake)
 include(MLIRDetectPythonEnv)
 mlir_configure_python_dev_packages()
 
-include_directories(SYSTEM ${CUDAToolkit_INCLUDE_DIRS})
+include(CheckCXXSourceCompiles)
+set(_trident_saved_required_includes "${CMAKE_REQUIRED_INCLUDES}")
+set(CMAKE_REQUIRED_INCLUDES ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+check_cxx_source_compiles(
+  [=[
+#include <mlir/IR/OperationSupport.h>
+int main() {
+  mlir::PropertyRef *property = nullptr;
+  return property != nullptr;
+}
+]=]
+  TRIDENT_MLIR_HAS_PROPERTY_REF)
+check_cxx_source_compiles(
+  [=[
+#include <mlir/Dialect/GPU/IR/GPUDialect.h>
+#include <optional>
+#include <utility>
+int main() {
+  using LaunchOp = decltype(mlir::gpu::LaunchFuncOp::create(
+      std::declval<mlir::OpBuilder &>(), std::declval<mlir::Location>(),
+      std::declval<mlir::SymbolRefAttr>(),
+      std::declval<mlir::gpu::KernelDim3>(),
+      std::declval<mlir::gpu::KernelDim3>(), std::declval<mlir::Value>(),
+      std::declval<mlir::ValueRange>(), std::declval<mlir::Type>(),
+      std::declval<mlir::ValueRange>(), std::declval<mlir::Value>(),
+      std::declval<std::optional<mlir::gpu::KernelDim3>>()));
+  return sizeof(LaunchOp) == 0;
+}
+]=]
+  TRIDENT_MLIR_GPU_LAUNCH_HAS_ASYNC_DEPS_AND_OBJECT)
+set(CMAKE_REQUIRED_INCLUDES "${_trident_saved_required_includes}")
+unset(_trident_saved_required_includes)
+if(TRIDENT_MLIR_HAS_PROPERTY_REF)
+  add_compile_definitions(TRIDENT_MLIR_HAS_PROPERTY_REF)
+endif()
+if(TRIDENT_MLIR_GPU_LAUNCH_HAS_ASYNC_DEPS_AND_OBJECT)
+  add_compile_definitions(TRIDENT_MLIR_GPU_LAUNCH_HAS_ASYNC_DEPS_AND_OBJECT)
+endif()
+
+if(CUDAToolkit_FOUND)
+  include_directories(SYSTEM ${CUDAToolkit_INCLUDE_DIRS})
+endif()
 include_directories(SYSTEM ${LLVM_INCLUDE_DIRS})
 include_directories(SYSTEM ${MLIR_INCLUDE_DIRS})
 include_directories(SYSTEM ${TORCH_INCLUDE_DIRS})

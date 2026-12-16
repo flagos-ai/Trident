@@ -38,6 +38,12 @@
 
 namespace trident::tvm_ffi::api {
 
+#ifdef TRIDENT_MLIR_HAS_PROPERTY_REF
+using PropertyRef = mlir::PropertyRef;
+#else
+using PropertyRef = mlir::OpaqueProperties;
+#endif
+
 mlir::OpFoldResult DowncastOp::fold(FoldAdaptor) {
   if (UpcastOp upcast = getValue().getDefiningOp<UpcastOp>();
       upcast && upcast.getValue().getType() == getType()) {
@@ -212,7 +218,7 @@ mlir::LogicalResult FuncOp::verify() {
 
 mlir::LogicalResult GetOp::inferReturnTypes(
     mlir::MLIRContext *, std::optional<mlir::Location>,
-    mlir::ValueRange operands, mlir::DictionaryAttr, mlir::PropertyRef,
+    mlir::ValueRange operands, mlir::DictionaryAttr, PropertyRef,
     mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
   if (operands.size() != 1) {
     return mlir::failure();

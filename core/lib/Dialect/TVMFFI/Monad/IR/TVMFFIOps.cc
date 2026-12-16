@@ -31,6 +31,12 @@
 
 namespace trident::tvm_ffi::monad {
 
+#ifdef TRIDENT_MLIR_HAS_PROPERTY_REF
+using PropertyRef = mlir::PropertyRef;
+#else
+using PropertyRef = mlir::OpaqueProperties;
+#endif
+
 static llvm::SmallVector<mlir::Type> getPayloadTypes(mlir::ValueRange values) {
   return llvm::map_to_vector(values, [](mlir::Value value) -> mlir::Type {
     return mlir::cast<ResultType>(value.getType()).getPayloadType();
@@ -120,7 +126,7 @@ bool UnpackOp::isCompatibleReturnTypes(mlir::TypeRange lhs,
 
 mlir::LogicalResult UnpackOp::inferReturnTypes(
     mlir::MLIRContext *context, std::optional<mlir::Location>,
-    mlir::ValueRange operands, mlir::DictionaryAttr, mlir::PropertyRef,
+    mlir::ValueRange operands, mlir::DictionaryAttr, PropertyRef,
     mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
   if (operands.size() != 1) {
     return mlir::failure();

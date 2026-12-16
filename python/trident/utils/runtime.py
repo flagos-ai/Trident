@@ -6,6 +6,11 @@ import importlib.metadata as im
 import torch
 import tvm_ffi
 
+try:
+    from triton._flagtree_backend import FLAGTREE_BACKEND
+except ImportError:
+    FLAGTREE_BACKEND = ""
+
 
 def find_runtime_libraries() -> list[str]:
     """Find the Trident runtime libraries.
@@ -20,11 +25,16 @@ def find_runtime_libraries() -> list[str]:
     assert torch_library is not None, "PyTorch C extension has no library path"
     package_dir = (im.distribution("trident")._path.parent / "trident").resolve()
     libraries: list[str] = []
+    gpu_runtime = (
+        ("libTridentHcuRuntime.so", "Trident Hcu runtime")
+        if FLAGTREE_BACKEND == "hcu"
+        else ("libmlir_cuda_runtime.so", "MLIR CUDA runtime")
+    )
     # Load the FFI runtime before its generated ATen wrappers.
     for filename, description in (
         ("libTridentFFI.so", "Trident FFI Exception"),
         ("libTridentAtenFFI.so", "Trident ATen FFI"),
-        ("libmlir_cuda_runtime.so", "MLIR CUDA runtime"),
+        gpu_runtime,
     ):
         library = package_dir / "lib" / filename
         assert library.is_file(), f"missing {description} library: {library}"

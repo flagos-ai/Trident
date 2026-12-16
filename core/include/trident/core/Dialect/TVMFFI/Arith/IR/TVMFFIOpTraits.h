@@ -22,6 +22,12 @@
 
 namespace trident::tvm_ffi::arith::OpTrait {
 
+#ifdef TRIDENT_MLIR_HAS_PROPERTY_REF
+using PropertyRef = mlir::PropertyRef;
+#else
+using PropertyRef = mlir::OpaqueProperties;
+#endif
+
 /// Return Bool independently of the promoted computation type.
 template <typename ConcreteOp>
 class ArithBoolResult
@@ -35,7 +41,7 @@ public:
   static mlir::LogicalResult
   inferReturnTypes(mlir::MLIRContext *, std::optional<mlir::Location>,
                    mlir::ValueRange operands, mlir::DictionaryAttr,
-                   mlir::PropertyRef, mlir::RegionRange,
+                   PropertyRef, mlir::RegionRange,
                    llvm::SmallVectorImpl<mlir::Type> &types) {
     mlir::FailureOr<mlir::Type> const type =
         ConcreteOp::getArithType(operands.getTypes());

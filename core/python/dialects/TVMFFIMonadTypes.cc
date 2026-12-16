@@ -7,61 +7,75 @@
 
 #include "trident-c/core/TVMFFIMonadTypes.h"
 #include "trident-c/core/Dialects.h"
+#include <mlir-c/Diagnostics.h>
 #include <mlir-c/IR.h>
 #include <mlir-c/Support.h>
-#include <mlir/Bindings/Python/Diagnostics.h>
-#include <mlir/Bindings/Python/IRCore.h>
-#include <nanobind/nanobind.h>
-#include <nanobind/stl/vector.h> // IWYU pragma: keep
+#include <mlir/Bindings/Python/NanobindAdaptors.h>
+#include <string>
 
 namespace nb = nanobind;
-namespace mlir::python::MLIR_BINDINGS_PYTHON_DOMAIN::tvm_ffi::monad {
-struct ResultType final : PyConcreteType<ResultType> {
-  using Base::Base;
-  static constexpr GetTypeIDFunctionTy getTypeIdFunction =
-      mlirTVMFFIMonadResultTypeGetTypeID;
-  static constexpr IsAFunctionTy isaFunction = mlirTypeIsATVMFFIMonadResultType;
-  static inline const MlirStringRef name = mlirTVMFFIMonadResultTypeGetName();
-  static constexpr const char *pyClassName = "ResultType";
 
-  static void bindDerived(ClassTy &typeClass) {
-    typeClass.def_static(
-        "get",
-        [](const PyType &payload,
-           DefaultingPyMlirContext context) -> ResultType {
-          CollectDiagnosticsToStringScope diagnostics(context.get()->get());
-          const MlirType type = mlirTVMFFIMonadResultTypeGetChecked(
-              mlirLocationUnknownGet(context.get()->get()),
-              static_cast<MlirType>(payload));
-          if (mlirTypeIsNull(type)) {
-            throw nb::value_error(diagnostics.takeMessage().c_str());
-          }
-          return ResultType(context->getRef(), type);
-        },
-        nb::arg("payload_type"), nb::kw_only(),
-        nb::arg("context").none() = nb::none());
-    typeClass.def_prop_ro("payload_type", [](ResultType &type) -> nb::object {
-      const MlirType payload = mlirTVMFFIMonadResultTypeGetPayloadType(type);
-      return nb::cast(PyType(type.getContext(), payload).maybeDownCast());
-    });
+namespace {
+
+class DiagnosticCapture {
+public:
+  explicit DiagnosticCapture(MlirContext context)
+      : context(context), handler(mlirContextAttachDiagnosticHandler(
+                              context, handle, this, nullptr)) {}
+  ~DiagnosticCapture() {
+    mlirContextDetachDiagnosticHandler(context, handler);
   }
+
+  std::string const &message() const { return diagnostics; }
+
+private:
+  static void append(MlirStringRef text, void *userData) {
+    static_cast<DiagnosticCapture *>(userData)->diagnostics.append(text.data,
+                                                                   text.length);
+  }
+  static MlirLogicalResult handle(MlirDiagnostic diagnostic, void *userData) {
+    mlirDiagnosticPrint(diagnostic, append, userData);
+    return mlirLogicalResultSuccess();
+  }
+
+  MlirContext context;
+  MlirDiagnosticHandlerID handler;
+  std::string diagnostics;
 };
 
-} // namespace mlir::python::MLIR_BINDINGS_PYTHON_DOMAIN::tvm_ffi::monad
+} // namespace
+
 NB_MODULE(_tvm_ffi_monad, module) {
   module.doc() = "TVM FFI monad dialect bindings";
-  using namespace mlir::python::MLIR_BINDINGS_PYTHON_DOMAIN::tvm_ffi::monad;
-  ResultType::bind(module);
+  mlir::python::nanobind_adaptors::mlir_type_subclass resultType(
+      module, "ResultType", mlirTypeIsATVMFFIMonadResultType,
+      mlirTVMFFIMonadResultTypeGetTypeID);
+  resultType
+      .def_staticmethod(
+          "get",
+          [](MlirType payload, MlirContext context) -> MlirType {
+            DiagnosticCapture diagnostics(context);
+            const MlirType type = mlirTVMFFIMonadResultTypeGetChecked(
+                mlirLocationUnknownGet(context), payload);
+            if (mlirTypeIsNull(type)) {
+              throw nb::value_error(diagnostics.message().c_str());
+            }
+            return type;
+          },
+          nb::arg("payload_type"), nb::kw_only(),
+          nb::arg("context").none() = nb::none())
+      .def_property_readonly("payload_type", [](MlirType type) {
+        return mlirTVMFFIMonadResultTypeGetPayloadType(type);
+      });
+
   module.def(
       "register_dialect",
-      [](mlir::python::MLIR_BINDINGS_PYTHON_DOMAIN::DefaultingPyMlirContext
-             context,
-         bool load) {
+      [](MlirContext context, bool load) {
         MlirDialectHandle const handle =
             mlirGetDialectHandle__tvm_ffi_monad__();
-        mlirDialectHandleRegisterDialect(handle, context.get()->get());
+        mlirDialectHandleRegisterDialect(handle, context);
         if (load) {
-          mlirDialectHandleLoadDialect(handle, context.get()->get());
+          mlirDialectHandleLoadDialect(handle, context);
         }
       },
       nb::arg("context").none() = nb::none(), nb::arg("load") = true);
