@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "trident/core/Conversion/TVMFFIAPIToABI/TVMFFIAPIToABI.h" // NOLINT(misc-include-cleaner)
+#include "trident/core/Dialect/DLPack/IR/DLPackDialect.h" // NOLINT(misc-include-cleaner)
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFIDialect.h" // NOLINT(misc-include-cleaner)
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFIOps.h"
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFITypes.h"
@@ -23,6 +24,7 @@
 #include <mlir/Dialect/ControlFlow/IR/ControlFlowOps.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Func/Transforms/FuncConversions.h>
+#include <mlir/Dialect/GPU/IR/GPUDialect.h> // NOLINT(misc-include-cleaner)
 #include <mlir/Dialect/SCF/IR/SCF.h>
 #include <mlir/IR/AttrTypeSubElements.h>
 #include <mlir/IR/Block.h>
