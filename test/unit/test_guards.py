@@ -435,6 +435,19 @@ class DispatcherTreeTest(unittest.TestCase):
             module = self._build_dispatcher(dispatcher)
             self.assertEqual(f"{module}".count("tvm_ffi_api.isa"), 10)
 
+    def test_string_signature_uses_concrete_runtime_tags(self) -> None:
+        with new_context(), ir.Location.unknown():
+            dispatcher = Root()
+            dispatcher.add((), {"value": tvm_ffi.api.StrType.get()}, "run")
+            text = f"{self._build_dispatcher(dispatcher)}"
+            self.assertEqual(text.count("tvm_ffi_api.isa"), 3)
+            for target in (
+                "!tvm_ffi_abi.raw_str",
+                "!tvm_ffi_abi.small_str",
+                "!tvm_ffi_abi.str",
+            ):
+                self.assertIn(f"is {target}", text)
+
 
 class GuardParsingTest(unittest.TestCase):
     """Content-based parsing, code composition, metadata and rejected inputs."""

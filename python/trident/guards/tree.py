@@ -19,6 +19,25 @@ from .codes import GuardCode
 from .scope import Scope
 
 
+def _runtime_type_targets(type_: ir.Type) -> tuple[ir.Type, ...]:
+    """Return concrete runtime tags implementing one semantic input type."""
+    if isinstance(type_, (tvm_ffi.api.AnyType, tvm_ffi.abi.AnyType)):
+        return ()
+    if isinstance(type_, tvm_ffi.api.StrType):
+        return (
+            tvm_ffi.abi.RawStrType.get(),
+            tvm_ffi.abi.SmallStrType.get(),
+            tvm_ffi.abi.StrType.get(),
+        )
+    if isinstance(type_, tvm_ffi.api.UnionType):
+        return tuple(
+            target
+            for member in type_.types
+            for target in _runtime_type_targets(member)
+        )
+    return (type_,)
+
+
 class Node(ABC):
     """A persistent recipe for one dispatcher node."""
 
@@ -95,14 +114,31 @@ class SCMNode(Node):
         matched = entry
         packed_values: dict[str, tuple[ir.Value, ir.Type]] = {}
         for index, (name, type_) in enumerate(self.input_types.items()):
-            next_check: ir.Block = blocks.append()
             with ir.InsertionPoint(matched):
                 value = tvm_ffi.api.pack_get(
                     scope.value, native(constant(index))
                 )
-                packed_values[name] = (value, type_)
-                compatible = tvm_ffi.api.isa(value, ir.TypeAttr.get(type_))
-                cf.cond_br(compatible, [], [], next_check, fallback_block)
+            packed_values[name] = (value, type_)
+            targets = _runtime_type_targets(type_)
+            next_check: ir.Block = blocks.append()
+            if not targets:
+                with ir.InsertionPoint(matched):
+                    cf.br([], next_check)
+            else:
+                for target_index, target in enumerate(targets):
+                    alternative = (
+                        fallback_block
+                        if target_index == len(targets) - 1
+                        else blocks.append()
+                    )
+                    with ir.InsertionPoint(matched):
+                        compatible = tvm_ffi.api.isa(
+                            value, ir.TypeAttr.get(target)
+                        )
+                        cf.cond_br(
+                            compatible, [], [], next_check, alternative
+                        )
+                    matched = alternative
             matched = next_check
         with ir.InsertionPoint(matched):
             scope = Scope(
