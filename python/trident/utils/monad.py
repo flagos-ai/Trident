@@ -14,7 +14,16 @@ from typing import TypeVar
 from typing_extensions import Self, override
 
 from trident.core import ir
-from trident.core.dialects import tvm_ffi
+from trident.core.dialects import scf, tvm_ffi
+
+
+def if_with_else(
+    condition: ir.Value, result_types: Sequence[ir.Type]
+) -> scf.IfOp:
+    """Create an SCF if with an else block across MLIR Python API versions."""
+    operation = scf.IfOp(condition, result_types)
+    operation.regions[1].blocks.append()
+    return operation
 
 
 class Scope(ABC):
