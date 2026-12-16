@@ -20,7 +20,6 @@
 #include <llvm/ADT/StringRef.h>
 #include <mlir/Dialect/Arith/IR/Arith.h>
 #include <mlir/Dialect/ControlFlow/IR/ControlFlow.h> // NOLINT(misc-include-cleaner)
-#include <mlir/Dialect/ControlFlow/Transforms/StructuralTypeConversions.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Func/Transforms/FuncConversions.h>
 #include <mlir/Dialect/SCF/IR/SCF.h>
@@ -593,8 +592,12 @@ void populateConvertTVMFFIAPIToABIConversionPatterns(
                                                                context);
   mlir::populateFunctionOpInterfaceTypeConversionPattern<mlir::func::FuncOp>(
       patterns, converter);
-  mlir::cf::populateCFStructuralTypeConversionsAndLegality(converter, patterns,
-                                                           target);
+  mlir::populateBranchOpInterfaceTypeConversionPattern(patterns, converter);
+  target.addDynamicallyLegalOp<mlir::cf::BranchOp, mlir::cf::CondBranchOp,
+                               mlir::cf::SwitchOp>([&](mlir::Operation *op) {
+    return mlir::isLegalForBranchOpInterfaceTypeConversionPattern(op,
+                                                                  converter);
+  });
   target.addIllegalDialect<TVMFFIAPIDialect>();
   target.addDynamicallyLegalOp<tvm_ffi::monad::FailOp, tvm_ffi::monad::PureOp,
                                tvm_ffi::monad::UnpackOp>(
