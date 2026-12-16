@@ -491,6 +491,15 @@ class GuardParsingTest(unittest.TestCase):
         _, _, *remaining = codes
         self.assertEqual(tuple(code.text for code in remaining), (general, other))
 
+    def test_container_length_precedes_nested_index(self) -> None:
+        nested = "L['shape'][0] == 16"
+        length = "len(L['shape']) == 0"
+        codes = parse_guards(
+            [FakeGuard("SEQUENCE_LENGTH", [nested, length], "L['shape']")]
+        )
+        self.assertEqual(tuple(code.text for code in codes), (length, nested))
+        self.assertEqual(tuple(code.priority for code in codes), (1, 2))
+
     def test_constant_values(self) -> None:
         supported = (
             "L['value'] is None",
