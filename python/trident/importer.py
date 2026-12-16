@@ -854,6 +854,21 @@ class TridentFxImporter:
                             kernel: triton.compiler.CompiledKernel | None = (
                                 kernel_cache.get(key)
                             )
+                            if kernel is None:
+                                # Triton backends may inject compile options in
+                                # JITFunction.run() after the binder call above.
+                                # In that case the key reconstructed from the FX
+                                # metadata does not identify the warmed cache
+                                # entry. Compile the already-resolved
+                                # specialization without launching it and use
+                                # the returned kernel directly.
+                                kernel = function.run(
+                                    grid=(1,),
+                                    warmup=True,
+                                    **binder_args,
+                                    **config_kwargs,
+                                    **runtime_kwargs,
+                                )
                             assert kernel is not None, (
                                 f"failed to get compiled Triton kernel for {node.name}"
                             )
