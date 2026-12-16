@@ -51,6 +51,15 @@ find_package(tvm_ffi CONFIG REQUIRED)
 list(APPEND CMAKE_MODULE_PATH "${LLVM_CMAKE_DIR}" "${MLIR_CMAKE_DIR}")
 include(TableGen)
 include(HandleLLVMOptions)
+
+# DTK Clang diagnoses the standard-conforming implicit return at the end of
+# void setters emitted by MLIR TableGen. This warning is specific to the HCU
+# toolchain; keep the suppression out of other backend builds.
+if(FLAGTREE_BACKEND STREQUAL "hcu")
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wno-return-type-void-func>")
+endif()
+
 set(LLVM_RUNTIME_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/bin")
 set(LLVM_LIBRARY_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
