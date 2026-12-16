@@ -17,7 +17,6 @@
 #include "trident/core/Dialect/TVMFFI/ABI/Transforms/LowerTVMFFIABIToPack.h"
 #include "trident/core/Dialect/TVMFFI/API/Transforms/LowerTVMFFIAPIKernelLaunch.h"
 #include "trident/core/Dialect/TVMFFI/Arith/Transforms/LowerTVMFFIArith.h"
-#include "trident/core/Dialect/TVMFFI/IR/TVMFFIDialect.h"
 #include "trident/core/Dialect/TVMFFI/Monad/Transforms/LowerTVMFFIMonad.h"
 #include <mlir/Conversion/ArithToLLVM/ArithToLLVM.h>
 #include <mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h>
@@ -47,8 +46,7 @@ namespace trident::conversion {
 class TridentLoweringPipelinePass final
     : public impl::TridentLoweringPipelineBase<TridentLoweringPipelinePass> {
   void runOnOperation() final {
-<<<<<<< HEAD
-    mlir::PassManager pm(&getContext(), mlir::ModuleOp::getOperationName());
+    mlir::OpPassManager pm(mlir::ModuleOp::getOperationName());
     // Expand semantic arithmetic and guarded launches before simplifying
     // Results.
     pm.addPass(tvm_ffi::arith::createLowerTVMFFIArith());
@@ -73,12 +71,6 @@ class TridentLoweringPipelinePass final
     pm.addPass(mlir::createLiftControlFlowToSCFPass());
     // Local calls now target packed ABI functions. Inline while their control
     // flow still uses SCF regions, before lowering SCF to the LLVM CFG.
-=======
-    mlir::OpPassManager pm(mlir::ModuleOp::getOperationName());
-    // Pass order follows lowering dependencies: inline before kernel
-    // conversion, deallocate semantic objects before ABI conversion, then lower
-    // to LLVM.
->>>>>>> 2010acc ([LLVM] Adapt llvm-7d5de303 for TridentLoweringPipelinePass)
     pm.addPass(mlir::createInlinerPass());
     pm.addPass(mlir::createSymbolDCEPass());
     // Expose identical inlined guard predicates to SCF condition propagation.
@@ -100,13 +92,9 @@ class TridentLoweringPipelinePass final
     // Fold the final LLVM IR after removing conversion bridges, then drop
     // symbols made unused by conversion and simplification.
     pm.addPass(mlir::createReconcileUnrealizedCastsPass());
-<<<<<<< HEAD
     pm.addPass(mlir::createCanonicalizerPass());
     pm.addPass(mlir::createSymbolDCEPass());
-    if (mlir::failed(pm.run(getOperation()))) {
-=======
     if (mlir::failed(runPipeline(pm, getOperation()))) {
->>>>>>> 2010acc ([LLVM] Adapt llvm-7d5de303 for TridentLoweringPipelinePass)
       signalPassFailure();
     }
   }

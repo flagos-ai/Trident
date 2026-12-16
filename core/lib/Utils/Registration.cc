@@ -37,6 +37,10 @@ void trident::conversion::registerAllDialects(mlir::DialectRegistry &registry) {
                   trident::tvm_ffi::arith::TVMFFIArithDialect,
                   trident::tvm_ffi::monad::TVMFFIMonadDialect>();
   mlir::registerAllExtensions(registry);
+  // registerAllExtensions intentionally excludes LLVM IR translations. The
+  // ExecutionEngine needs these interfaces while translating gpu.binary and
+  // gpu.launch_func operations from precompiled device objects.
+  mlir::registerAllGPUToLLVMIRTranslations(registry);
   trident::conversion::registerConvertDLPackToLLVMInterface(registry);
   trident::conversion::registerConvertTVMFFIABIToLLVMInterface(registry);
 }
@@ -45,32 +49,25 @@ void trident::conversion::registerAllPasses() {
   mlir::registerPass(
       []() { return trident::conversion::createConvertDLPackToLLVM(); });
   mlir::registerPass(
-      []() { return trident::conversion::createConvertTVMFFIToFunc(); });
+      []() { return trident::conversion::createConvertTVMFFIABIToFunc(); });
   mlir::registerPass(
-      []() { return trident::conversion::createConvertTVMFFIToGPU(); });
+      []() { return trident::conversion::createConvertTVMFFIABIToGPU(); });
   mlir::registerPass(
-      []() { return trident::conversion::createConvertTVMFFIToLLVM(); });
-  // trident::conversion::registerConvertTVMFFIAPIToABIPass();
+      []() { return trident::conversion::createConvertTVMFFIABIToLLVM(); });
   mlir::registerPass(
       []() { return trident::conversion::createConvertTVMFFIAPIToABI(); });
   mlir::registerPass(
       []() { return trident::conversion::createTridentLoweringPipeline(); });
-  // trident::tvm_ffi::abi::registerLowerTVMFFIABIDeferPass();
   mlir::registerPass(
       []() { return trident::tvm_ffi::abi::createLowerTVMFFIABIDefer(); });
-  // trident::tvm_ffi::abi::registerLowerTVMFFIABITensorMetadataPass();
   mlir::registerPass(
       []() { return trident::tvm_ffi::abi::createLowerTVMFFIABITensorMetadata(); });
-  // trident::tvm_ffi::abi::registerLowerTVMFFIABIToPackPass();
   mlir::registerPass(
       []() { return trident::tvm_ffi::abi::createLowerTVMFFIABIToPack(); });
-  // trident::tvm_ffi::api::registerLowerTVMFFIAPIKernelLaunchPass();
   mlir::registerPass(
       []() { return trident::tvm_ffi::api::createLowerTVMFFIAPIKernelLaunch(); });
-  // trident::tvm_ffi::arith::registerLowerTVMFFIArithPass();
   mlir::registerPass(
       []() { return trident::tvm_ffi::arith::createLowerTVMFFIArith(); });
-  // trident::tvm_ffi::monad::registerLowerTVMFFIMonadPass();
   mlir::registerPass(
       []() { return trident::tvm_ffi::monad::createLowerTVMFFIMonad(); });
 }
