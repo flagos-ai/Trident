@@ -90,22 +90,30 @@ class SCMNode(Node):
 
     @override
     def build(self, scope: Scope, fallback_block: ir.Block) -> ir.Block:
-        entry: ir.Block = fallback_block.region.blocks.append()
-        with ir.InsertionPoint(entry):
+        blocks = fallback_block.region.blocks
+        entry: ir.Block = blocks.append()
+        matched = entry
+        packed_values: dict[str, tuple[ir.Value, ir.Type]] = {}
+        for index, (name, type_) in enumerate(self.input_types.items()):
+            next_check: ir.Block = blocks.append()
+            with ir.InsertionPoint(matched):
+                value = tvm_ffi.api.pack_get(
+                    scope.value, native(constant(index))
+                )
+                packed_values[name] = (value, type_)
+                compatible = tvm_ffi.api.isa(value, ir.TypeAttr.get(type_))
+                cf.cond_br(compatible, [], [], next_check, fallback_block)
+            matched = next_check
+        with ir.InsertionPoint(matched):
             scope = Scope(
                 scope.value,
                 {
-                    name: Scope(
-                        tvm_ffi.api.downcast(
-                            type_,
-                            tvm_ffi.api.pack_get(scope.value, native(constant(index))),
-                        )
-                    )
-                    for index, (name, type_) in enumerate(self.input_types.items())
+                    name: Scope(tvm_ffi.api.downcast(type_, value))
+                    for name, (value, type_) in packed_values.items()
                 },
             )
         first: ir.Block = _build_children(self.children, scope, fallback_block)
-        with ir.InsertionPoint(entry):
+        with ir.InsertionPoint(matched):
             cf.br([], first)
         return entry
 
