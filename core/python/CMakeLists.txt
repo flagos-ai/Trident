@@ -49,7 +49,8 @@ declare_mlir_python_extension(
   SOURCES
   dialects/TVMFFIABITypes.cc
   EMBED_CAPI_LINK_LIBS
-  TridentCoreCAPI)
+  TridentCoreCAPI
+  ${_trident_mlir_python_extension_args})
 
 declare_mlir_python_extension(
   TridentCorePythonExtensions.TVMFFIAPI
@@ -60,7 +61,8 @@ declare_mlir_python_extension(
   SOURCES
   dialects/TVMFFIAPITypes.cc
   EMBED_CAPI_LINK_LIBS
-  TridentCoreCAPI)
+  TridentCoreCAPI
+  ${_trident_mlir_python_extension_args})
 
 declare_mlir_python_extension(
   TridentCorePythonExtensions.TVMFFIArith
@@ -71,7 +73,8 @@ declare_mlir_python_extension(
   SOURCES
   dialects/TVMFFIArith.cc
   EMBED_CAPI_LINK_LIBS
-  TridentCoreCAPI)
+  TridentCoreCAPI
+  ${_trident_mlir_python_extension_args})
 
 declare_mlir_python_extension(
   TridentCorePythonExtensions.TVMFFIMonad
