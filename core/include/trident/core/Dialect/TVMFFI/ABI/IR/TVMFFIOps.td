@@ -521,3 +521,17 @@ def TVMFFIABI_UpcastOp
   let assemblyFormat = "$value `:` type($value) `->` type($result) attr-dict";
   let hasFolder = 1;
 }
+
+// Mutable synchronized state: deliberately conservative side effects.
+def TVMFFIABI_RouteMapGetOp : TVMFFIABI_Op<"route_map.get"> {
+  let arguments = (ins StrAttr:$site);
+  let results = (outs TVMFFIABI_RouteMapRefType:$map);
+  let hasVerifier = 1;
+  let assemblyFormat = "$site attr-dict `:` type($map)";
+}
+
+def TVMFFIABI_RouteMapLookupOp : TVMFFIABI_Op<"route_map.lookup"> {
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$key);
+  let results = (outs I32:$case_id);
+  let assemblyFormat = "$map `,` $key attr-dict `:` type($map) `,` type($key) `->` type($case_id)";
+}

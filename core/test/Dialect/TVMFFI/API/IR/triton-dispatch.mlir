@@ -67,3 +67,33 @@ func.func private @attribute_roundtrip() attributes {
   reordered = #tvm_ffi_api.variable_specialization<kind = i64, exclude_i32 = true, not_divisible = 16, exclude_one = true, is_unsigned = true, dtype_lanes = 0, divisibility = 1, dtype_code = -1, dtype_bits = 0>,
   tensor = #tvm_ffi_api.variable_specialization<kind = !llvm.ptr, dtype_lanes = 1, dtype_bits = 32, dtype_code = 2, divisibility = 16>
 }
+
+// CHECK-LABEL: func.func @route_only
+// CHECK: cases = {{\[\[\], \[\]\]}}
+// CHECK-SAME: case_ids = [7, 42]
+// CHECK-SAME: route_map = <site = "routes", operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16", residual_guards = []>
+func.func @route_only(%m: i64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) cases = [[], []] case_ids = [7, 42] route_map = #tvm_ffi_api.route_map<site = "routes", operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16", residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+    tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }
+  return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+}
+
+// CHECK-LABEL: func.func @route_mixed
+// CHECK: cases =
+// CHECK-SAME: case_ids = [7, 42]
+// CHECK-SAME: route_map = <site = "routes", operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16", residual_guards = []>
+func.func @route_mixed(%m: i64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) cases = [[], [[#small]]] case_ids = [7, 42] route_map = #tvm_ffi_api.route_map<site = "routes", operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16", residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+    tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }
+  return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+}

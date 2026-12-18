@@ -116,6 +116,21 @@ class Root:
     def __init__(self) -> None:
         self.children: list[SCMNode] = []
 
+    def symbols(self) -> list[str]:
+        """Return unique execution symbols in specialization order."""
+        symbols: dict[str, None] = {}
+
+        def visit(node: Node) -> None:
+            if isinstance(node, ExecutionNode):
+                symbols.setdefault(node.graph_symbol, None)
+            elif isinstance(node, (SCMNode, GuardNode)):
+                for child in node.children:
+                    visit(child)
+
+        for child in self.children:
+            visit(child)
+        return list(symbols)
+
     def add(
         self,
         guard_codes: Sequence[GuardCode],

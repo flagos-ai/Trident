@@ -337,6 +337,23 @@ class GuardExpressionTest(unittest.TestCase):
 class DispatcherTreeTest(unittest.TestCase):
     """Ordered prefix sharing and module-local SSA lifetimes."""
 
+    def test_symbols_follow_unique_execution_order(self) -> None:
+        dispatcher = Root()
+        self.assertEqual(dispatcher.symbols(), [])
+        with new_context(), ir.Location.unknown():
+            signature = {"x": tvm_ffi.abi.IntType.get()}
+            first = ASTCode.parse("L['x'] > 0", None)
+            second = ASTCode.parse("L['x'] < 8", None)
+            dispatcher.add([first], signature, "run_b")
+            dispatcher.add([first, second], signature, "run_a")
+            dispatcher.add([second], signature, "run_b")
+            dispatcher.add([], {}, "run_c")
+            dispatcher.add([], signature, "run_a")
+            self.assertEqual(dispatcher.symbols(), ["run_b", "run_a", "run_c"])
+            symbols = dispatcher.symbols()
+            symbols.clear()
+            self.assertEqual(dispatcher.symbols(), ["run_b", "run_a", "run_c"])
+
     def _build_dispatcher(self, dispatcher: Root) -> ir.Module:
         module = ir.Module.create()
         any_type = tvm_ffi.api.AnyType.get()

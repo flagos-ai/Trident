@@ -169,3 +169,145 @@ func.func @paired_clauses(%m: i64, %j: i64) -> !tvm_ffi_monad.result<!tvm_ffi_ab
   }
   return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
 }
+
+// -----
+// CHECK-LABEL: func.func @route_align32(
+// CHECK: scf.execute_region
+// CHECK: arith.cmpi sge
+// CHECK: arith.cmpi sle
+// CHECK: arith.shrui
+// CHECK: arith.select
+// CHECK: arith.shli
+// CHECK: tvm_ffi_abi.route_map.get "route_align32_table"
+// CHECK: %[[CID:[a-zA-Z0-9_]+]] = tvm_ffi_abi.route_map.lookup
+// CHECK: scf.yield %[[CID]]
+// CHECK: arith.cmpi eq, %[[LOOKUP:[a-zA-Z0-9_]+]]
+// CHECK: scf.if
+// CHECK: scf.yield %[[LOOKUP]]
+// CHECK: cf.switch
+// CHECK: default: ^[[ERROR:bb[0-9]+]]
+// CHECK-DAG: 0:
+// CHECK-DAG: 7:
+// CHECK-DAG: 42:
+// CHECK: scf.yield
+// CHECK: ^[[ERROR]]:
+// CHECK: tvm_ffi_monad.fail
+// CHECK: scf.yield
+func.func @route_align32(%m: i64) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) cases = [[], [[#tvm_ffi_api.operand_guard<index = 0, guard = #tvm_ffi_api.int_range_guard<lower = 1, upper = 32>>]]] case_ids = [7, 42] route_map = #tvm_ffi_api.route_map<site = "route_align32_table", operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16", residual_guards = [#tvm_ffi_api.operand_guard<index = 0, guard = #tvm_ffi_api.int_range_guard<lower = 0, upper = 4096>>]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }
+  return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+}
+
+// Two dispatches borrow the same module-global route map.
+// CHECK-LABEL: func.func @route_shared(
+// CHECK: tvm_ffi_abi.route_map.get "route_align32_table"
+// CHECK: tvm_ffi_abi.route_map.lookup
+// CHECK: cf.switch
+func.func @route_shared(%m: i64) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) cases = [[], [[#tvm_ffi_api.operand_guard<index = 0, guard = #tvm_ffi_api.int_range_guard<lower = 1, upper = 32>>]]] case_ids = [7, 42] route_map = #tvm_ffi_api.route_map<site = "route_align32_table", operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16", residual_guards = [#tvm_ffi_api.operand_guard<index = 0, guard = #tvm_ffi_api.int_range_guard<lower = 0, upper = 4096>>]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }
+  return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+}
+
+// -----
+// CHECK-LABEL: func.func @route_log(
+// CHECK: scf.execute_region
+// CHECK: tvm_ffi_abi.get
+// CHECK: arith.cmpi sge
+// CHECK: arith.cmpi sle
+// CHECK: llvm.intr.ctlz
+// CHECK: tvm_ffi_abi.route_map.get "route_log_table"
+// CHECK: tvm_ffi_abi.route_map.lookup
+// CHECK: cf.switch
+// CHECK: default: ^[[ERROR:bb[0-9]+]]
+// CHECK-DAG: 0:
+// CHECK-DAG: 7:
+// CHECK-DAG: 42:
+// CHECK: scf.yield
+func.func @route_log(%m: !tvm_ffi_abi.int) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (!tvm_ffi_abi.int) cases = [[], []] case_ids = [7, 42] route_map = #tvm_ffi_api.route_map<site = "route_log_table", operand_index = 0, min_value = 1, max_value = 4096, strategy = "log", jit_mode = "none", residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }
+  return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+}
+
+// -----
+// CHECK-LABEL: func.func @route_exact(
+// CHECK: scf.execute_region
+// CHECK: arith.ext{{si|ui}}
+// CHECK: arith.cmpi sge
+// CHECK: arith.cmpi sle
+// CHECK: tvm_ffi_abi.route_map.get "route_exact_table"
+// CHECK: tvm_ffi_abi.route_map.lookup
+// CHECK: cf.switch
+// CHECK: default: ^[[ERROR:bb[0-9]+]]
+// CHECK-DAG: 0:
+// CHECK-DAG: 7:
+// CHECK-DAG: 42:
+// CHECK: scf.yield
+func.func @route_exact(%m: i32) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i32) cases = [[], []] case_ids = [7, 42] route_map = #tvm_ffi_api.route_map<site = "route_exact_table", operand_index = 0, min_value = 0, max_value = 4096, strategy = "exact", jit_mode = "none", residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }
+  return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+}
+
+// -----
+// CHECK-LABEL: func.func @route_bool(
+// CHECK: scf.execute_region
+// CHECK: tvm_ffi_abi.get
+// CHECK: arith.ext{{si|ui}}
+// CHECK: arith.cmpi sge
+// CHECK: arith.cmpi sle
+// CHECK: tvm_ffi_abi.route_map.get "route_bool_table"
+// CHECK: tvm_ffi_abi.route_map.lookup
+// CHECK: cf.switch
+// CHECK: default: ^[[ERROR:bb[0-9]+]]
+// CHECK-DAG: 0:
+// CHECK-DAG: 7:
+// CHECK-DAG: 42:
+// CHECK: scf.yield
+func.func @route_bool(%m: !tvm_ffi_abi.bool) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (!tvm_ffi_abi.bool) cases = [[], []] case_ids = [7, 42] route_map = #tvm_ffi_api.route_map<site = "route_bool_table", operand_index = 0, min_value = 0, max_value = 4096, strategy = "exact", jit_mode = "none", residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+    %failed = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failed : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }
+  return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+}
