@@ -330,7 +330,8 @@ def TVMFFIAPI_TritonDispatchOp : TVMFFIAPI_Op<"triton_dispatch"> {
   let arguments = (ins
       Variadic<AnyTypeOf<[TVMFFIAPI_KernelOperandType, AnyInteger]>>:$dispatchOperands,
       ArrayAttr:$cases, OptionalAttr<DenseI32ArrayAttr>:$caseIds,
-      OptionalAttr<TVMFFIAPI_RouteMapAttr>:$routeMap);
+      OptionalAttr<TVMFFIAPI_RouteMapAttr>:$routeMap,
+      OptionalAttr<TVMFFIAPI_FunctionRouteAttr>:$functionRoute);
   let results = (outs TVMFFI_ResultType:$result);
   let regions = (region VariadicRegion<SizedRegion<1>>:$regions);
   let hasVerifier = 1;
@@ -349,6 +350,7 @@ def TVMFFIAPI_TritonDispatchOp : TVMFFIAPI_Op<"triton_dispatch"> {
     `cases` `=` $cases
     (`case_ids` `=` $caseIds^)?
     (`route_map` `=` $routeMap^)?
+    (`function_route` `=` $functionRoute^)?
     `->` type($result) `regions` $regions attr-dict
   }];
 }
@@ -572,4 +574,20 @@ def TVMFFIAPI_UpcastOp
   let results = (outs AnyTVMFFIAnyABIType:$result);
   let assemblyFormat = "$value `:` type($value) `->` type($result) attr-dict";
   let hasFolder = 1;
+}
+
+def TVMFFIAPI_RouteInstallOp : TVMFFIAPI_Op<"route.install"> {
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$key, TVMFFIAPI_FunctionValue:$function);
+  let results = (outs I32:$status);
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+}
+def TVMFFIAPI_RouteClearOp : TVMFFIAPI_Op<"route.clear"> {
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map);
+  let results = (outs I32:$status);
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+}
+def TVMFFIAPI_RouteTryCallOp : TVMFFIAPI_Op<"route.try_call"> {
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$key, Variadic<AnyTVMFFIAnyABIType>:$args);
+  let results = (outs I32:$status, TVMFFIAPI_AnyType:$payload);
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
 }

@@ -535,3 +535,26 @@ def TVMFFIABI_RouteMapLookupOp : TVMFFIABI_Op<"route_map.lookup"> {
   let results = (outs I32:$case_id);
   let assemblyFormat = "$map `,` $key attr-dict `:` type($map) `,` type($key) `->` type($case_id)";
 }
+
+// Module-global Function maps are mutable and intentionally non-Pure.
+def TVMFFIABI_FunctionRouteGetOp : TVMFFIABI_Op<"function_route.get"> {
+  let arguments = (ins StrAttr:$site);
+  let results = (outs TVMFFIABI_RouteMapRefType:$map);
+  let hasVerifier = 1;
+  let assemblyFormat = "$site attr-dict `:` type($map)";
+}
+def TVMFFIABI_RouteInstallOp : TVMFFIABI_Op<"route.install"> {
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$key, TVMFFIABI_FunctionType:$function);
+  let results = (outs I32:$status);
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+}
+def TVMFFIABI_RouteClearOp : TVMFFIABI_Op<"route.clear"> {
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map);
+  let results = (outs I32:$status);
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+}
+def TVMFFIABI_RouteTryCallOp : TVMFFIABI_Op<"route.try_call"> {
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$key, Variadic<AnyTVMFFIABIValueType>:$args);
+  let results = (outs I32:$status, TVMFFIABI_AnyType:$payload);
+  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+}

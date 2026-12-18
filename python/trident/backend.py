@@ -51,6 +51,9 @@ from .importer import TridentFxImporter
 from .triton_dispatch import (
     apply_dispatch_update_to_trial,
     capture_triton_tuners,
+    canonical_body_key,
+    compile_launcher,
+    FunctionRouteVersion,
     route_map_lookup,
     route_map_insert,
     route_map_erase,
@@ -82,6 +85,10 @@ class _CompiledSubModule:
     engine: ExecutionEngine | None
     symbols: dict[str, int]
     route_ptrs: dict[str, int] = field(default_factory=dict)
+    function_installers: dict[str, tuple[runtime.Function, runtime.Function]] = field(
+        default_factory=dict
+    )
+    function_versions: list[FunctionRouteVersion] = field(default_factory=list)
 
 
 @dataclass
@@ -124,8 +131,12 @@ class TridentGraphModule:
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         self._pending_dispatch_update = None
         self._pending_fallback_error = None
-        try:
+        # A writer may publish a new Host while native execution releases the
+        # GIL. Keep this call's versions alive through its pending-map commit.
+        with self._dispatch_update_lock:
             executor = self.executor
+            active_hosts = tuple(self._compiled_sub_modules)
+        try:
             result = executor(*args, **kwargs)
             if self._pending_fallback_error is not None:
                 raise self._pending_fallback_error
@@ -140,13 +151,25 @@ class TridentGraphModule:
         finally:
             self._pending_dispatch_update = None
             self._pending_fallback_error = None
+            del active_hosts
 
-    def _commit_dispatch_update(self, site, spec, observed_key) -> None:
+    def _commit_dispatch_update(
+        self, site, spec, observed_key, caller_key=None, pending_epoch=None
+    ) -> None:
         with self._dispatch_update_lock:
-            self._commit_dispatch_update_locked(site, spec, observed_key)
+            self._commit_dispatch_update_locked(
+                site, spec, observed_key, caller_key, pending_epoch
+            )
 
-    def _commit_dispatch_update_locked(self, site, spec, observed_key) -> None:
+    def _commit_dispatch_update_locked(
+        self, site, spec, observed_key, caller_key=None, pending_epoch=None
+    ) -> None:
         """Commit completed captures against the latest live module under its writer lock."""
+        if getattr(site, "function_route_spec", None) is not None:
+            self._commit_function_route_update(
+                site, spec, observed_key, caller_key, pending_epoch
+            )
+            return
         trial = None
         snapshot = None
         try:
@@ -320,6 +343,66 @@ class TridentGraphModule:
                 trial.operation.erase()
             warnings.warn(f"Triton dispatch update discarded: {exc}", RuntimeWarning)
 
+    def _commit_function_route_update(
+        self, site, spec, observed_key, caller_key, pending_epoch
+    ):
+        """Install one completed capture without rebuilding or replaying its launch."""
+        with site.lock:
+            version = site.active_function_version
+            if version is None or version.disabled:
+                return
+            try:
+                if (
+                    not site.same_semantic_epoch()
+                    or site.semantic_epoch() != version.semantic_epoch
+                ):
+                    version.invalidate()
+                    warnings.warn(
+                        "Triton dispatch semantic epoch changed; route map cleared",
+                        RuntimeWarning,
+                    )
+                    return
+                if pending_epoch != version.semantic_epoch:
+                    return
+                if observed_key is None or observed_key != caller_key:
+                    version.invalidate()
+                    warnings.warn(
+                        "Triton dispatch key classification mismatch; route map cleared",
+                        RuntimeWarning,
+                    )
+                    return
+                body_key = canonical_body_key(site, spec)
+                existing = version.routes.get(observed_key)
+                if existing is not None:
+                    if (
+                        existing.body_key != body_key
+                        or existing.cubin != spec.cubin
+                        or not existing.spec_body_matches(spec)
+                    ):
+                        version.invalidate()
+                        warnings.warn(
+                            "Triton dispatch route conflict detected; route map cleared",
+                            RuntimeWarning,
+                        )
+                    return
+                record = version.bodies.get(body_key)
+                if record is not None and (
+                    record.cubin != spec.cubin or not record.spec_body_matches(spec)
+                ):
+                    raise RuntimeError("Triton dispatch launcher body collision")
+                if record is None:
+                    record = compile_launcher(site, spec)
+                result = version.installer(observed_key, record.fn)
+                if result is not None:
+                    raise RuntimeError(f"Triton function installer failed: {result}")
+                version.bodies[body_key] = record
+                version.routes[observed_key] = record
+                site.route_update_count += 1
+            except BaseException as exc:
+                warnings.warn(
+                    f"Triton dispatch update discarded: {exc}", RuntimeWarning
+                )
+
     def __init__(
         self,
         fn: Callable[..., Any],
@@ -342,6 +425,7 @@ class TridentGraphModule:
         self._dispatch_sites = []
         self._host_capture_count = 0
         self._host_jit_count = 0
+        self._launcher_compile_count = 0
         self._dispatch_update_lock = threading.RLock()
         self._dispatch_call_state = threading.local()
         self._pending_dispatch_update = None
@@ -637,49 +721,121 @@ class TridentGraphModule:
             engine = ExecutionEngine(
                 isolated, opt_level=3, shared_libs=find_runtime_libraries()
             )
-            engine.initialize()
+            function_installers = {}
+            function_versions = []
             route_ptrs = {}
-            for name, valid_cids in route_sites.items():
-                getter = engine.raw_lookup(f"__trident_get_routes_{name}")
-                if not getter:
-                    raise RuntimeError(f"route map getter not found for site {name}")
-                out = ctypes.c_void_p(0)
-                ptrs = (ctypes.c_void_p * 1)(ctypes.addressof(out))
-                ctypes.CFUNCTYPE(None, ctypes.c_void_p)(getter)(ptrs)
-                holder_ptr = int(out.value or 0)
-                if holder_ptr == 0:
-                    raise RuntimeError(f"route map ctor failed for site {name}")
-                if route_copy_from and route_copy_from.get(name):
-                    status = route_map_copy(holder_ptr, route_copy_from[name])
-                    if status != 0:
-                        raise RuntimeError(
-                            f"route_map_copy failed with status {status}"
+            functions = []
+            try:
+                engine.initialize()
+                for site in self._dispatch_sites:
+                    route = getattr(site, "function_route_spec", None)
+                    if route is None or f"main_{site.host_id}" not in exported:
+                        continue
+                    functions = []
+                    for symbol in (route.install_symbol, route.clear_symbol):
+                        pointer = engine.raw_lookup(f"__tvm_ffi_{symbol}")
+                        if not pointer:
+                            raise RuntimeError(
+                                f"Function route packed symbol not found: {symbol}"
+                            )
+                        functions.append(
+                            runtime.Function.__from_mlir_packed_safe_call__(
+                                pointer, keep_alive_object=engine
+                            )
                         )
-                for key, cid in (route_initial_data or {}).get(name, {}).items():
-                    if valid_cids and cid not in valid_cids:
+                    installer, clearer = functions
+                    function_installers[route.site] = (installer, clearer)
+                    version = FunctionRouteVersion(
+                        site=site,
+                        engine=engine,
+                        installer=installer,
+                        clearer=clearer,
+                        semantic_epoch=site.semantic_epoch(),
+                    )
+                    function_versions.append(version)
+                    old = site.active_function_version
+                    if (
+                        old is not None
+                        and old.semantic_epoch == version.semantic_epoch
+                        and old.schema == site.arg_schema
+                    ):
+                        version.disabled = old.disabled
+                        records = () if old.disabled else old.routes.items()
+                    else:
+                        record = compile_launcher(site, site.seed_spec)
+                        records = [(site.seed_key, record)]
+                    for key, record in records:
+                        result = installer(key, record.fn)
+                        if result is not None:
+                            raise RuntimeError(
+                                f"Function route seed installer failed: {result}"
+                            )
+                        version.routes[key] = record
+                        version.bodies[record.body_key] = record
+                for name, valid_cids in route_sites.items():
+                    getter = engine.raw_lookup(f"__trident_get_routes_{name}")
+                    if not getter:
                         raise RuntimeError(
-                            f"case_id {cid} not present in compiled module for site {name}"
+                            f"route map getter not found for site {name}"
                         )
-                    status = route_map_insert(holder_ptr, key, cid)
-                    if status != 0:
-                        raise RuntimeError(
-                            f"route_map_insert failed with status {status}"
-                        )
-                route_ptrs[name] = holder_ptr
-            symbols = {}
-            for sym in exported:
-                getter_ptr = engine.raw_lookup(f"__trident_addr_{sym}")
-                assert getter_ptr, f"getter not found for {sym}"
-                # raw_lookup returns MLIR's void(void **) packed wrapper.
-                result = ctypes.c_void_p()
-                packed_args = (ctypes.c_void_p * 1)(ctypes.addressof(result))
-                ctypes.CFUNCTYPE(None, ctypes.POINTER(ctypes.c_void_p))(getter_ptr)(
-                    packed_args
-                )
-                assert result.value, f"function pointer not found for {sym}"
-                symbols[sym] = result.value
+                    out = ctypes.c_void_p(0)
+                    ptrs = (ctypes.c_void_p * 1)(ctypes.addressof(out))
+                    ctypes.CFUNCTYPE(None, ctypes.c_void_p)(getter)(ptrs)
+                    holder_ptr = int(out.value or 0)
+                    if holder_ptr == 0:
+                        raise RuntimeError(f"route map ctor failed for site {name}")
+                    route_ptrs[name] = holder_ptr
+                    if route_copy_from and route_copy_from.get(name):
+                        status = route_map_copy(holder_ptr, route_copy_from[name])
+                        if status != 0:
+                            raise RuntimeError(
+                                f"route_map_copy failed with status {status}"
+                            )
+                    for key, cid in (route_initial_data or {}).get(name, {}).items():
+                        if valid_cids and cid not in valid_cids:
+                            raise RuntimeError(
+                                f"case_id {cid} not present in compiled module for site {name}"
+                            )
+                        status = route_map_insert(holder_ptr, key, cid)
+                        if status != 0:
+                            raise RuntimeError(
+                                f"route_map_insert failed with status {status}"
+                            )
+                symbols = {}
+                for sym in exported:
+                    getter_ptr = engine.raw_lookup(f"__trident_addr_{sym}")
+                    assert getter_ptr, f"getter not found for {sym}"
+                    # raw_lookup returns MLIR's void(void **) packed wrapper.
+                    result = ctypes.c_void_p()
+                    packed_args = (ctypes.c_void_p * 1)(ctypes.addressof(result))
+                    ctypes.CFUNCTYPE(None, ctypes.POINTER(ctypes.c_void_p))(getter_ptr)(
+                        packed_args
+                    )
+                    assert result.value, f"function pointer not found for {sym}"
+                    symbols[sym] = result.value
+            except BaseException:
+                # Unpublished maps can already own Launcher FFI functions. Clear
+                # them even when the failing traceback keeps this frame alive.
+                for installer, clearer in function_installers.values():
+                    try:
+                        clearer()
+                    except BaseException:
+                        pass
+                for version in function_versions:
+                    version.routes.clear()
+                    version.bodies.clear()
+                function_versions.clear()
+                function_installers.clear()
+                functions.clear()
+                # A retained exception traceback must not itself pin this
+                # uncommitted Host or a newly compiled Launcher.
+                version = record = installer = clearer = engine = None
+                records = ()
+                raise
         self._sub_module_compile_count += 1
-        return _CompiledSubModule(sub_mod, engine, symbols, route_ptrs)
+        return _CompiledSubModule(
+            sub_mod, engine, symbols, route_ptrs, function_installers, function_versions
+        )
 
     def _compile_dispatcher(self, compiled_entries, needed_symbols) -> _DispatcherState:
         started = time.perf_counter()
@@ -896,6 +1052,7 @@ class TridentGraphModule:
                         elif state.retired_resources:
                             state.retired_resources.clear()
                     raise
+                self._publish_function_versions([trial_entry])
                 self._host_jit_count = next_jit_count
                 self._last_host_jit_seconds = elapsed
                 return state.executor
@@ -928,7 +1085,14 @@ class TridentGraphModule:
         if modules is None:
             self._compiled_sub_modules = compiled_entries
             self._dispatcher_state = state
+            self._publish_function_versions(compiled_entries)
         return state.executor
+
+    @staticmethod
+    def _publish_function_versions(entries):
+        for entry in entries:
+            for version in entry.function_versions:
+                version.site.active_function_version = version
 
     def _collect_route_seed_for_host(self, host_id):
         copy_from, initial_data = {}, {}

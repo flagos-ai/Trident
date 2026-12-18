@@ -1,0 +1,526 @@
+# Part of the Trident project, under the MIT License.
+# SPDX-License-Identifier: MIT
+
+"""CPU regressions for Function Map publication, ownership, and fallback."""
+
+import gc
+import threading
+import weakref
+import unittest
+from dataclasses import fields, replace
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+import tvm_ffi as runtime
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+from trident.backend import TridentGraphModule, _CompiledSubModule
+from trident.core import ir, register_all_dialects
+from trident.triton_dispatch import (
+    ArgSchema,
+    FunctionRouteSpec,
+    RouteFieldSpec,
+    compute_field_code,
+    compute_function_route_key,
+    compute_route_key,
+    route_key_for_capture,
+    FunctionRouteVersion,
+    LauncherRecord,
+    PendingDispatchCase,
+    build_function_route_spec,
+    build_tuner_guard,
+    canonical_body_key,
+    execute_fallback,
+)
+from test.unit.test_triton_dispatch import align, exact, log, tuner
+
+
+def make_site():
+    schema = ArgSchema((0,), ("m",), ("!tvm_ffi_abi.int",), ())
+    site = SimpleNamespace(
+        arg_schema=schema,
+        device=0,
+        lock=threading.Lock(),
+        semantic_epoch=lambda: ("epoch",),
+        same_semantic_epoch=lambda: True,
+        route_update_count=0,
+    )
+    site.active_function_version = FunctionRouteVersion(
+        site, object(), Mock(return_value=None), Mock(), site.semantic_epoch()
+    )
+    return site
+
+
+def make_spec():
+    return PendingDispatchCase(
+        (),
+        (("constant", 1),),
+        b"binary",
+        80,
+        "kernel",
+        (),
+        (),
+        (("const", 1),) * 3,
+        (32, 1, 1),
+        0,
+    )
+
+
+def record_for(site, spec):
+    return LauncherRecord(
+        canonical_body_key(site, spec),
+        spec.cubin,
+        site.arg_schema,
+        object(),
+        Mock(),
+        "launcher",
+    )
+
+
+class FunctionMapUnitTest(unittest.TestCase):
+    def build_route(self, strategies, observed=None, extra=0, param_overrides=None):
+        names = tuple(f"key_{i}" for i in range(len(strategies) + extra))
+        observed = observed or (64,) * len(names)
+        source = tuner(list(names[: len(strategies)]), strategies)
+        param = SimpleNamespace(
+            do_not_specialize=False, do_not_specialize_on_alignment=False
+        )
+        site = SimpleNamespace(
+            source_tuner=source,
+            names=names,
+            jit_fn=SimpleNamespace(
+                params=[
+                    SimpleNamespace(
+                        **(vars(param) | (param_overrides or {}).get(i, {}))
+                    )
+                    for i in range(len(names))
+                ]
+            ),
+        )
+        schema = ArgSchema(
+            tuple(range(len(names))), names, ("!tvm_ffi_abi.int",) * len(names), ()
+        )
+        spec = replace(
+            make_spec(),
+            tuner_guard=build_tuner_guard(source, names, observed),
+            specializations=(("variable", (("kind", "i32"),)),) * len(names),
+        )
+        dynamic = SimpleNamespace(owner=SimpleNamespace(name="test.tensor_size"))
+        with ir.Context() as ctx:
+            register_all_dialects(ctx)
+            with patch("trident.triton_dispatch.eligible", return_value=True):
+                info = build_function_route_spec(
+                    site, spec, [dynamic] * len(names), observed, schema, "unit"
+                )
+        return site, spec, info
+
+    def test_linear_three_keys_pack_all_63_bits_without_collisions(self):
+        from itertools import product
+
+        _, _, (route, initial) = self.build_route([align] * 3)
+        self.assertEqual([f.bit_width for f in route.fields], [21, 21, 21])
+        self.assertEqual([f.bit_offset for f in route.fields], [0, 21, 42])
+        self.assertEqual([f.max_value for f in route.fields], [33554240] * 3)
+        self.assertEqual(initial, compute_route_key(route, (64, 64, 64)))
+        classes = {}
+        for values in product((0, 1, 2, 16, 33, 48, 64, 65, 33554240), repeat=3):
+            key = compute_function_route_key(route, values)
+            signature = tuple((align(v), v % 16 == 0) for v in values)
+            self.assertGreaterEqual(key, 0)
+            self.assertLess(key, 1 << 63)
+            self.assertEqual(classes.setdefault(key, signature), signature)
+        for idx in range(3):
+            for invalid in (-1, 33554241):
+                values = [64] * 3
+                values[idx] = invalid
+                self.assertIsNone(compute_function_route_key(route, values))
+
+    def test_bmm_five_keys_and_four_jit_guards_have_no_residual_thrashing(self):
+        from itertools import product
+
+        site, spec, (route, _) = self.build_route(
+            [log] * 3 + [align] * 2, (1, 64, 64, 64, 64, 64, 1, 64, 1), extra=4
+        )
+        self.assertEqual(len(route.fields), 9)
+        self.assertEqual(sum(f.bit_width for f in route.fields), 63)
+        self.assertEqual([f.strategy for f in route.fields[5:]], ["jit_only"] * 4)
+        self.assertEqual(route.residual_guard_attrs, ())
+        site.function_route_spec = route
+        keys = set()
+        for k, stride_bk, stride in product((64, 128, 129, 200), (32, 64), (1, 17, 32)):
+            observed = (1, 64, k, k, stride_bk, stride, 1, k, 1)
+            captured = replace(
+                spec,
+                tuner_guard=build_tuner_guard(site.source_tuner, site.names, observed),
+                specializations=tuple(
+                    ("constant", 1)
+                    if v == 1
+                    else ("variable", (("kind", "i32"), ("divisibility", 16)))
+                    if v % 16 == 0
+                    else ("variable", (("kind", "i32"), ("not_divisible", 16)))
+                    for v in observed
+                ),
+            )
+            key = compute_function_route_key(route, observed)
+            self.assertIsNotNone(key)
+            self.assertEqual(route_key_for_capture(site, captured, observed), key)
+            self.assertNotIn(key, keys)
+            keys.add(key)
+
+    def test_too_many_align32_keys_and_dynamic_exact_fall_back(self):
+        self.assertIsNone(self.build_route([align] * 7)[2])
+        self.assertIsNone(self.build_route([align, exact])[2])
+        self.assertIsNone(self.build_route([align] * 3, (33554241, 64, 64))[2])
+
+    def test_integer_jit_specialization_options_and_capture(self):
+        _, _, (route, _) = self.build_route(
+            [align], extra=1, param_overrides={1: {"do_not_specialize": True}}
+        )
+        self.assertEqual(len(route.fields), 1)
+        site, spec, (route, _) = self.build_route(
+            [align],
+            extra=1,
+            param_overrides={1: {"do_not_specialize_on_alignment": True}},
+        )
+        self.assertEqual(route.fields[1].jit_mode, "align16_one")
+        site.function_route_spec = route
+        one = replace(
+            spec,
+            specializations=(
+                spec.specializations[0],
+                ("variable_const", (("kind", "i32"),), 1),
+            ),
+        )
+        self.assertEqual(
+            route_key_for_capture(site, one, (64, 1)),
+            compute_function_route_key(route, (64, 1)),
+        )
+        self.assertIsNone(route_key_for_capture(site, one, (64, 2)))
+        excluded = replace(
+            spec,
+            specializations=(
+                spec.specializations[0],
+                ("variable", (("kind", "i64"), ("exclude_i32", True))),
+            ),
+        )
+        self.assertIsNone(route_key_for_capture(site, excluded, (64, 64)))
+
+    def test_log_fixed_widths_and_fixed_budget_fallback(self):
+        _, _, (route, _) = self.build_route(
+            [log, log], param_overrides={1: {"do_not_specialize_on_alignment": True}}
+        )
+        self.assertEqual([f.bit_width for f in route.fields], [7, 6])
+        self.assertEqual([f.jit_mode for f in route.fields], ["align16", "none"])
+        self.assertEqual([f.min_value for f in route.fields], [1, 1])
+        self.assertEqual([f.max_value for f in route.fields], [(1 << 31) - 1] * 2)
+        self.assertIsNone(self.build_route([log] * 10)[2])
+
+    def test_jit_only_and_exact_field_boundaries(self):
+        field = RouteFieldSpec(
+            0, -(1 << 31), (1 << 31) - 1, "jit_only", "align16_one", 0, 2
+        )
+        self.assertEqual(
+            [compute_field_code(field, v) for v in (1, 17, 32, -16, 0)], [0, 1, 2, 2, 2]
+        )
+        self.assertIsNone(compute_field_code(field, 1 << 31))
+        exact_field = RouteFieldSpec(
+            0, -(1 << 63), -(1 << 63) + 7, "exact", "none", 0, 3
+        )
+        self.assertEqual(compute_field_code(exact_field, -(1 << 63) + 7), 7)
+        one = FunctionRouteSpec("one", (field,), (), (), (0,))
+        self.assertEqual(compute_route_key(one, 32), compute_route_key(one, (32,)))
+
+    def test_function_route_requires_symbolically_independent_residual_guards(self):
+        names = ("M", "N", "pointer")
+        source = tuner(["M", "N"], [align, log])
+        param = SimpleNamespace(
+            do_not_specialize=False, do_not_specialize_on_alignment=False
+        )
+        site = SimpleNamespace(
+            source_tuner=source, names=names, jit_fn=SimpleNamespace(params=[param] * 3)
+        )
+        observed = (48, 64, object())
+        schema = ArgSchema((0, 1, 2), names, ("!tvm_ffi_abi.int",) * 3, ())
+        spec = replace(
+            make_spec(),
+            tuner_guard=build_tuner_guard(source, names, observed),
+            specializations=(("variable", (("kind", "i32"),)),) * 2
+            + (("variable", (("kind", "!llvm.ptr"), ("divisibility", 16))),),
+        )
+        dynamic = SimpleNamespace(owner=SimpleNamespace(name="test.tensor_size"))
+        shape_env = ShapeEnv()
+        m, n, pointer = [shape_env.create_unbacked_symint() for _ in range(3)]
+        graph = torch.fx.Graph()
+        fx_operands = [graph.placeholder(name) for name in names]
+        for node, value in zip(fx_operands, (m, n, pointer), strict=True):
+            node.meta["val"] = value
+        with ir.Context() as ctx:
+            register_all_dialects(ctx)
+            with patch("trident.triton_dispatch.eligible", return_value=True):
+
+                def build():
+                    return build_function_route_spec(
+                        site,
+                        spec,
+                        [dynamic] * 3,
+                        observed,
+                        schema,
+                        "unit",
+                        fx_operands=fx_operands,
+                    )
+
+                self.assertIsNotNone(build())
+                for coupled in (m, n, m * pointer):
+                    fx_operands[2].meta["val"] = coupled
+                    self.assertIsNone(build())
+
+    def test_schema_snapshot_and_launcher_has_no_host_reference(self):
+        site = make_site()
+        version = site.active_function_version
+        original = site.arg_schema
+        site.arg_schema = replace(original, dispatch_indices=(1,))
+        assert version.schema == original
+        assert version.schema != site.arg_schema
+        assert {field.name for field in fields(LauncherRecord)} == {
+            "body_key",
+            "cubin",
+            "schema",
+            "engine",
+            "fn",
+            "export_name",
+        }
+
+    def test_body_identity_includes_bindings_and_symbolic_grid(self):
+        site, spec = make_site(), make_spec()
+        key = canonical_body_key(site, spec)
+        assert key != canonical_body_key(site, replace(spec, grid=(("arg", 0),) * 3))
+        site.arg_schema = replace(site.arg_schema, dispatch_indices=(1,))
+        assert key != canonical_body_key(site, spec)
+
+    def test_residual_fallback_does_not_capture_or_set_pending(self):
+        gm = TridentGraphModule(lambda x: x)
+        launch = Mock(return_value=None)
+        entry = Mock()
+        entry.__getitem__ = Mock(return_value=launch)
+        site = SimpleNamespace(
+            fallback_call_count=0,
+            function_route_spec=object(),
+            call_indices=(("x", 0),),
+            call_constants={},
+            source_tuner=None,
+            jit_fn=entry,
+            configs=(),
+            owner=weakref.ref(gm),
+        )
+        with patch("trident.triton_dispatch.snapshot") as capture:
+            execute_fallback(site, 42, False, -1)
+        launch.assert_called_once_with(x=42)
+        capture.assert_not_called()
+        assert gm._pending_dispatch_update is None
+        assert site.fallback_call_count == 1
+
+    def test_old_body_new_key_and_idempotent_commit_do_not_compile(self):
+        gm, site, spec = TridentGraphModule(lambda x: x), make_site(), make_spec()
+        version = site.active_function_version
+        record = record_for(site, spec)
+        version.routes[90] = record
+        version.bodies[record.body_key] = record
+        with patch("trident.backend.compile_launcher") as compile_launcher:
+            for _ in range(2):
+                gm._commit_function_route_update(site, spec, 91, 91, ("epoch",))
+        compile_launcher.assert_not_called()
+        version.installer.assert_called_once_with(91, record.fn)
+        assert version.routes == {90: record, 91: record}
+        assert site.route_update_count == 1
+
+    def test_conflict_clears_map_and_disables_future_installs(self):
+        gm, site, spec = TridentGraphModule(lambda x: x), make_site(), make_spec()
+        version = site.active_function_version
+        record = record_for(site, spec)
+        version.routes[90] = record
+        version.bodies[record.body_key] = record
+        with self.assertWarnsRegex(RuntimeWarning, "route conflict"):
+            gm._commit_function_route_update(
+                site, replace(spec, cubin=b"different"), 90, 90, ("epoch",)
+            )
+        gm._commit_function_route_update(site, spec, 91, 91, ("epoch",))
+        version.clearer.assert_called_once()
+        version.installer.assert_not_called()
+        assert version.disabled
+        assert version.routes == version.bodies == {}
+
+    def test_stale_pending_is_discarded(self):
+        gm, site = TridentGraphModule(lambda x: x), make_site()
+        with patch("trident.backend.compile_launcher") as compile_launcher:
+            gm._commit_function_route_update(site, make_spec(), 91, 91, ("old",))
+        compile_launcher.assert_not_called()
+        site.active_function_version.installer.assert_not_called()
+
+    def check_failed_update_does_not_publish_or_execute_again(self, failure):
+        gm, site, spec = TridentGraphModule(lambda x: x), make_site(), make_spec()
+        record = record_for(site, spec)
+        version = site.active_function_version
+        if failure == "install":
+            version.installer.side_effect = RuntimeError("install failure")
+        with (
+            patch(
+                "trident.backend.compile_launcher",
+                return_value=record,
+                side_effect=RuntimeError("compile failure")
+                if failure == "compile"
+                else None,
+            ),
+            self.assertWarnsRegex(RuntimeWarning, f"{failure} failure"),
+        ):
+            gm._commit_function_route_update(site, spec, 91, 91, ("epoch",))
+        record.fn.assert_not_called()
+        assert version.routes == version.bodies == {}
+
+    def test_call_keeps_host_alive_through_pending_commit(self):
+        gm = TridentGraphModule(lambda x: x)
+        events = []
+
+        class Engine:
+            def __del__(self):
+                events.append("destroyed")
+
+        gm._compiled_sub_modules = [_CompiledSubModule(None, Engine(), {})]
+        old = weakref.ref(gm._compiled_sub_modules[0].engine)
+
+        def execute(value):
+            gm._compiled_sub_modules = []
+            gc.collect()
+            assert old() is not None
+            gm._pending_dispatch_update = (None, None, None)
+            return value
+
+        def commit(*args):
+            gc.collect()
+            assert old() is not None
+            events.append("committed")
+
+        gm.executor = execute
+        with patch.object(gm, "_commit_dispatch_update", side_effect=commit):
+            assert gm(42) == 42
+        gc.collect()
+        assert events == ["committed", "destroyed"]
+        assert gm._pending_dispatch_update is None
+
+    def check_partial_host_initialization_clears_unpublished_map(self, failure):
+        gm, site, spec = TridentGraphModule(lambda x: x), make_site(), make_spec()
+        site.host_id = 0
+        site.function_route_spec = FunctionRouteSpec(
+            "unit",
+            (RouteFieldSpec(0, 0, 1024, "align32", "align16", 0, 28),),
+            (),
+            (),
+            (0,),
+        )
+        site.seed_spec, site.seed_key = spec, 90
+        site.active_function_version = None
+        gm._dispatch_sites = [site]
+        engine = Mock()
+        engine.raw_lookup.side_effect = [11, 12, 0]
+        install = Mock(return_value="failed" if failure == "seed" else None)
+        clear = Mock()
+        fake_runtime = SimpleNamespace(**vars(runtime))
+        fake_runtime.Function = SimpleNamespace(
+            __from_mlir_packed_safe_call__=Mock(side_effect=[install, clear])
+        )
+        with gm.ctx, ir.Location.unknown():
+            module = ir.Module.create()
+            with (
+                patch.object(gm, "_exported_symbols", return_value=["main_0"]),
+                patch("trident.backend.passmanager.PassManager"),
+                patch("trident.backend.ExecutionEngine", return_value=engine),
+                patch("trident.backend.runtime", fake_runtime),
+                patch(
+                    "trident.backend.compile_launcher",
+                    return_value=record_for(site, spec),
+                ),
+                self.assertRaises((RuntimeError, AssertionError)),
+            ):
+                gm._compile_sub_module(module, ("main_0",))
+        clear.assert_called_once()
+        assert gm._sub_module_compile_count == 0
+        assert gm._compiled_sub_modules == []
+        assert site.active_function_version is None
+
+    def test_failed_launcher_compile(self):
+        self.check_failed_update_does_not_publish_or_execute_again("compile")
+
+    def test_failed_installer(self):
+        self.check_failed_update_does_not_publish_or_execute_again("install")
+
+    def test_partial_host_seed_failure(self):
+        self.check_partial_host_initialization_clears_unpublished_map("seed")
+
+    def test_partial_host_symbol_failure(self):
+        self.check_partial_host_initialization_clears_unpublished_map("symbol")
+
+    def test_retained_init_traceback_does_not_pin_unpublished_engines(self):
+        gm, site, spec = TridentGraphModule(lambda x: x), make_site(), make_spec()
+        site.host_id = 0
+        site.function_route_spec = FunctionRouteSpec(
+            "unit",
+            (RouteFieldSpec(0, 0, 1024, "align32", "align16", 0, 28),),
+            (),
+            (),
+            (0,),
+        )
+        site.seed_spec, site.seed_key = spec, 90
+        site.active_function_version = None
+        gm._dispatch_sites = [site]
+        refs, clears = [], []
+
+        class Engine:
+            def __init__(self, *args, **kwargs):
+                refs.append(weakref.ref(self))
+
+            def initialize(self):
+                pass
+
+            def raw_lookup(self, symbol):
+                return 1 if "install_" in symbol else 2
+
+        def wrap(pointer, keep_alive_object):
+            def invoke(*args):
+                assert keep_alive_object is not None
+                if pointer == 1:
+                    return "seed failed"
+                clears.append(True)
+
+            return invoke
+
+        def launcher(*args):
+            return LauncherRecord(
+                canonical_body_key(site, spec),
+                spec.cubin,
+                site.arg_schema,
+                Engine(),
+                lambda: None,
+                "launcher",
+            )
+
+        fake_runtime = SimpleNamespace(**vars(runtime))
+        fake_runtime.Function = SimpleNamespace(__from_mlir_packed_safe_call__=wrap)
+        error = None
+        with gm.ctx, ir.Location.unknown():
+            module = ir.Module.create()
+            with (
+                patch.object(gm, "_exported_symbols", return_value=["main_0"]),
+                patch("trident.backend.passmanager.PassManager"),
+                patch("trident.backend.ExecutionEngine", Engine),
+                patch("trident.backend.runtime", fake_runtime),
+                patch("trident.backend.compile_launcher", launcher),
+            ):
+                try:
+                    gm._compile_sub_module(module, ("main_0",))
+                except RuntimeError as exc:
+                    error = exc
+        assert error is not None and error.__traceback__ is not None
+        gc.collect()
+        assert clears == [True]
+        assert len(refs) == 2
+        assert all(ref() is None for ref in refs)

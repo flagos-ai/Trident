@@ -1399,3 +1399,60 @@ class RouteMapBindingUnitTest(unittest.TestCase):
                 gc.collect()
                 self.assertIsNone(old_ref())
                 self.assertIsNone(stale_ref())
+
+
+class FunctionMapUnitTest(unittest.TestCase):
+    def test_one_specialization_and_body_identity(self):
+        from dataclasses import replace
+
+        from trident.triton_dispatch import (
+            ArgSchema,
+            PendingDispatchCase,
+            _operand_jit_compatible,
+            canonical_body_key,
+        )
+
+        spec = PendingDispatchCase(
+            (),
+            (("constant", 1),),
+            b"binary",
+            80,
+            "kernel",
+            (),
+            (),
+            (("const", 1),) * 3,
+            (32, 1, 1),
+            0,
+        )
+        self.assertTrue(_operand_jit_compatible(spec, 0, "align16", 1))
+        self.assertFalse(_operand_jit_compatible(spec, 0, "align16", 2))
+        site = SimpleNamespace(
+            device=0, arg_schema=ArgSchema((0,), ("m",), ("!tvm_ffi_abi.int",), ())
+        )
+        key = canonical_body_key(site, spec)
+        self.assertNotEqual(
+            key, canonical_body_key(site, replace(spec, grid=(("const", 2),) * 3))
+        )
+        self.assertNotEqual(
+            key, canonical_body_key(site, replace(spec, cubin=b"other"))
+        )
+
+    def test_function_route_attribute_and_site_names(self):
+        from trident.triton_dispatch import (
+            FunctionRouteSpec,
+            RouteFieldSpec,
+            function_route_attr,
+        )
+
+        ctx = ir.Context()
+        register_all_dialects(ctx)
+        with ctx, ir.Location.unknown(ctx):
+            route = FunctionRouteSpec(
+                "site-name",
+                (RouteFieldSpec(0, 0, 1024, "align32", "align16", 0, 28),),
+                (),
+                (),
+                (0,),
+            )
+            self.assertEqual(route.sanitized_site, "encoded.736974652d6e616d65")
+            self.assertIn("schema_indices = [0]", str(function_route_attr(route)))

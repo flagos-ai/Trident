@@ -12,7 +12,6 @@ import trident
 import triton
 import triton.language as tl
 from trident.core import ir, passmanager
-from trident.triton_dispatch import route_map_lookup
 
 
 def prune_copy(configs, named_args, **kwargs):
@@ -289,15 +288,17 @@ class DispatchCacheTest(unittest.TestCase):
         self.check_copy(compiled, 49)
         self.assertEqual(stable_copy.benchmark_count, benchmarks)
         self.check_copy(compiled, 50)
-        self.assertEqual(compiled._host_jit_count, 2)
+        self.assertEqual(compiled._host_jit_count, 1)
         self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 1)
-        self.assertEqual(len(compiled._dispatch_sites[0].cases), 2)
+        self.assertEqual(len(compiled._dispatch_sites[0].cases), 0)
 
     def test_routed_equivalent_cubin_across_jit_classes_zero_recompile(self):
         from trident.triton_dispatch import compute_route_key
 
         compiled = trident.jit(stable_b16_wrapper)
-        for n in (48, 64, 49, 50):
+        # All sizes share the align16 JIT class and compiled body, while the
+        # align32 route moves from bucket 64 to bucket 96.
+        for n in (48, 64, 80, 96):
             with self.subTest(n=n):
                 x = torch.arange(n, device="cuda", dtype=torch.float32)
                 y, marker = compiled(x)
@@ -305,27 +306,30 @@ class DispatchCacheTest(unittest.TestCase):
                 self.assertEqual(marker.item(), 16)
                 site = compiled._dispatch_sites[0]
                 self.assertEqual(compiled._host_jit_count, 1)
-                self.assertEqual(len(site.cases), 1)
-                expected_updates = int(n in (49, 50))
+                self.assertEqual(len(site.cases), 0)
+                self.assertEqual(compiled._launcher_compile_count, 1)
+                self.assertEqual(compiled._dispatcher_compile_count, 1)
+                self.assertEqual(compiled._sub_module_compile_count, 1)
+                version = site.active_function_version
+                self.assertEqual(len(version.bodies), 1)
+                expected_updates = int(n in (80, 96))
                 self.assertEqual(site.fallback_call_count, expected_updates)
                 self.assertEqual(site.route_update_count, expected_updates)
-                self.assertIsNotNone(site.route_spec)
-                aligned_key = compute_route_key(site.route_spec, 48)
-                unaligned_key = compute_route_key(site.route_spec, 49)
-                self.assertNotEqual(aligned_key, unaligned_key)
+                self.assertIsNotNone(site.function_route_spec)
+                key_48 = compute_route_key(site.function_route_spec, 48)
+                key_80 = compute_route_key(site.function_route_spec, 80)
+                self.assertEqual(key_48, 15)
+                self.assertEqual(key_80, 17)
+                self.assertEqual(
+                    compute_route_key(site.function_route_spec, 64), key_48
+                )
+                self.assertEqual(
+                    compute_route_key(site.function_route_spec, 96), key_80
+                )
                 if expected_updates:
-                    self.assertEqual(
-                        site.route_map[unaligned_key], site.route_map[aligned_key]
-                    )
-                    self.assertEqual(
-                        route_map_lookup(site.active_route_ptr, unaligned_key),
-                        site.route_map[aligned_key],
-                    )
+                    self.assertIs(version.routes[key_80], version.routes[key_48])
                 else:
-                    self.assertNotIn(unaligned_key, site.route_map)
-                    self.assertEqual(
-                        route_map_lookup(site.active_route_ptr, unaligned_key), 0
-                    )
+                    self.assertNotIn(key_80, version.routes)
 
     def test_small_route_boundaries_execute_dynamic_grid(self):
         for wrapper in (stable_wrapper, log_wrapper):
@@ -347,18 +351,15 @@ class DispatchCacheTest(unittest.TestCase):
                     self.assertEqual(marker.item(), 512)
                 if n == 4:
                     first = compiled._dispatch_sites[0]
-                    self.assertIsNotNone(first.route_spec)
-                    four_index = compute_route_key(first.route_spec, 4)
-                    eight_index = compute_route_key(first.route_spec, 8)
+                    self.assertIsNotNone(first.function_route_spec)
+                    four_index = compute_route_key(first.function_route_spec, 4)
+                    eight_index = compute_route_key(first.function_route_spec, 8)
                     self.assertNotEqual(four_index, eight_index)
-                    self.assertEqual(
-                        route_map_lookup(first.active_route_ptr, eight_index), 0
-                    )
+                    self.assertNotIn(eight_index, first.active_function_version.routes)
+                    self.assertEqual(len(first.cases), 0)
                 elif n == 8:
                     self.assertEqual(first.fallback_call_count, 1)
-                    self.assertNotEqual(
-                        route_map_lookup(first.active_route_ptr, eight_index), 0
-                    )
+                    self.assertIn(eight_index, first.active_function_version.routes)
         # No newly observed joint keys remain in this complete replay.
         before = sum(site.fallback_call_count for site in compiled._dispatch_sites)
         for n in order:
@@ -375,26 +376,32 @@ class DispatchCacheTest(unittest.TestCase):
         self.check_copy(compiled, 1266)
         self.check_copy(compiled, 1248)
         site = compiled._dispatch_sites[0]
-        self.assertIsNotNone(site.route_spec)
-        self.assertIn(90, site.route_map)
-        self.assertIn(89, site.route_map)
-        self.assertNotEqual(site.route_map[90], site.route_map[89])
+        self.assertIsNotNone(site.function_route_spec)
+        self.assertIn(90, site.active_function_version.routes)
+        self.assertIn(89, site.active_function_version.routes)
+        self.assertEqual(len(site.cases), 0)
+        self.assertEqual(len(site.active_function_version.bodies), 2)
+        self.assertNotEqual(
+            site.active_function_version.routes[90],
+            site.active_function_version.routes[89],
+        )
         counts = (
             compiled._sub_module_compile_count,
             compiled._host_jit_count,
             compiled._dispatcher_compile_count,
+            compiled._launcher_compile_count,
             len(site.cases),
         )
         updates = site.route_update_count
         fallbacks = site.fallback_call_count
         module = compiled._sub_modules[0]
         entry = compiled._compiled_sub_modules[0]
-        buf = site.active_route_ptr
+        version = site.active_function_version
         with (
             patch(
-                "trident.backend.apply_dispatch_update_to_trial",
-                side_effect=AssertionError("data-only path must not edit IR"),
-            ) as apply,
+                "trident.backend.compile_launcher",
+                side_effect=AssertionError("data-only path must not compile launchers"),
+            ) as launcher,
             patch(
                 "trident.backend.ExecutionEngine",
                 side_effect=AssertionError("data-only path must not create engines"),
@@ -405,15 +412,16 @@ class DispatchCacheTest(unittest.TestCase):
                 side_effect=AssertionError("data-only path must not compile"),
             ) as compile_trial,
         ):
+            self.check_copy(compiled, 1266)
+            self.assertEqual(site.fallback_call_count, fallbacks)
             self.check_copy(compiled, 1264)
             self.assertEqual(site.fallback_call_count, fallbacks + 1)
             self.assertEqual(site.route_update_count, updates + 1)
-            self.assertEqual(site.route_map[91], site.route_map[89])
-            self.assertEqual(route_map_lookup(buf, 91), site.route_map[89])
+            self.assertIs(version.routes[91], version.routes[89])
             self.check_copy(compiled, 1264)
             self.check_copy(compiled, 1266)
             self.assertEqual(site.fallback_call_count, fallbacks + 1)
-            apply.assert_not_called()
+            launcher.assert_not_called()
             engine.assert_not_called()
             compile_trial.assert_not_called()
         self.assertEqual(
@@ -421,34 +429,47 @@ class DispatchCacheTest(unittest.TestCase):
                 compiled._sub_module_compile_count,
                 compiled._host_jit_count,
                 compiled._dispatcher_compile_count,
+                compiled._launcher_compile_count,
                 len(site.cases),
             ),
             counts,
         )
         self.assertIs(compiled._sub_modules[0], module)
         self.assertIs(compiled._compiled_sub_modules[0], entry)
-        self.assertEqual(site.active_route_ptr, buf)
+        self.assertIs(site.active_function_version, version)
 
-    def test_routed_offset_slice_uses_static_residual_case(self):
+    def test_routed_offset_slice_does_not_learn(self):
+        from unittest.mock import patch
+
+        from trident.triton_dispatch import execute_fallback
+
         compiled = trident.jit(stable_wrapper)
         self.check_copy(compiled, 48)
         site = compiled._dispatch_sites[0]
-        self.assertIsNotNone(site.route_spec)
-        original_routes = dict(site.route_map)
+        self.assertIsNotNone(site.function_route_spec)
+        original_routes = dict(site.active_function_version.routes)
         x = torch.arange(49, device="cuda", dtype=torch.float32)[1:]
         before = site.fallback_call_count
-        y, marker = compiled(x)
+        with patch(
+            "trident.triton_dispatch.execute_fallback", wraps=execute_fallback
+        ) as fallback:
+            y, marker = compiled(x)
+        fallback.assert_called_once()
+        self.assertFalse(fallback.call_args.args[-2])  # Residual miss: learn=False.
         torch.testing.assert_close(y, x)
         self.assertEqual(marker.item(), 512)
         self.assertEqual(site.fallback_call_count, before + 1)
-        self.assertEqual(site.route_map, original_routes)
-        # The static residual alternative should cover this offset on later calls.
+        self.assertIsNone(compiled._pending_dispatch_update)
+        self.assertEqual(len(site.cases), 0)
+        self.assertEqual(site.active_function_version.routes, original_routes)
+        # Residual misses run fallback every time and never install a route.
         torch.testing.assert_close(compiled(x)[0], x)
-        self.assertEqual(site.fallback_call_count, before + 1)
+        self.assertEqual(site.fallback_call_count, before + 2)
+        self.assertEqual(site.active_function_version.routes, original_routes)
         self.check_copy(compiled, 48)
-        self.assertEqual(site.fallback_call_count, before + 1)
+        self.assertEqual(site.fallback_call_count, before + 2)
 
-    def test_routed_new_body_migrates_routes_only_affected_host(self):
+    def test_routed_new_body_compiles_only_launcher(self):
         compiled = trident.jit(stable_wrapper)
         self.check_copy(compiled, 1266)
         self.check_copy(compiled, 65)  # Publish an additional old-body route.
@@ -459,27 +480,27 @@ class DispatchCacheTest(unittest.TestCase):
         self.assertEqual(len(compiled._compiled_sub_modules), 2)
         other = compiled._compiled_sub_modules[1]
         entry = compiled._compiled_sub_modules[0]
-        buf = site.active_route_ptr
-        routes = dict(site.route_map)
+        version = site.active_function_version
+        routes = dict(site.active_function_version.routes)
         counts = (
             compiled._sub_module_compile_count,
             compiled._host_jit_count,
             compiled._dispatcher_compile_count,
+            compiled._launcher_compile_count,
         )
         self.check_copy(compiled, 1248)  # New aligned body for main_0.
-        self.assertEqual(compiled._sub_module_compile_count, counts[0] + 1)
-        self.assertEqual(compiled._host_jit_count, counts[1] + 1)
+        self.assertEqual(compiled._sub_module_compile_count, counts[0])
+        self.assertEqual(compiled._host_jit_count, counts[1])
         self.assertEqual(compiled._dispatcher_compile_count, counts[2])
         self.assertIs(compiled._compiled_sub_modules[1], other)
-        self.assertIsNot(compiled._compiled_sub_modules[0], entry)
-        self.assertNotEqual(site.active_route_ptr, buf)
-        for index, cid in routes.items():
-            self.assertEqual(site.route_map[index], cid)
-            self.assertEqual(route_map_lookup(site.active_route_ptr, index), cid)
-            self.assertEqual(route_map_lookup(buf, index), cid)
-        self.assertEqual(
-            route_map_lookup(buf, 89), 0
-        )  # Old module cannot see the new case id.
+        self.assertIs(compiled._compiled_sub_modules[0], entry)
+        self.assertIs(site.active_function_version, version)
+        self.assertEqual(compiled._launcher_compile_count, counts[3] + 1)
+        self.assertEqual(len(site.cases), 0)
+        for index, record in routes.items():
+            self.assertIs(version.routes[index], record)
+        self.assertIn(89, version.routes)
+        self.assertIn(version.routes[89].body_key, version.bodies)
         before = site.fallback_call_count
         for n in (1266, 65, 1248):
             self.check_copy(compiled, n)
@@ -491,13 +512,13 @@ class DispatchCacheTest(unittest.TestCase):
             x = torch.zeros(n, device="cuda")
             compiled(x)
             torch.testing.assert_close(x, torch.ones_like(x))
-        self.assertIsNotNone(compiled._dispatch_sites[0].route_spec)
+        self.assertIsNotNone(compiled._dispatch_sites[0].function_route_spec)
         x = torch.zeros(1264, device="cuda")
         compiled(x)
         compiled(x)
         torch.testing.assert_close(x, torch.full_like(x, 2))
 
-    def test_routed_trial_failure_preserves_map_and_published_routes(self):
+    def test_routed_launcher_failure_preserves_map_and_published_routes(self):
         from unittest.mock import patch
 
         compiled = trident.jit(stable_wrapper)
@@ -505,24 +526,23 @@ class DispatchCacheTest(unittest.TestCase):
         site = compiled._dispatch_sites[0]
         module = compiled._sub_modules[0]
         entry = compiled._compiled_sub_modules[0]
-        buf = site.active_route_ptr
-        routes = dict(site.route_map)
+        version = site.active_function_version
+        routes = dict(site.active_function_version.routes)
         slots = {
             sym: cell.value
             for sym, cell in compiled._dispatcher_state.slot_cells.items()
         }
-        with patch.object(
-            compiled,
-            "_compile_sub_module",
+        with patch(
+            "trident.backend.compile_launcher",
             side_effect=RuntimeError("routed trial failure"),
         ):
             with self.assertWarnsRegex(RuntimeWarning, "routed trial failure"):
                 self.check_copy(compiled, 1248)
         self.assertIs(compiled._sub_modules[0], module)
         self.assertIs(compiled._compiled_sub_modules[0], entry)
-        self.assertEqual(site.active_route_ptr, buf)
-        self.assertEqual(site.route_map, routes)
-        self.assertEqual(route_map_lookup(buf, 89), 0)
+        self.assertIs(site.active_function_version, version)
+        self.assertEqual(site.active_function_version.routes, routes)
+        self.assertNotIn(89, version.routes)
         self.assertEqual(
             {
                 sym: cell.value
@@ -847,7 +867,9 @@ class FlagGemsIntegrationTest(unittest.TestCase):
             torch.testing.assert_close(y, x)
             self.assertEqual(marker.item(), 512)
         self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 1)
-        self.assertEqual(compiled._host_jit_count, 2)
+        self.assertEqual(compiled._host_jit_count, 1)
+        self.assertIsNotNone(compiled._dispatch_sites[0].function_route_spec)
+        self.assertEqual(len(compiled._dispatch_sites[0].cases), 0)
         # Cross-check the real ConfigCache key and each guard interval.
         from trident.triton_dispatch import build_tuner_guard
 
