@@ -21,6 +21,7 @@
 #include "trident/core/Dialect/TVMFFI/API/IR/TVMFFIOps.h"
 #include "trident/core/Dialect/TVMFFI/API/IR/TVMFFITypes.h"
 #include "trident/core/Dialect/TVMFFI/API/Transforms/LowerTVMFFIAPIKernelLaunch.h"
+#include <functional>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <mlir/Dialect/Arith/IR/Arith.h>
@@ -46,6 +47,75 @@ namespace trident::tvm_ffi::api {
 #define GEN_PASS_DEF_LOWERTVMFFIAPIKERNELLAUNCH
 #include "trident/core/Dialect/TVMFFI/API/Transforms/Passes.h.inc"
 
+/// Preserve dispatch ordering: a selected case yields its result (including
+/// failure) directly; only a false dispatch predicate enters the next case.
+class LowerTVMFFIAPITritonDispatchOp final
+    : public mlir::OpConversionPattern<TritonDispatchOp> {
+public:
+  LowerTVMFFIAPITritonDispatchOp(mlir::TypeConverter &converter,
+                                 mlir::MLIRContext *context)
+      : OpConversionPattern(converter, context, mlir::PatternBenefit(2)) {}
+
+  mlir::LogicalResult
+  matchAndRewrite(TritonDispatchOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rewriter) const override {
+    mlir::Location loc = op.getLoc();
+    auto inlineBody = [&](mlir::Region &region) -> mlir::Value {
+      auto yield = mlir::cast<DispatchYieldOp>(region.front().getTerminator());
+      mlir::Value value = yield.getValue();
+      rewriter.eraseOp(yield);
+      rewriter.inlineBlockBefore(&region.front(), rewriter.getInsertionBlock(),
+                                 rewriter.getInsertionPoint());
+      return value;
+    };
+    auto buildCondition = [&](mlir::ArrayAttr clauses) -> mlir::Value {
+      mlir::Value caseCondition;
+      for (mlir::Attribute clause : clauses) {
+        mlir::Value clauseCondition =
+            mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 1);
+        for (mlir::Attribute guard : mlir::cast<mlir::ArrayAttr>(clause)) {
+          auto operandGuard = mlir::cast<OperandGuardAttr>(guard);
+          mlir::Value operand =
+              op.getDispatchOperands()[operandGuard.getIndex()];
+          if (mlir::Value check =
+                  operandGuard.getGuard().buildCheck(rewriter, loc, operand))
+            clauseCondition = mlir::arith::AndIOp::create(
+                rewriter, loc, clauseCondition, check);
+        }
+        caseCondition = caseCondition
+                            ? mlir::arith::OrIOp::create(
+                                  rewriter, loc, caseCondition, clauseCondition)
+                                  .getResult()
+                            : clauseCondition;
+      }
+      return caseCondition;
+    };
+    // Recursion keeps each next predicate in the preceding else block and
+    // each case's grid computation in that case's then block.
+    std::function<mlir::Value(unsigned)> lowerCase = [&](unsigned index) {
+      if (index == op.getCases().size())
+        return inlineBody(op.getRegions()[index]);
+      mlir::Value condition =
+          buildCondition(mlir::cast<mlir::ArrayAttr>(op.getCases()[index]));
+      auto branch = mlir::scf::IfOp::create(rewriter, loc, op->getResultTypes(),
+                                            condition, true);
+      {
+        mlir::OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(branch.thenBlock());
+        mlir::Value value = inlineBody(op.getRegions()[index]);
+        mlir::scf::YieldOp::create(rewriter, loc, value);
+        rewriter.setInsertionPointToStart(branch.elseBlock());
+        mlir::Value next = lowerCase(index + 1);
+        mlir::scf::YieldOp::create(rewriter, loc, next);
+      }
+      return branch.getResult(0);
+    };
+    mlir::Value result = lowerCase(0);
+    rewriter.replaceOp(op, result);
+    return mlir::success();
+  }
+};
+
 /// Expand specialization contracts into checks and explicit Monad Results.
 class LowerTVMFFIAPIKernelLaunchOp final
     : public mlir::OpConversionPattern<tvm_ffi::api::KernelLaunchOp> {
@@ -55,6 +125,10 @@ public:
   mlir::LogicalResult
   matchAndRewrite(tvm_ffi::api::KernelLaunchOp op, OpAdaptor adaptor,
                   mlir::ConversionPatternRewriter &rewriter) const override {
+    // The dispatch must move this launch into its selected branch first.
+    if (op->getParentOfType<TritonDispatchOp>())
+      return rewriter.notifyMatchFailure(op,
+                                         "enclosing dispatch must lower first");
     mlir::Location const loc = op.getLoc();
     mlir::ArrayAttr const specializations = op.getSpecializationsAttr();
     auto materializeOperand =
@@ -72,17 +146,8 @@ public:
          llvm::zip(specializations
                        .getAsRange<tvm_ffi::api::SpecializationAttrInterface>(),
                    op.getKernelOperands())) {
-      // Constant checks compare ABI values directly, including semantic
-      // strings.
-      mlir::Value const operand =
-          mlir::isa<tvm_ffi::api::ConstantSpecializationAttr>(specialization)
-              ? source
-              : materializeOperand(specialization, source);
-      if (!operand) {
-        return op.emitOpError("failed to materialize a native kernel operand");
-      }
       if (mlir::Value const check =
-              specialization.buildCheck(rewriter, loc, operand)) {
+              specialization.buildCheck(rewriter, loc, source)) {
         allChecks =
             mlir::arith::AndIOp::create(rewriter, loc, allChecks, check);
       }
@@ -106,7 +171,8 @@ public:
                  op.getKernelOperands()),
              [](auto it) -> bool {
                auto [specialization, source] = it;
-               return !mlir::isa<tvm_ffi::api::ConstantSpecializationAttr>(
+               return !mlir::isa<tvm_ffi::api::ConstantSpecializationAttr,
+                                 tvm_ffi::api::IntRangeGuardAttr>(
                    specialization);
              })) {
       mlir::Value const operand = materializeOperand(specialization, source);
@@ -196,7 +262,8 @@ public:
       return {};
     });
 
-    target.addIllegalOp<tvm_ffi::api::KernelLaunchOp>();
+    target.addIllegalOp<tvm_ffi::api::KernelLaunchOp, TritonDispatchOp,
+                        DispatchYieldOp>();
     target.addLegalDialect<
         dlpack::DLPackDialect, mlir::BuiltinDialect, mlir::LLVM::LLVMDialect,
         mlir::arith::ArithDialect, mlir::cf::ControlFlowDialect,
@@ -217,8 +284,8 @@ public:
 
 void populateLowerTVMFFIAPIKernelLaunchConversionPatterns(
     mlir::RewritePatternSet &patterns, mlir::TypeConverter &typeConverter) {
-  patterns.add<LowerTVMFFIAPIKernelLaunchOp>(typeConverter,
-                                             patterns.getContext());
+  patterns.add<LowerTVMFFIAPITritonDispatchOp, LowerTVMFFIAPIKernelLaunchOp>(
+      typeConverter, patterns.getContext());
 }
 
 } // namespace trident::tvm_ffi::api

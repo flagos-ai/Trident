@@ -7,6 +7,8 @@ import copy
 import gc
 import inspect
 import operator
+import time
+import warnings
 from collections.abc import Callable
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Final
@@ -31,7 +33,7 @@ from trident.core import (
     register_all_dialects,
     register_all_passes,
 )
-from trident.core.dialects import transform, tvm_ffi
+from trident.core.dialects import gpu, transform, tvm_ffi
 from trident.core.execution_engine import ExecutionEngine
 from trident.ffi import Exception
 from trident.utils.runtime import find_runtime_libraries
@@ -42,6 +44,10 @@ from .guards import parse_guards
 from .guards.scope import Scope
 from .guards.tree import Root
 from .importer import TridentFxImporter
+from .triton_dispatch import (
+    apply_dispatch_update_to_trial,
+    capture_triton_tuners,
+)
 
 if TYPE_CHECKING:
     from torch.export.dynamic_shapes import _DimHint
@@ -72,13 +78,41 @@ class TridentGraphModule:
     """
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        result = self.executor(*args, **kwargs)
-        if isinstance(result, Exception):
-            kind = result.get_kind()
-            if kind == "GuardMiss":
-                return self.compile(*args, **kwargs)
-            raise RuntimeError(f"Compiled execution failed: {kind}")
-        return result
+        self._pending_dispatch_update = None
+        self._pending_fallback_error = None
+        try:
+            result = self.executor(*args, **kwargs)
+            if self._pending_fallback_error is not None:
+                raise self._pending_fallback_error
+            if isinstance(result, Exception):
+                kind = result.get_kind()
+                if kind == "GuardMiss":
+                    return self.compile(*args, **kwargs)
+                raise RuntimeError(f"Compiled execution failed: {kind}")
+            if self._pending_dispatch_update is not None:
+                site, spec = self._pending_dispatch_update
+                with self.ctx, ir.Location.unknown(self.ctx):
+                    trial = self._sub_modules[site.host_id].operation.clone().opview
+                    try:
+                        records = apply_dispatch_update_to_trial(trial, site, spec)
+                        if records is not None:
+                            executor = self.stub_compile_with_replacement(
+                                site.host_id, trial
+                            )
+                            self._sub_modules[site.host_id] = trial
+                            site.cases = records
+                            self.executor = executor
+                        else:
+                            trial.operation.erase()
+                    except BaseException as exc:
+                        trial.operation.erase()
+                        warnings.warn(
+                            f"Triton dispatch update discarded: {exc}", RuntimeWarning
+                        )
+            return result
+        finally:
+            self._pending_dispatch_update = None
+            self._pending_fallback_error = None
 
     def __init__(
         self,
@@ -95,6 +129,11 @@ class TridentGraphModule:
         self._sub_modules: list[ir.Module] = []
         self._dispatcher: Root = Root()
         self.executor: Callable[..., Any] = self.compile
+        self._dispatch_sites = []
+        self._host_capture_count = 0
+        self._host_jit_count = 0
+        self._pending_dispatch_update = None
+        self._pending_fallback_error = None
 
     def __name__(self) -> str:
         return self.fn.__name__
@@ -105,11 +144,12 @@ class TridentGraphModule:
 
         bound: inspect.BoundArguments = self._signature.bind(*args, **kwargs)
         bound.apply_defaults()
-        exported_gm, gs = torch._dynamo.export(
-            self.fn,
-            aten_graph=True,
-            assume_static_by_default=not self.dynamic,
-        )(*args, **kwargs)
+        with capture_triton_tuners():
+            exported_gm, gs = torch._dynamo.export(
+                self.fn,
+                aten_graph=True,
+                assume_static_by_default=not self.dynamic,
+            )(*args, **kwargs)
         fake_args, fake_kwargs, fake_mode = _extract_fake_inputs(
             exported_gm, args, kwargs
         )
@@ -177,20 +217,43 @@ class TridentGraphModule:
                     dimension = dimension + operator.index(round(offset))
                 shape[dimension_index] = dimension
             dynamic_shapes[value] = shape
-        exported_program: torch.export.ExportedProgram = torch.export.export(
-            copy.deepcopy(exported_gm),
-            args,
-            kwargs,
-            dynamic_shapes=dynamic_shapes,
-            strict=False,
-        )
-        warmup_result = torch.fx.Interpreter(exported_program.module()).run(
+        with capture_triton_tuners():
+            exported_program: torch.export.ExportedProgram = torch.export.export(
+                copy.deepcopy(exported_gm),
+                args,
+                kwargs,
+                dynamic_shapes=dynamic_shapes,
+                strict=False,
+            )
+        warmup_values = {}
+
+        class CaptureInterpreter(torch.fx.Interpreter):
+            def run_node(interpreter, node):
+                args_, kwargs_ = interpreter.fetch_args_kwargs_from_env(node)
+                result = super().run_node(node)
+                if getattr(node.target, "__name__", "") in (
+                    "triton_kernel_wrapper_functional",
+                    "triton_kernel_wrapper_mutation",
+                ):
+                    values = dict(kwargs_["kwargs"])
+                    if isinstance(result, dict):
+                        values.update(result)
+                    warmup_values[node.name] = values
+                return result
+
+        warmup_result = CaptureInterpreter(exported_program.module()).run(
             *pytree.tree_leaves(exported_program.example_inputs)
         )
+        self._host_capture_count += 1
 
         self._output_spec: pytree.TreeSpec = pytree.tree_structure(warmup_result)
 
-        importer = TridentFxImporter(context=self.ctx, specialization_id=index)
+        importer = TridentFxImporter(
+            context=self.ctx,
+            specialization_id=index,
+            owner=self,
+            warmup_values=warmup_values,
+        )
         main_func_name = f"main_{index}"
 
         # Describe original parameters and execution-local FX input bindings.
@@ -267,6 +330,16 @@ class TridentGraphModule:
             input_types=input_types,
             input_paths=input_paths,
         )
+        warmup_values.clear()
+        for site in self._dispatch_sites:
+            tuner = site.source_tuner
+            for name, empty in (
+                ("nargs", None),
+                ("_last_benchmark_args", ()),
+                ("_last_benchmark_meta", {}),
+            ):
+                if tuner is not None and hasattr(tuner, name):
+                    setattr(tuner, name, empty)
         torch._dynamo.reset()
         self._dispatcher.add(parse_guards(gs), input_types, main_func_name)
         self._sub_modules.append(importer.module)
@@ -274,19 +347,26 @@ class TridentGraphModule:
         gc.collect()
         return warmup_result
 
-    def stub_compile(self) -> Callable[..., Any]:
+    def stub_compile_with_replacement(self, host_id, trial_module):
+        modules = list(self._sub_modules)
+        modules[host_id] = trial_module
+        return self.stub_compile(modules)
+
+    def stub_compile(self, modules=None) -> Callable[..., Any]:
         """Build the combined module and semantic dispatcher, lower it,
         JIT-compile, and return a callable executor.
 
         Called after each export to include the new specialization.
         """
+        started = time.perf_counter()
         # Merge cloned sub-modules so repeated compilation preserves the originals.
         fn_file: str = inspect.getfile(self.fn)
         _, fn_line = inspect.getsourcelines(self.fn)
         combined: ir.Module = ir.Module.create(
             loc=ir.Location.file(fn_file, fn_line, col=0, context=self.ctx)
         )
-        for sub_mod in self._sub_modules:
+        seen_binaries = set()
+        for sub_mod in self._sub_modules if modules is None else modules:
             with self.ctx, sub_mod.operation.location:
                 for attr_name in sub_mod.operation.attributes:
                     if (
@@ -297,10 +377,21 @@ class TridentGraphModule:
                             sub_mod.operation.attributes[attr_name]
                         )
 
-                transform.interpreter.copy_symbols_and_merge_into(
-                    combined.operation,
-                    sub_mod.operation,
-                )
+                clone = sub_mod.operation.clone().opview
+                try:
+                    for op in list(clone.body.operations):
+                        if isinstance(op, gpu.BinaryOp):
+                            name = op.sym_name.value
+                            if name in seen_binaries:
+                                op.operation.erase()
+                            else:
+                                seen_binaries.add(name)
+                    transform.interpreter.copy_symbols_and_merge_into(
+                        combined.operation,
+                        clone.operation,
+                    )
+                finally:
+                    clone.operation.erase()
 
         self._build_dispatcher(combined)
 
@@ -356,6 +447,8 @@ class TridentGraphModule:
 
             if isinstance(result, Exception):
                 kind = result.get_kind()
+                if self._pending_fallback_error is not None:
+                    return result
                 if kind != "GuardMiss":
                     raise RuntimeError(f"Compiled execution failed: {kind}")
                 return result
@@ -365,9 +458,12 @@ class TridentGraphModule:
             )
             return pytree.tree_unflatten(leaves, self._output_spec)
 
-        return runtime_utils.kwargs_wrapper.make_kwargs_wrapper_from_signature(
+        executor = runtime_utils.kwargs_wrapper.make_kwargs_wrapper_from_signature(
             invoke, self._signature
         )
+        self._host_jit_count += 1
+        self._last_host_jit_seconds = time.perf_counter() - started
+        return executor
 
     def _build_dispatcher(self, combined: ir.Module) -> None:
         """Generate the ordered guard tree directly as an execute-region CFG."""

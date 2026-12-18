@@ -37,12 +37,34 @@ def TVMFFIAPI_VariableSpecializationAttr
   let mnemonic = "variable_specialization";
   let summary = "Triton variable specialization assumption";
   let parameters = (ins "::mlir::TypeAttr":$kind,
-      DefaultValuedParameter<"uint64_t", "1">:$divisibility);
-  // clang-format off
-  let assemblyFormat = [{
-    `<` `kind` `=` $kind (`,` `divisibility` `=` $divisibility^)? `>`
-  }];
-  // clang-format on
+      DefaultValuedParameter<"uint64_t", "1">:$divisibility,
+      DefaultValuedParameter<"bool", "false">:$isUnsigned,
+      DefaultValuedParameter<"int64_t", "-1">:$dtypeCode,
+      DefaultValuedParameter<"int64_t", "0">:$dtypeBits,
+      DefaultValuedParameter<"int64_t", "0">:$dtypeLanes,
+      DefaultValuedParameter<"bool", "false">:$excludeOne,
+      DefaultValuedParameter<"uint64_t", "1">:$notDivisible,
+      DefaultValuedParameter<"bool", "false">:$excludeI32);
+  let hasCustomAssemblyFormat = 1;
+  let genVerifyDecl = 1;
+}
+
+def TVMFFIAPI_IntRangeGuardAttr
+    : AttrDef<TVMFFIAPI_Dialect, "IntRangeGuard",
+              [DeclareAttrInterfaceMethods<
+                  TVMFFIAPI_SpecializationAttrInterface>]> {
+  let mnemonic = "int_range_guard";
+  let parameters = (ins "int64_t":$lower, "int64_t":$upper);
+  let assemblyFormat = "`<` `lower` `=` $lower `,` `upper` `=` $upper `>`";
+  let genVerifyDecl = 1;
+}
+
+def TVMFFIAPI_OperandGuardAttr : AttrDef<TVMFFIAPI_Dialect, "OperandGuard"> {
+  let mnemonic = "operand_guard";
+  let parameters = (ins "int64_t":$index,
+      "::trident::tvm_ffi::api::SpecializationAttrInterface":$guard);
+  let assemblyFormat = "`<` `index` `=` $index `,` `guard` `=` $guard `>`";
+  let genVerifyDecl = 1;
 }
 
 #endif // TRIDENT_CORE_DIALECT_TVMFFI_API_IR_TVMFFIATTRS_TD_

@@ -80,17 +80,13 @@ module attributes {gpu.container_module} {
 // CHECK: %[[GUARD_TENSOR:[a-zA-Z0-9_]+]] = tvm_ffi_abi.as %[[GUARD_OBJECT]]
 // CHECK: %[[GUARD_DATA:[a-zA-Z0-9_]+]] = dlpack.tensor.data %[[GUARD_TENSOR]]
 // CHECK: llvm.ptrtoint %[[GUARD_DATA]]
-// CHECK: llvm.urem
+// CHECK: arith.remui
 // CHECK: %[[TENSOR_CHECKS:[a-zA-Z0-9_]+]] = arith.andi
 // CHECK: %[[EXPECTED:[a-zA-Z0-9_]+]] = tvm_ffi_abi.constant.int 1
 // CHECK: %[[CONSTANT_CHECK:[a-zA-Z0-9_]+]] = tvm_ffi_abi.eq %[[SPECIALIZED]], %[[EXPECTED]] : !tvm_ffi_abi.int
 // CHECK: %[[CHECKS_WITH_CONSTANT:[a-zA-Z0-9_]+]] = arith.andi %[[TENSOR_CHECKS]], %[[CONSTANT_CHECK]]
-// CHECK: %[[FLOAT_VALUE:[a-zA-Z0-9_]+]] = tvm_ffi_abi.get %[[FLOAT:[a-zA-Z0-9_]+]]
-// CHECK: %[[CAST:[a-zA-Z0-9_]+]] = builtin.unrealized_conversion_cast
-// CHECK: llvm.urem
-// CHECK: llvm.icmp "eq"
-// CHECK: %[[ALL_CHECKS:[a-zA-Z0-9_]+]] = arith.andi
-// CHECK: scf.if %[[ALL_CHECKS]]
+// CHECK-NOT: builtin.unrealized_conversion_cast
+// CHECK: scf.if %[[CHECKS_WITH_CONSTANT]]
 // CHECK: %[[LAUNCH_OBJECT:[a-zA-Z0-9_]+]] = tvm_ffi_abi.get %[[TENSOR]]
 // CHECK: %[[LAUNCH_TENSOR:[a-zA-Z0-9_]+]] = tvm_ffi_abi.as %[[LAUNCH_OBJECT]]
 // CHECK: %[[LAUNCH_DATA:[a-zA-Z0-9_]+]] = dlpack.tensor.data %[[LAUNCH_TENSOR]]
@@ -130,9 +126,13 @@ module attributes {gpu.container_module} {
 // CHECK: %[[BOOL_EQUAL:[a-zA-Z0-9_]+]] = tvm_ffi_abi.eq %[[FLAG]], %[[TRUE]] : !tvm_ffi_abi.bool
 // CHECK: %[[BOOL_CHECK:[a-zA-Z0-9_]+]] = arith.andi %[[INITIAL]], %[[BOOL_EQUAL]] : i1
 // CHECK: %[[VALUE_NATIVE:[a-zA-Z0-9_]+]] = tvm_ffi_abi.get %[[VALUE]]
+// CHECK: arith.cmpi sge, %[[VALUE_NATIVE]]
+// CHECK: arith.cmpi sle, %[[VALUE_NATIVE]]
+// CHECK: %[[RANGE:[a-zA-Z0-9_]+]] = arith.andi
+// CHECK: %[[VALUE_CHECK:[a-zA-Z0-9_]+]] = arith.andi %[[BOOL_CHECK]], %[[RANGE]]
 // CHECK: %[[EXPECTED_FLOAT:[a-zA-Z0-9_.]+]] = tvm_ffi_abi.constant.float 1.000000e+00
 // CHECK: %[[FLOAT_EQUAL:[a-zA-Z0-9_]+]] = tvm_ffi_abi.eq %[[SCALE]], %[[EXPECTED_FLOAT]] : !tvm_ffi_abi.float
-// CHECK: %[[SCALAR_CHECK:[a-zA-Z0-9_]+]] = arith.andi %[[BOOL_CHECK]], %[[FLOAT_EQUAL]] : i1
+// CHECK: %[[SCALAR_CHECK:[a-zA-Z0-9_]+]] = arith.andi %[[VALUE_CHECK]], %[[FLOAT_EQUAL]] : i1
 // CHECK: scf.if %[[SCALAR_CHECK]]
 // CHECK: %[[LAUNCH_VALUE:[a-zA-Z0-9_]+]] = tvm_ffi_abi.get %[[VALUE]]
 // CHECK: %[[LAUNCH_I32:[a-zA-Z0-9_]+]] = arith.trunci %[[LAUNCH_VALUE]] : i64 to i32

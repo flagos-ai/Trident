@@ -304,6 +304,87 @@ mlir::LogicalResult KernelLaunchOp::verify() {
   return mlir::success();
 }
 
+mlir::ParseResult TritonDispatchOp::parseDispatchOperandTypes(
+    mlir::OpAsmParser &parser, llvm::SmallVectorImpl<mlir::Type> &types) {
+  if (parser.parseLParen())
+    return mlir::failure();
+  if (mlir::succeeded(parser.parseOptionalRParen()))
+    return mlir::success();
+  do {
+    mlir::Type type;
+    if (parser.parseType(type))
+      return mlir::failure();
+    types.push_back(type);
+  } while (mlir::succeeded(parser.parseOptionalComma()));
+  return parser.parseRParen();
+}
+
+void TritonDispatchOp::printDispatchOperandTypes(mlir::OpAsmPrinter &printer,
+                                                 mlir::Operation *,
+                                                 mlir::TypeRange types) {
+  printer << "(";
+  llvm::interleaveComma(types, printer,
+                        [&](mlir::Type type) { printer.printType(type); });
+  printer << ")";
+}
+
+mlir::LogicalResult TritonDispatchOp::verify() {
+  auto resultType =
+      mlir::dyn_cast<TVMFFIResultTypeInterface>(getResult().getType());
+  if (!resultType || !mlir::isa<abi::NoneType>(resultType.getPayloadType()))
+    return emitOpError("must return Result<None>");
+  if (getRegions().empty())
+    return emitOpError(
+        "requires at least one region for the trailing fallback");
+  if (getRegions().size() != getCases().size() + 1)
+    return emitOpError(
+        "region count must equal cases count plus one trailing fallback");
+  for (mlir::Attribute entry : getCases()) {
+    auto clauses = mlir::dyn_cast<mlir::ArrayAttr>(entry);
+    if (!clauses || clauses.empty())
+      return emitOpError("each case must be a non-empty array of clauses");
+    for (mlir::Attribute clauseAttr : clauses) {
+      auto clause = mlir::dyn_cast<mlir::ArrayAttr>(clauseAttr);
+      if (!clause)
+        return emitOpError("each clause must be an array of operand guards");
+      for (mlir::Attribute guardAttr : clause) {
+        auto operandGuard = mlir::dyn_cast<OperandGuardAttr>(guardAttr);
+        if (!operandGuard)
+          return emitOpError("each clause element must be an operand_guard");
+        int64_t index = operandGuard.getIndex();
+        if (index < 0 ||
+            static_cast<uint64_t>(index) >= getDispatchOperands().size())
+          return emitOpError("operand guard index is out of bounds");
+        mlir::Type type = getDispatchOperands()[index].getType();
+        auto guard = operandGuard.getGuard();
+        if (mlir::isa<IntRangeGuardAttr>(guard) &&
+            !mlir::isa<mlir::IntegerType, abi::IntType, abi::BoolType>(type))
+          return emitOpError("int_range_guard requires an integer or TVM FFI "
+                             "int/bool operand");
+        if (auto variable = mlir::dyn_cast<VariableSpecializationAttr>(guard);
+            variable && variable.getDtypeBits() > 0 &&
+            !mlir::isa<TensorType, abi::TensorType>(type))
+          return emitOpError("dtype specialization requires a tensor operand");
+      }
+    }
+  }
+  for (mlir::Region &region : getRegions()) {
+    if (!region.hasOneBlock())
+      return emitOpError("each region must contain exactly one block");
+    mlir::Block &block = region.front();
+    if (block.getNumArguments() != 0)
+      return emitOpError("dispatch region blocks must have no arguments");
+    auto yield = block.empty() ? DispatchYieldOp{}
+                               : mlir::dyn_cast<DispatchYieldOp>(block.back());
+    if (!yield)
+      return emitOpError("each region must terminate with dispatch_yield");
+    if (yield.getValue().getType() != getResult().getType())
+      return emitOpError(
+          "dispatch_yield value type must match the dispatch result");
+  }
+  return mlir::success();
+}
+
 mlir::LogicalResult CallOp::verify() {
   auto matches = [](mlir::Type actual, mlir::Type expected) -> bool {
     return actual == expected;

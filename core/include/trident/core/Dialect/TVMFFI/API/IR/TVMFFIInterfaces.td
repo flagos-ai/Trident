@@ -15,7 +15,8 @@ def TVMFFIAPI_SpecializationAttrInterface
   }];
   // clang-format on
   let methods =
-      [InterfaceMethod<"Builds the native specialization check, or returns a "
+      [InterfaceMethod<"Builds the specialization check on the un-truncated "
+                       "source operand, or returns a "
                        "null value when "
                        "the specialization has no runtime precondition.",
                        "::mlir::Value", "buildCheck",

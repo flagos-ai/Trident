@@ -10,6 +10,7 @@ ATen call order, tensor aliases, and mutations are preserved.
 from __future__ import annotations
 
 import operator
+import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import cached_property, reduce
 from typing import Any, TypeAlias, cast
@@ -49,6 +50,8 @@ ImportedValue: TypeAlias = (
 
 
 def _constant_value_attribute(value: Any, name: str) -> ir.Attribute:
+    if value is None:
+        return ir.UnitAttr.get()
     if isinstance(value, tuple):
         return ir.ArrayAttr.get(
             [
@@ -169,9 +172,19 @@ def _scalar(node: torch.fx.Node, values: Sequence[ir.Value]) -> ir.Value:
 
 
 class TridentFxImporter:
-    def __init__(self, *, context: ir.Context, specialization_id: int) -> None:
+    def __init__(
+        self,
+        *,
+        context: ir.Context,
+        specialization_id: int,
+        owner=None,
+        warmup_values=None,
+    ) -> None:
         self.context: ir.Context = context
         self.specialization_id: int = specialization_id
+        self.owner = owner
+        self.warmup_values = warmup_values or {}
+        self.dispatch_enabled = False
         with context, ir.Location.unknown(context):
             self.module: ir.Module = ir.Module.create()
         self.values: dict[torch.fx.Node, ImportedValue] = {}
@@ -297,6 +310,28 @@ class TridentFxImporter:
         input_paths: Mapping[str, list[int | str]],
     ) -> tvm_ffi.api.FuncOp:
         """Build execution with the original signature and bind FX inputs locally."""
+        launches = [
+            n
+            for n in program.graph.nodes
+            if getattr(n.target, "__name__", "")
+            in ("triton_kernel_wrapper_functional", "triton_kernel_wrapper_mutation")
+        ]
+        nested_launch = any(
+            isinstance(module, torch.fx.GraphModule)
+            and module is not program.graph_module
+            and any(
+                getattr(n.target, "__name__", "")
+                in (
+                    "triton_kernel_wrapper_functional",
+                    "triton_kernel_wrapper_mutation",
+                )
+                for n in module.graph.nodes
+            )
+            for module in program.graph_module.modules()
+        )
+        self.dispatch_enabled = (
+            self.owner is not None and len(launches) == 1 and not nested_launch
+        )
         producers: dict[str, torch.fx.Node] = {
             node.name: node for node in program.graph.nodes
         }
@@ -415,6 +450,106 @@ class TridentFxImporter:
                 packed_return = [tvm_ffi.abi.constant_bool(True), packed_result]
                 tvm_ffi.api.return_(*packed_return)
         return function
+
+    def build_triton_dispatch(
+        self,
+        node,
+        operands,
+        specifications,
+        bound_arguments,
+        jit_fn,
+        loc,
+        launch_stack,
+        launch_result_types,
+    ):
+        from .triton_dispatch import (
+            _SOURCE_TUNERS,
+            DispatchSite,
+            build_grid_expr,
+            clause_attr,
+            emit_case,
+            emit_fallback,
+            insert_binary,
+            policy_fingerprint,
+            register_fallback,
+            snapshot,
+        )
+
+        wrapped = (
+            torch._higher_order_ops.triton_kernel_wrap.kernel_side_table.get_kernel(
+                node.kwargs["kernel_idx"]
+            )
+        )
+        source = _SOURCE_TUNERS.get(wrapped, wrapped)
+        tuner = (
+            source if isinstance(source, triton.runtime.autotuner.Autotuner) else None
+        )
+        configs = tuple(getattr(wrapped, "configs", ()))
+        if len(node.kwargs["grid"]) != (len(configs) or 1):
+            raise RuntimeError("unpruned configs and symbolic grids do not correspond")
+        names = tuple(operands)
+        fx_operands = [v for _, v in specifications.values()]
+        grids = tuple(
+            tuple(build_grid_expr(v, fx_operands) for v in grid)
+            for grid in node.kwargs["grid"]
+        )
+        extras = fx_operands[len(operands) :]
+        runtime_values = self.warmup_values[node.name]
+        dispatch_values = [v for _, v in operands.values()]
+        for value in extras:
+            [extra] = launch_stack.bind(
+                launch_result_types, self.build_arguments([value])
+            )
+            # Scalar expressions visited before the HOP are already Result values.
+            if isinstance(extra.type, tvm_ffi.monad.ResultType):
+                raise RuntimeError("grid scalar must be bound outside dispatch")
+            dispatch_values.append(extra)
+        values = [runtime_values.get(name, bound_arguments.get(name)) for name in names]
+        for extra in extras:
+            values.append(_resolve_triton_binder_value("grid", extra))
+        call_indices = tuple(
+            (name, names.index(name)) for name in node.kwargs["kwargs"]
+        )
+        constants = dict(
+            torch._higher_order_ops.triton_kernel_wrap.kernel_side_table.get_constant_args(
+                node.kwargs["constant_args_idx"]
+            )
+        )
+        site = DispatchSite(
+            weakref.ref(self.owner),
+            self.specialization_id,
+            tuner,
+            jit_fn,
+            names,
+            configs,
+            grids,
+            call_indices,
+            constants,
+            f"trident.dispatch.{id(self.owner)}.{self.specialization_id}",
+            policy_fingerprint(tuner),
+        )
+        best = getattr(wrapped, "best_config", None)
+        config_idx = configs.index(best) if configs and best is not None else 0
+        spec = snapshot(site, values, config_idx)
+        register_fallback(site, self.owner)
+        self.owner._dispatch_sites.append(site)
+        if spec is not None:
+            site.cases.append(spec)
+            insert_binary(self.module, spec)
+        cases = ir.ArrayAttr.get(
+            [ir.ArrayAttr.get([clause_attr(spec)])] if spec is not None else []
+        )
+        dispatch = tvm_ffi.api.TritonDispatchOp(
+            tvm_ffi.monad.ResultType.get(tvm_ffi.abi.NoneType.get()),
+            dispatch_values,
+            cases,
+            len(site.cases) + 1,
+            loc=loc,
+        )
+        if spec is not None:
+            emit_case(dispatch, 0, dispatch_values, spec)
+        emit_fallback(dispatch, dispatch_values, site.fallback_name)
+        return dispatch.result
 
     def symbolic(self, expression: sympy.Basic) -> ir.Value:
         operations: dict[
@@ -860,68 +995,82 @@ class TridentFxImporter:
                                             attribute,
                                             tensor,
                                         )
-                                    dimensions = launch_stack.bind(
-                                        launch_result_types,
-                                        self.build_arguments(grid),
-                                    )
-                                    cubin = kernel.asm["cubin"]
-                                    binary_name = f"_trident_s{self.specialization_id}_{node.name}"
-                                    module_op = self.module.operation
-                                    module_op.attributes["gpu.container_module"] = (
-                                        ir.UnitAttr.get()
-                                    )
-                                    if all(
-                                        not isinstance(op, gpu.BinaryOp)
-                                        or op.sym_name != binary_name
-                                        for op in self.module.body.operations
-                                    ):
-                                        cubin_mlir: str = "".join(
-                                            f"\\{byte:02X}" for byte in cubin
+                                    if self.dispatch_enabled:
+                                        launched = self.build_triton_dispatch(
+                                            node,
+                                            operands,
+                                            specifications,
+                                            bound_arguments,
+                                            function,
+                                            loc,
+                                            launch_stack,
+                                            launch_result_types,
                                         )
-                                        gpu_object = ir.Attribute.parse(
-                                            f'#gpu.object<#nvvm.target<chip = "sm_{kernel.metadata.target.arch}">, '
-                                            f'"{cubin_mlir}">'
+                                    else:
+                                        dimensions = launch_stack.bind(
+                                            launch_result_types,
+                                            self.build_arguments(grid),
                                         )
-                                        with ir.InsertionPoint(self.module.body):
-                                            gpu.binary(
-                                                binary_name,
-                                                ir.ArrayAttr.get([gpu_object]),
-                                                offloading_handler=ir.Attribute.parse(
-                                                    "#gpu.select_object"
+                                        cubin = kernel.asm["cubin"]
+                                        binary_name = f"_trident_s{self.specialization_id}_{node.name}"
+                                        module_op = self.module.operation
+                                        module_op.attributes["gpu.container_module"] = (
+                                            ir.UnitAttr.get()
+                                        )
+                                        if all(
+                                            not isinstance(op, gpu.BinaryOp)
+                                            or op.sym_name != binary_name
+                                            for op in self.module.body.operations
+                                        ):
+                                            cubin_mlir: str = "".join(
+                                                f"\\{byte:02X}" for byte in cubin
+                                            )
+                                            gpu_object = ir.Attribute.parse(
+                                                f'#gpu.object<#nvvm.target<chip = "sm_{kernel.metadata.target.arch}">, '
+                                                f'"{cubin_mlir}">'
+                                            )
+                                            with ir.InsertionPoint(self.module.body):
+                                                gpu.binary(
+                                                    binary_name,
+                                                    ir.ArrayAttr.get([gpu_object]),
+                                                    offloading_handler=ir.Attribute.parse(
+                                                        "#gpu.select_object"
+                                                    ),
+                                                    loc=loc,
+                                                )
+                                        symbol = ir.Attribute.parse(
+                                            f"@{binary_name}::@{kernel.metadata.name}"
+                                        )
+                                        launched = tvm_ffi.api.kernel_launch(
+                                            tvm_ffi.monad.ResultType.get(
+                                                tvm_ffi.abi.NoneType.get()
+                                            ),
+                                            symbol,
+                                            *(native(value) for value in dimensions),
+                                            native(
+                                                constant(
+                                                    kernel.metadata.num_warps
+                                                    * kernel.metadata.warp_size
+                                                )
+                                            ),
+                                            native(constant(1)),
+                                            native(constant(1)),
+                                            [value for _, value in operands.values()],
+                                            ir.ArrayAttr.get(
+                                                [
+                                                    attribute
+                                                    for attribute, _ in operands.values()
+                                                ]
+                                            ),
+                                            dynamic_shared_memory_size=arith.trunci(
+                                                ir.IntegerType.get_signless(32),
+                                                native(
+                                                    constant(kernel.metadata.shared)
                                                 ),
                                                 loc=loc,
-                                            )
-                                    symbol = ir.Attribute.parse(
-                                        f"@{binary_name}::@{kernel.metadata.name}"
-                                    )
-                                    launched = tvm_ffi.api.kernel_launch(
-                                        tvm_ffi.monad.ResultType.get(
-                                            tvm_ffi.abi.NoneType.get()
-                                        ),
-                                        symbol,
-                                        *(native(value) for value in dimensions),
-                                        native(
-                                            constant(
-                                                kernel.metadata.num_warps
-                                                * kernel.metadata.warp_size
-                                            )
-                                        ),
-                                        native(constant(1)),
-                                        native(constant(1)),
-                                        [value for _, value in operands.values()],
-                                        ir.ArrayAttr.get(
-                                            [
-                                                attribute
-                                                for attribute, _ in operands.values()
-                                            ]
-                                        ),
-                                        dynamic_shared_memory_size=arith.trunci(
-                                            ir.IntegerType.get_signless(32),
-                                            native(constant(kernel.metadata.shared)),
+                                            ),
                                             loc=loc,
-                                        ),
-                                        loc=loc,
-                                    )
+                                        )
                                     launch_stack.bind(launch_result_types, [launched])
                                     launch_outputs = [
                                         value
