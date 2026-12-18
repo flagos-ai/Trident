@@ -5,6 +5,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "trident/ffi/Exception.h"
 #include <ATen/DLConvertor.h>
 #include <ATen/core/TensorBody.h>
 #include <ATen/ops/empty_strided.h>
@@ -34,6 +35,7 @@
 #include <tvm/ffi/container/map.h>
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/error.h>
+#include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <utility>
 #include <vector>
@@ -192,6 +194,175 @@ trident_route_map_size(void *raw) noexcept {
     return static_cast<int64_t>(state->entries.size());
   } catch (...) {
     return -1;
+  }
+}
+
+namespace {
+struct FunctionRouteState {
+  mutable std::shared_mutex mu;
+  tvm::ffi::Map<int64_t, tvm::ffi::Function> entries;
+};
+int32_t routeError(const char *kind, const char *message) noexcept {
+  TVMFFIErrorSetRaisedFromCStr(kind, message);
+  return -1;
+}
+void releaseRouteValue(TVMFFIAny &value) noexcept {
+  if (value.type_index >= kTVMFFIStaticObjectBegin && value.v_obj != nullptr)
+    TVMFFIObjectDecRef(value.v_obj);
+}
+} // namespace
+
+extern "C" __attribute__((visibility("default"))) void *
+trident_route_create() noexcept {
+  try {
+    return new (std::nothrow) FunctionRouteState();
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) void
+trident_route_destroy(void *raw) noexcept {
+  if (!raw)
+    return;
+  try {
+    delete static_cast<FunctionRouteState *>(raw);
+  } catch (...) {
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_route_clear(void *raw) noexcept {
+  if (!raw)
+    return routeError("RuntimeError", "trident route state is null");
+  try {
+    auto *state = static_cast<FunctionRouteState *>(raw);
+    tvm::ffi::Map<int64_t, tvm::ffi::Function> oldEntries;
+    {
+      std::unique_lock lock(state->mu);
+      std::swap(state->entries, oldEntries);
+    }
+    return 0;
+  } catch (...) {
+    return routeError("RuntimeError", "trident route clear failed");
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_route_install(void *raw, int64_t key, const TVMFFIAny *fnAny) noexcept {
+  if (!raw || !fnAny)
+    return routeError("RuntimeError",
+                      "invalid arguments to trident_route_install");
+  if (fnAny->type_index != kTVMFFIFunction || !fnAny->v_obj)
+    return routeError("TypeError",
+                      "trident route install requires a TVM-FFI Function");
+  try {
+    auto opt = tvm::ffi::AnyView::CopyFromTVMFFIAny(*fnAny)
+                   .try_cast<tvm::ffi::Function>();
+    if (!opt || !opt->defined())
+      return routeError("TypeError",
+                        "trident route install requires a TVM-FFI Function");
+    tvm::ffi::Function fn = *opt;
+    auto *state = static_cast<FunctionRouteState *>(raw);
+    // Declare the displaced snapshot before the lock so even exception
+    // unwinding releases references only after unlocking.
+    tvm::ffi::Map<int64_t, tvm::ffi::Function> next;
+    bool conflict = false;
+    {
+      std::unique_lock lock(state->mu);
+      if (auto existing = state->entries.Get(key)) {
+        if (existing->same_as(fn))
+          return 0;
+        std::swap(state->entries, next);
+        conflict = true;
+      } else {
+        next = state->entries;
+        next.Set(key, fn);
+        std::swap(state->entries, next);
+      }
+    }
+    if (conflict) {
+      // Release every displaced Function before raising the diagnostic: a
+      // keep-alive destructor may itself call into TVM-FFI and affect TLS.
+      next = tvm::ffi::Map<int64_t, tvm::ffi::Function>();
+      return routeError("RuntimeError", "trident route map conflict for key");
+    }
+    return 0;
+  } catch (...) {
+    return routeError("RuntimeError", "trident route install failed");
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_route_try_call(void *raw, int64_t key, const TVMFFIAny *args,
+                       int32_t nargs, TVMFFIAny *out) noexcept {
+  if (out) {
+    out->type_index = kTVMFFINone;
+    out->zero_padding = 0;
+    out->v_int64 = 0;
+  }
+  if (!raw || !out || nargs < 0 || (nargs > 0 && !args))
+    return routeError("RuntimeError",
+                      "invalid arguments to trident_route_try_call");
+  try {
+    auto *state = static_cast<FunctionRouteState *>(raw);
+    tvm::ffi::Function fn;
+    {
+      std::shared_lock lock(state->mu);
+      auto found = state->entries.Get(key);
+      if (!found)
+        return 1;
+      fn = *found;
+    }
+    if (!fn.defined())
+      return routeError("RuntimeError",
+                        "trident route map contains null function");
+    TVMFFIObjectHandle stale = nullptr;
+    TVMFFIErrorMoveFromRaised(&stale);
+    if (stale)
+      TVMFFIObjectDecRef(stale);
+    TVMFFIAny callOut{};
+    callOut.type_index = kTVMFFINone;
+    int rc = TVMFFIFunctionCall(
+        const_cast<void *>(static_cast<const void *>(fn.get())),
+        const_cast<TVMFFIAny *>(args), nargs, &callOut);
+    if (rc != 0) {
+      releaseRouteValue(callOut);
+      TVMFFIObjectHandle err = nullptr;
+      TVMFFIErrorMoveFromRaised(&err);
+      if (err) {
+        TVMFFIErrorSetRaised(err);
+        TVMFFIObjectDecRef(err);
+      } else {
+        TVMFFIErrorSetRaisedFromCStr(
+            "RuntimeError", "trident launcher returned non-zero status");
+      }
+      return -1;
+    }
+    if (callOut.type_index == kTVMFFINone)
+      return 0;
+    if (callOut.type_index ==
+            trident::runtime::ExceptionObj::RuntimeTypeIndex() &&
+        callOut.v_obj) {
+      auto *exc = reinterpret_cast<const trident::runtime::ExceptionObj *>(
+          callOut.v_obj);
+      if (exc->GetKind() == "GuardMiss") {
+        releaseRouteValue(callOut);
+        trident::runtime::Exception wrapped("LauncherGuardMiss");
+        out->type_index = trident::runtime::ExceptionObj::RuntimeTypeIndex();
+        out->v_obj = reinterpret_cast<TVMFFIObject *>(
+            const_cast<trident::runtime::ExceptionObj *>(wrapped.get()));
+        TVMFFIObjectIncRef(out->v_obj);
+      } else {
+        *out = callOut;
+      }
+      return -1;
+    }
+    releaseRouteValue(callOut);
+    return routeError("TypeError",
+                      "trident launcher returned unexpected non-None value");
+  } catch (...) {
+    return routeError("RuntimeError", "trident route call failed");
   }
 }
 

@@ -142,6 +142,120 @@ public:
   }
 };
 
+class ConvertFunctionRouteGetOp final
+    : public mlir::OpConversionPattern<tvm_ffi::abi::FunctionRouteGetOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult
+  matchAndRewrite(tvm_ffi::abi::FunctionRouteGetOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rewriter) const override {
+    auto state = utils::loadModuleFunctionRoute(
+        rewriter, op.getLoc(), op->getParentOfType<mlir::ModuleOp>(),
+        op.getSite());
+    if (mlir::failed(state))
+      return mlir::failure();
+    rewriter.replaceOp(op, *state);
+    return mlir::success();
+  }
+};
+
+class ConvertRouteClearOp final
+    : public mlir::OpConversionPattern<tvm_ffi::abi::RouteClearOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult
+  matchAndRewrite(tvm_ffi::abi::RouteClearOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rewriter) const override {
+    auto callee = utils::getOrCreateCAPI<int32_t (*)(void *)>(
+        op->getParentOfType<mlir::ModuleOp>(), "trident_route_clear");
+    if (mlir::failed(callee))
+      return mlir::failure();
+    rewriter.replaceOpWithNewOp<mlir::LLVM::CallOp>(
+        op, *callee, mlir::ValueRange{adaptor.getMap()});
+    return mlir::success();
+  }
+};
+
+class ConvertRouteInstallOp final
+    : public mlir::OpConversionPattern<tvm_ffi::abi::RouteInstallOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult
+  matchAndRewrite(tvm_ffi::abi::RouteInstallOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rewriter) const override {
+    auto callee =
+        utils::getOrCreateCAPI<int32_t (*)(void *, int64_t, const TVMFFIAny *)>(
+            op->getParentOfType<mlir::ModuleOp>(), "trident_route_install");
+    if (mlir::failed(callee))
+      return mlir::failure();
+    auto loc = op.getLoc();
+    auto ptrTy = mlir::LLVM::LLVMPointerType::get(rewriter.getContext());
+    auto anyTy = tvm_ffi::TVMFFICABIType::getLLVMType(rewriter.getContext());
+    auto one =
+        mlir::LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(), 1);
+    auto slot = mlir::LLVM::AllocaOp::create(rewriter, loc, ptrTy, anyTy, one);
+    auto payload = mlir::LLVM::PtrToIntOp::create(
+        rewriter, loc, rewriter.getI64Type(), adaptor.getFunction());
+    auto boxed = createConstantABI(rewriter, loc, kTVMFFIFunction, payload);
+    mlir::LLVM::StoreOp::create(rewriter, loc, boxed, slot);
+    rewriter.replaceOpWithNewOp<mlir::LLVM::CallOp>(
+        op, *callee,
+        mlir::ValueRange{adaptor.getMap(), adaptor.getKey(), slot});
+    return mlir::success();
+  }
+};
+
+class ConvertRouteTryCallOp final
+    : public mlir::OpConversionPattern<tvm_ffi::abi::RouteTryCallOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult
+  matchAndRewrite(tvm_ffi::abi::RouteTryCallOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rewriter) const override {
+    auto callee = utils::getOrCreateCAPI<int32_t (*)(
+        void *, int64_t, const TVMFFIAny *, int32_t, TVMFFIAny *)>(
+        op->getParentOfType<mlir::ModuleOp>(), "trident_route_try_call");
+    if (mlir::failed(callee))
+      return mlir::failure();
+    auto loc = op.getLoc();
+    auto ptrTy = mlir::LLVM::LLVMPointerType::get(rewriter.getContext());
+    auto anyTy = tvm_ffi::TVMFFICABIType::getLLVMType(rewriter.getContext());
+    auto count = mlir::LLVM::ConstantOp::create(
+        rewriter, loc, rewriter.getI64Type(), adaptor.getArgs().size());
+    mlir::Value slots = mlir::LLVM::ZeroOp::create(rewriter, loc, ptrTy);
+    if (!adaptor.getArgs().empty()) {
+      slots = mlir::LLVM::AllocaOp::create(rewriter, loc, ptrTy, anyTy, count);
+      for (auto [index, argument] : llvm::enumerate(adaptor.getArgs())) {
+        mlir::Value boxed = argument;
+        if (mlir::isa<tvm_ffi::abi::FunctionType>(
+                op.getArgs()[index].getType())) {
+          auto payload = mlir::LLVM::PtrToIntOp::create(
+              rewriter, loc, rewriter.getI64Type(), argument);
+          boxed = createConstantABI(rewriter, loc, kTVMFFIFunction, payload);
+        }
+        auto slot = mlir::LLVM::GEPOp::create(
+            rewriter, loc, ptrTy, anyTy, slots,
+            llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(index)});
+        mlir::LLVM::StoreOp::create(rewriter, loc, boxed, slot);
+      }
+    }
+    auto one =
+        mlir::LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(), 1);
+    auto out = mlir::LLVM::AllocaOp::create(rewriter, loc, ptrTy, anyTy, one);
+    mlir::LLVM::StoreOp::create(
+        rewriter, loc, mlir::LLVM::ZeroOp::create(rewriter, loc, anyTy), out);
+    auto nargs = mlir::LLVM::ConstantOp::create(
+        rewriter, loc, rewriter.getI32Type(), adaptor.getArgs().size());
+    auto status = mlir::LLVM::CallOp::create(
+        rewriter, loc, *callee,
+        mlir::ValueRange{adaptor.getMap(), adaptor.getKey(), slots, nargs,
+                         out});
+    auto payload = mlir::LLVM::LoadOp::create(rewriter, loc, anyTy, out);
+    rewriter.replaceOp(op, mlir::ValueRange{status.getResult(), payload});
+    return mlir::success();
+  }
+};
+
 class ConvertPackSizeOp final
     : public mlir::OpConversionPattern<tvm_ffi::abi::PackSizeOp> {
 public:
@@ -1103,6 +1217,8 @@ void populateTVMFFIABIToLLVMConversionPatterns(
            ConvertFunctionCallOp, ConvertFunctionGetGlobalOp, ConvertGetOp,
            ConvertIsaOp, ConvertPackGetOp, ConvertPackSizeOp,
            ConvertRouteMapGetOp, ConvertRouteMapLookupOp,
+           ConvertFunctionRouteGetOp, ConvertRouteClearOp, ConvertRouteInstallOp,
+           ConvertRouteTryCallOp,
            ConvertRefOp<tvm_ffi::abi::ObjectDecRefOp,
                         &conversion::utils::getOrCreateTVMFFIObjectDecRef>,
            ConvertRefOp<tvm_ffi::abi::ObjectIncRefOp,

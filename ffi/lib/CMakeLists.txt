@@ -72,3 +72,9 @@ install(
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin)
+
+# Standalone ownership, error, reentrancy and concurrent-install regression test.
+add_executable(TridentFunctionRouteTest EXCLUDE_FROM_ALL
+               "${CMAKE_CURRENT_SOURCE_DIR}/../test/function-route.cc")
+target_link_libraries(TridentFunctionRouteTest PRIVATE TridentFFI
+                     tvm_ffi::shared ${TRIDENT_TORCH_PYTHON_LIBRARY})

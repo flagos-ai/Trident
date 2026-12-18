@@ -562,6 +562,9 @@ void populateConvertTVMFFIAPIToABIConversionPatterns(
       ConvertExportOp<ReturnOp, abi::ReturnOp>,
       ConvertExportOp<mlir::func::ReturnOp>,
       ConvertGenericOp<CallOp, abi::CallOp, true>,
+      ConvertGenericOp<RouteInstallOp, abi::RouteInstallOp>,
+      ConvertGenericOp<RouteClearOp, abi::RouteClearOp>,
+      ConvertGenericOp<RouteTryCallOp, abi::RouteTryCallOp, true>,
       ConvertGenericOp<EqOp, abi::EqOp>,
       ConvertGenericOp<ExceptionOp, abi::ExceptionOp, true>,
       ConvertGenericOp<FunctionCallOp, abi::FunctionCallOp, true>,
@@ -584,6 +587,7 @@ void populateConvertTVMFFIAPIToABIConversionPatterns(
       ConvertGenericOp<TensorStorageOffsetOp, abi::TensorStorageOffsetOp>,
       ConvertGenericOp<TensorStrideOp, abi::TensorStrideOp>,
       ConvertGenericOp<UpcastOp, abi::UpcastOp>,
+      ConvertGenericOp<mlir::arith::SelectOp>,
       ConvertGenericOp<mlir::func::CallOp, mlir::func::CallOp, true>,
       ConvertGlobalCallOp, ConvertTupleUnconstructOp>(converter, context);
   patterns.add<ConvertConditionOp, ConvertExecuteRegionOp, ConvertForOp,

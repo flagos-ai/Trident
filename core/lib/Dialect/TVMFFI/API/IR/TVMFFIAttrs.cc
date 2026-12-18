@@ -16,6 +16,7 @@
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
+#include <llvm/ADT/SmallSet.h>
 #include <llvm/ADT/SmallVectorExtras.h>
 #include <llvm/ADT/StringSet.h>
 #include <mlir/Dialect/Arith/IR/Arith.h>
@@ -486,6 +487,90 @@ RouteMapAttr::verify(llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
     if (!mlir::isa<OperandGuardAttr>(guard))
       return emitError()
              << "each residual_guards element must be an operand_guard";
+  return mlir::success();
+}
+
+mlir::LogicalResult
+RouteFieldAttr::verify(llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
+                       int64_t operandIndex, int64_t minValue, int64_t maxValue,
+                       mlir::StringAttr strategy, mlir::StringAttr jitMode,
+                       int64_t bitOffset, int64_t bitWidth) {
+  if (operandIndex < 0)
+    return emitError() << "operand_index must be nonnegative";
+  if (minValue > maxValue)
+    return emitError() << "min_value must be no greater than max_value";
+  if (bitOffset < 0 || bitWidth < 1 || bitWidth > 63 ||
+      bitOffset > 63 - bitWidth)
+    return emitError() << "bit range must fit within 63 bits";
+  auto kind = strategy.getValue();
+  auto jit = jitMode.getValue();
+  __int128 maxCode;
+  if (kind == "jit_only") {
+    if (jit != "align16" && jit != "align16_one")
+      return emitError() << "jit_only requires jit_mode align16 or align16_one";
+    maxCode = jit == "align16" ? 1 : 2;
+  } else {
+    if (jit != "none" && jit != "align16")
+      return emitError() << "jit_mode must be none or align16";
+    __int128 maxRow;
+    if (kind == "exact") {
+      maxRow =
+          static_cast<__int128>(maxValue) - static_cast<__int128>(minValue);
+    } else if (kind == "align32" || kind == "log") {
+      if (maxValue > 2147483647)
+        return emitError() << "max_value must not exceed INT32_MAX";
+      if (minValue < (kind == "log" ? 1 : 0))
+        return emitError() << kind << " strategy requires min_value >= "
+                           << (kind == "log" ? 1 : 0);
+      if (maxValue <= 1)
+        maxRow = maxValue;
+      else if (kind == "log" || maxValue <= 32)
+        maxRow = 1 + (64 - __builtin_clzll(maxValue - 1));
+      else
+        maxRow = 6 + ((maxValue - 1) >> 5);
+    } else {
+      return emitError() << "strategy must be align32, log, exact, or jit_only";
+    }
+    maxCode = jit == "align16" ? maxRow * 2 + 1 : maxRow;
+  }
+  if (maxCode >= (static_cast<__int128>(1) << bitWidth))
+    return emitError() << "max_code exceeds bit_width capacity";
+  return mlir::success();
+}
+
+mlir::LogicalResult FunctionRouteAttr::verify(
+    llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
+    mlir::StringAttr site, mlir::ArrayAttr fields,
+    mlir::ArrayAttr residualGuards, mlir::DenseI32ArrayAttr schemaIndices) {
+  if (site.getValue().empty())
+    return emitError() << "site must be nonempty";
+  if (fields.empty())
+    return emitError() << "fields must be nonempty";
+  llvm::SmallDenseSet<int64_t> operands;
+  uint64_t used = 0;
+  for (mlir::Attribute attr : fields) {
+    auto field = mlir::dyn_cast<RouteFieldAttr>(attr);
+    if (!field)
+      return emitError() << "each fields element must be a route_field";
+    if (!operands.insert(field.getOperandIndex()).second)
+      return emitError() << "fields must not contain duplicate operand_index";
+    uint64_t mask = ((1ULL << field.getBitWidth()) - 1ULL)
+                    << field.getBitOffset();
+    if ((used & mask) != 0)
+      return emitError() << "fields bit ranges must not overlap";
+    used |= mask;
+  }
+  for (mlir::Attribute guard : residualGuards)
+    if (!mlir::isa<OperandGuardAttr>(guard))
+      return emitError()
+             << "each residual_guards element must be an operand_guard";
+  llvm::SmallDenseSet<int32_t> seen;
+  for (int32_t index : schemaIndices.asArrayRef()) {
+    if (index < 0)
+      return emitError() << "schema_indices must be nonnegative";
+    if (!seen.insert(index).second)
+      return emitError() << "schema_indices must not contain duplicates";
+  }
   return mlir::success();
 }
 

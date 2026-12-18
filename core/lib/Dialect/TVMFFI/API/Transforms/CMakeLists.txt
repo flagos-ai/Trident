@@ -9,6 +9,7 @@ add_mlir_library(
   MLIRTVMFFIAPITransformsPassIncGen
   LINK_LIBS
   PUBLIC
+  ConversionUtils
   DLPackDialect
   MLIRArithDialect
   MLIRControlFlowDialect

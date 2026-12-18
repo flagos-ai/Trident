@@ -79,9 +79,12 @@ class LowerFailOp final : public mlir::OpConversionPattern<FailOp> {
 public:
   using OpConversionPattern::OpConversionPattern;
   mlir::LogicalResult
-  matchAndRewrite(FailOp op, OpAdaptor,
+  matchAndRewrite(FailOp op, OpAdaptor adaptor,
                   mlir::ConversionPatternRewriter &rewriter) const override {
-    mlir::Value const none = abi::ConstantNoneOp::create(rewriter, op.getLoc());
+    mlir::Value const none =
+        op.getError()
+            ? adaptor.getError()
+            : abi::ConstantNoneOp::create(rewriter, op.getLoc()).getResult();
     llvm::SmallVector<mlir::Value> const results = llvm::map_to_vector(
         op.getOutputs(), [&rewriter, &op, &none](mlir::Value) -> mlir::Value {
           return makeTuple(rewriter, op.getLoc(), false, none);
@@ -149,6 +152,7 @@ public:
     }
     mlir::Location const loc = bind.getLoc();
     mlir::Value ready = mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 1);
+    llvm::SmallVector<mlir::Value> successes;
     llvm::SmallVector<mlir::Value> const unpacked = llvm::map_to_vector(
         adaptor.getInputs(), [&](mlir::Value input) -> mlir::Value {
           api::TupleUnconstructOp unpack = api::TupleUnconstructOp::create(
@@ -158,6 +162,7 @@ public:
               input);
           mlir::Value const success = abi::GetOp::create(
               rewriter, loc, rewriter.getI1Type(), unpack.getElements()[0]);
+          successes.push_back(success);
           ready =
               rewriter.createOrFold<mlir::arith::AndIOp>(loc, ready, success);
           return unpack.getElements()[1];
@@ -181,8 +186,47 @@ public:
     rewriter.mergeBlocks(&body, branch.thenBlock(), payloads);
     if (!resultTypes.empty()) {
       rewriter.setInsertionPointToStart(branch.elseBlock());
-      FailOp failed = FailOp::create(rewriter, loc, bind.getResultTypes());
-      mlir::scf::YieldOp::create(rewriter, loc, failed.getResults());
+      if (unpacked.empty()) {
+        FailOp failed =
+            FailOp::create(rewriter, loc, bind.getResultTypes(), mlir::Value{});
+        mlir::scf::YieldOp::create(rewriter, loc, failed.getResults());
+        rewriter.replaceOp(bind, branch.getResults());
+        return mlir::success();
+      }
+      // This block executes only on failure, so at least one input failed.
+      mlir::Value payload = unpacked.back();
+      for (size_t i = unpacked.size() - 1; i > 0; --i)
+        payload = mlir::arith::SelectOp::create(rewriter, loc, successes[i - 1],
+                                                payload, unpacked[i - 1]);
+      if (resultTypes.size() > 1) {
+        // A shared payload already handles None; avoid duplicating multiple
+        // result constructions in an additional branch.
+        llvm::SmallVector<mlir::Value> failed;
+        for (mlir::Type type : resultTypes) {
+          (void)type;
+          failed.push_back(makeTuple(rewriter, loc, false, payload));
+        }
+        mlir::scf::YieldOp::create(rewriter, loc, failed);
+        rewriter.replaceOp(bind, branch.getResults());
+        return mlir::success();
+      }
+      // Keep the established None failure construction for TLS-only errors.
+      mlir::Value isNone = api::IsaOp::create(
+          rewriter, loc, payload, abi::NoneType::get(rewriter.getContext()));
+      mlir::scf::IfOp failure =
+          mlir::scf::IfOp::create(rewriter, loc, resultTypes, isNone, true);
+      rewriter.setInsertionPointToStart(failure.thenBlock());
+      FailOp noneFailure = FailOp::create(rewriter, loc, bind.getResultTypes());
+      mlir::scf::YieldOp::create(rewriter, loc, noneFailure.getResults());
+      rewriter.setInsertionPointToStart(failure.elseBlock());
+      llvm::SmallVector<mlir::Value> failed;
+      for (mlir::Type type : resultTypes) {
+        (void)type;
+        failed.push_back(makeTuple(rewriter, loc, false, payload));
+      }
+      mlir::scf::YieldOp::create(rewriter, loc, failed);
+      rewriter.setInsertionPointAfter(failure);
+      mlir::scf::YieldOp::create(rewriter, loc, failure.getResults());
     }
     rewriter.replaceOp(bind, branch.getResults());
     return mlir::success();

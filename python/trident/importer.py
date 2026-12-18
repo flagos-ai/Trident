@@ -439,15 +439,50 @@ class TridentFxImporter:
                 packed_success, packed_payload = tvm_ffi.monad.unpack(packed_result)
                 packed_success = tvm_ffi.abi.to(packed_success)
                 packed_outcome = scf.IfOp(
-                    native(packed_success), [packed_any_type], has_else=True
+                    native(packed_success),
+                    [tvm_ffi.abi.BoolType.get(), packed_any_type],
+                    has_else=True,
                 )
                 with ir.InsertionPoint(packed_outcome.then_block):
-                    scf.yield_([packed_payload])
+                    scf.yield_([tvm_ffi.abi.constant_bool(True), packed_payload])
                 with ir.InsertionPoint(packed_outcome.else_block):
-                    packed_rejection = tvm_ffi.api.exception("GuardMatch")
-                    scf.yield_([tvm_ffi.api.upcast(packed_any_type, packed_rejection)])
-                [packed_result] = packed_outcome.results
-                packed_return = [tvm_ffi.abi.constant_bool(True), packed_result]
+                    is_exc = tvm_ffi.api.isa(
+                        packed_payload, tvm_ffi.api.ExceptionType.get()
+                    )
+                    exc_branch = scf.IfOp(
+                        is_exc,
+                        [tvm_ffi.abi.BoolType.get(), packed_any_type],
+                        has_else=True,
+                    )
+                    with ir.InsertionPoint(exc_branch.then_block):
+                        scf.yield_([tvm_ffi.abi.constant_bool(True), packed_payload])
+                    with ir.InsertionPoint(exc_branch.else_block):
+                        is_tls = tvm_ffi.api.isa(
+                            packed_payload, tvm_ffi.abi.BoolType.get()
+                        )
+                        tls_branch = scf.IfOp(
+                            is_tls,
+                            [tvm_ffi.abi.BoolType.get(), packed_any_type],
+                            has_else=True,
+                        )
+                        with ir.InsertionPoint(tls_branch.then_block):
+                            scf.yield_(
+                                [
+                                    tvm_ffi.abi.constant_bool(False),
+                                    tvm_ffi.api.upcast(packed_any_type, constant(None)),
+                                ]
+                            )
+                        with ir.InsertionPoint(tls_branch.else_block):
+                            rejection = tvm_ffi.api.exception("GuardMatch")
+                            scf.yield_(
+                                [
+                                    tvm_ffi.abi.constant_bool(True),
+                                    tvm_ffi.api.upcast(packed_any_type, rejection),
+                                ]
+                            )
+                        scf.yield_(tls_branch.results)
+                    scf.yield_(exc_branch.results)
+                packed_return = packed_outcome.results
                 tvm_ffi.api.return_(*packed_return)
         return function
 
@@ -465,15 +500,17 @@ class TridentFxImporter:
         from .triton_dispatch import (
             _SOURCE_TUNERS,
             DispatchSite,
+            ArgSchema,
+            build_function_route_spec,
+            function_route_attr,
+            emit_function_route_fallback,
             build_grid_expr,
-            build_route_map_spec,
             clause_attr,
             emit_case,
             emit_fallback,
             insert_binary,
             policy_fingerprint,
             register_fallback,
-            route_map_attr,
             snapshot,
         )
 
@@ -538,32 +575,54 @@ class TridentFxImporter:
         self.owner._dispatch_sites.append(site)
         route_info = None
         if spec is not None:
-            route_info = build_route_map_spec(
+            config_indices = tuple(spec.config_indices)
+            indices = tuple(
+                i for i in range(len(dispatch_values)) if i not in config_indices
+            )
+            schema = ArgSchema(
+                indices,
+                tuple(
+                    names[i] if i < len(names) else f"grid_{i - len(names)}"
+                    for i in indices
+                ),
+                tuple(str(dispatch_values[i].type) for i in indices),
+                config_indices,
+            )
+            route_info = build_function_route_spec(
                 site,
                 spec,
                 dispatch_values,
                 values,
+                schema,
                 site_name=f"s_{id(self.owner)}_{self.specialization_id}_{len(self.owner._dispatch_sites)}",
+                fx_operands=fx_operands,
             )
+            if route_info is not None:
+                route, key = route_info
+                site.function_route_spec = route
+                site.arg_schema = schema
+                site.seed_spec = spec
+                site.seed_key = key
+                dispatch = tvm_ffi.api.TritonDispatchOp(
+                    tvm_ffi.monad.ResultType.get(tvm_ffi.abi.NoneType.get()),
+                    dispatch_values,
+                    ir.ArrayAttr.get([]),
+                    1,
+                    functionRoute=function_route_attr(route),
+                    loc=loc,
+                )
+                emit_function_route_fallback(
+                    dispatch, dispatch_values, site.fallback_name
+                )
+                return dispatch.result
             site.cases.append(spec)
             site.case_ids.append(1)
             site.equivalence_to_case_id[spec.equivalence_key] = 1
             insert_binary(self.module, spec)
         kwargs = {}
-        if route_info is not None:
-            route_spec, initial_key = route_info
-            site.route_spec = route_spec
-            site.route_map[initial_key] = 1
-            site.route_clauses[initial_key] = (spec.tuner_guard, spec.specializations)
-            cases = ir.ArrayAttr.get([ir.ArrayAttr.get([])])
-            kwargs = {
-                "caseIds": ir.DenseI32ArrayAttr.get([1]),
-                "routeMap": route_map_attr(route_spec),
-            }
-        else:
-            cases = ir.ArrayAttr.get(
-                [ir.ArrayAttr.get([clause_attr(spec)])] if spec is not None else []
-            )
+        cases = ir.ArrayAttr.get(
+            [ir.ArrayAttr.get([clause_attr(spec)])] if spec is not None else []
+        )
         dispatch = tvm_ffi.api.TritonDispatchOp(
             tvm_ffi.monad.ResultType.get(tvm_ffi.abi.NoneType.get()),
             dispatch_values,

@@ -37,6 +37,12 @@
 
 namespace trident::tvm_ffi::abi {
 
+mlir::LogicalResult FunctionRouteGetOp::verify() {
+  if (getSite().empty())
+    return emitOpError("requires a non-empty site");
+  return mlir::success();
+}
+
 mlir::LogicalResult RouteMapGetOp::verify() {
   if (getSite().empty())
     return emitOpError("requires a non-empty site");

@@ -44,8 +44,13 @@ def TVMFFIMonad_CallOp : TVMFFIMonad_Op<"call"> {
 
 def TVMFFIMonad_FailOp : TVMFFIMonad_Op<"fail", [Pure]> {
   let summary = "Construct failed Results without changing the runtime error";
+  let arguments = (ins Optional<Type<AnyTVMFFIAnyABIType.predicate,
+      "TVM FFI ABI payload (requires zero operands for unboxed values)">>:$error);
+  let builders = [OpBuilder<(ins "::mlir::TypeRange":$outputs), [{
+    build($_builder, $_state, outputs, ::mlir::Value{});
+  }]>];
   let results = (outs Variadic<TVMFFIMonad_ResultType>:$outputs);
-  let assemblyFormat = "attr-dict `:` type($outputs)";
+  let assemblyFormat = "($error^ `:` type($error))? attr-dict `:` type($outputs)";
   let hasVerifier = 1;
 }
 

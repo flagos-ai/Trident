@@ -15,6 +15,7 @@
 #include <mlir/IR/PatternMatch.h>
 #include <mlir/IR/Value.h>
 #include <mlir/Support/LogicalResult.h>
+#include <string>
 #include <tuple>
 
 namespace trident::conversion::utils {
@@ -24,6 +25,15 @@ mlir::FailureOr<mlir::Value> loadModuleRouteMap(mlir::OpBuilder &builder,
                                                 mlir::Location loc,
                                                 mlir::ModuleOp moduleOp,
                                                 llvm::StringRef site);
+
+/// Encode a site without collisions for module symbols.
+std::string sanitizeFunctionRouteSite(llvm::StringRef site);
+
+/// Load the borrowed function route state; never expose a raw-pointer getter.
+mlir::FailureOr<mlir::Value> loadModuleFunctionRoute(mlir::OpBuilder &builder,
+                                                     mlir::Location loc,
+                                                     mlir::ModuleOp moduleOp,
+                                                     llvm::StringRef site);
 
 /// Emit an assertion in every build mode and resume at the success block.
 mlir::LogicalResult emitLLVMAssert(mlir::RewriterBase &rewriter,

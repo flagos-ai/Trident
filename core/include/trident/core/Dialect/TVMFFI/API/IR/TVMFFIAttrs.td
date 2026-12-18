@@ -86,4 +86,24 @@ def TVMFFIAPI_RouteMapAttr : AttrDef<TVMFFIAPI_Dialect, "RouteMap"> {
   let genVerifyDecl = 1;
 }
 
+def TVMFFIAPI_RouteFieldAttr : AttrDef<TVMFFIAPI_Dialect, "RouteField"> {
+  let mnemonic = "route_field";
+  let parameters = (ins "int64_t":$operand_index,
+      "int64_t":$min_value, "int64_t":$max_value,
+      "mlir::StringAttr":$strategy, "mlir::StringAttr":$jit_mode,
+      "int64_t":$bit_offset, "int64_t":$bit_width);
+  let assemblyFormat = "`<` struct(params) `>`";
+  let genVerifyDecl = 1;
+}
+
+def TVMFFIAPI_FunctionRouteAttr : AttrDef<TVMFFIAPI_Dialect, "FunctionRoute"> {
+  let mnemonic = "function_route";
+  let summary = "Lossless packed key for module-global function dispatch";
+  let parameters = (ins "mlir::StringAttr":$site,
+      "mlir::ArrayAttr":$fields, "mlir::ArrayAttr":$residual_guards,
+      "mlir::DenseI32ArrayAttr":$schema_indices);
+  let assemblyFormat = "`<` struct(params) `>`";
+  let genVerifyDecl = 1;
+}
+
 #endif // TRIDENT_CORE_DIALECT_TVMFFI_API_IR_TVMFFIATTRS_TD_
