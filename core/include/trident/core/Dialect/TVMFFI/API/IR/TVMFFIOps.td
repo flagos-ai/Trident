@@ -316,6 +316,38 @@ let extraClassDeclaration = [{
   // clang-format on
 }
 
+def TVMFFIAPI_DispatchYieldOp
+    : TVMFFIAPI_Op<"dispatch_yield", [Pure, ReturnLike, Terminator,
+                                      HasParent<"TritonDispatchOp">]> {
+  let arguments = (ins TVMFFI_ResultType:$value);
+  let results = (outs);
+  let assemblyFormat = "$value attr-dict `:` type($value)";
+}
+
+def TVMFFIAPI_TritonDispatchOp : TVMFFIAPI_Op<"triton_dispatch"> {
+  let summary = "Dispatch among multiple specialized Triton launch cases with "
+                "a trailing fallback region";
+  let arguments = (ins Variadic<TVMFFIAPI_KernelOperandType>:$dispatchOperands,
+      ArrayAttr:$cases);
+  let results = (outs TVMFFI_ResultType:$result);
+  let regions = (region VariadicRegion<SizedRegion<1>>:$regions);
+  let hasVerifier = 1;
+  // clang-format off
+  let extraClassDeclaration = [{
+    static ::mlir::ParseResult parseDispatchOperandTypes(
+        ::mlir::OpAsmParser &parser,
+        ::llvm::SmallVectorImpl<::mlir::Type> &types);
+    static void printDispatchOperandTypes(::mlir::OpAsmPrinter &printer,
+                                          ::mlir::Operation *op,
+                                          ::mlir::TypeRange types);
+  }];
+  // clang-format on
+  let assemblyFormat = [{
+    `(` $dispatchOperands `)` `:` custom<DispatchOperandTypes>(type($dispatchOperands))
+    `cases` `=` $cases `->` type($result) `regions` $regions attr-dict
+  }];
+}
+
 def TVMFFIAPI_PackCallOp : TVMFFIAPI_Op<"pack.call"> {
   let summary = "Forward a borrowed argument pack to a local packed ABI entry";
   let arguments = (ins FlatSymbolRefAttr:$callee,
