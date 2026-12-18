@@ -459,4 +459,34 @@ mlir::LogicalResult OperandGuardAttr::verify(
   return mlir::success();
 }
 
+mlir::LogicalResult
+RouteMapAttr::verify(llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
+                     mlir::StringAttr site, int64_t operandIndex,
+                     int64_t minValue, int64_t maxValue,
+                     mlir::StringAttr strategy, mlir::StringAttr jitMode,
+                     mlir::ArrayAttr residualGuards) {
+  if (site.getValue().empty())
+    return emitError() << "site must be nonempty";
+  if (operandIndex < 0)
+    return emitError() << "operand_index must be nonnegative";
+  if (minValue < 0 || minValue > maxValue)
+    return emitError()
+           << "min_value must be nonnegative and no greater than max_value";
+  if (maxValue > 2147483647)
+    return emitError() << "max_value must not exceed INT32_MAX";
+  auto strategyValue = strategy.getValue();
+  if (strategyValue != "align32" && strategyValue != "log" &&
+      strategyValue != "exact")
+    return emitError() << "strategy must be align32, log, or exact";
+  if (strategyValue == "log" && minValue < 1)
+    return emitError() << "log strategy requires min_value >= 1";
+  if (jitMode.getValue() != "none" && jitMode.getValue() != "align16")
+    return emitError() << "jit_mode must be none or align16";
+  for (mlir::Attribute guard : residualGuards)
+    if (!mlir::isa<OperandGuardAttr>(guard))
+      return emitError()
+             << "each residual_guards element must be an operand_guard";
+  return mlir::success();
+}
+
 } // namespace trident::tvm_ffi::api

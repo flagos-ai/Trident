@@ -10,9 +10,11 @@ import math
 import operator
 import re
 import sys
+import threading
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Any
 from unittest.mock import patch
 
@@ -440,6 +442,203 @@ class PendingDispatchCase:
         )
 
 
+@cache
+def _route_map_func(name: str):
+    # Loading the extension registers the TVM-FFI cold-path runtime functions.
+    import trident.ffi  # noqa: F401
+
+    return runtime.get_global_func(f"trident.runtime.route_map_{name}")
+
+
+def route_map_lookup(ptr: int, key: int) -> int:
+    return int(_route_map_func("lookup")(ptr, key))
+
+
+def route_map_insert(ptr: int, key: int, case_id: int) -> int:
+    return int(_route_map_func("insert")(ptr, key, case_id))
+
+
+def route_map_erase(ptr: int, key: int) -> int:
+    return int(_route_map_func("erase")(ptr, key))
+
+
+def route_map_clear(ptr: int) -> int:
+    return int(_route_map_func("clear")(ptr))
+
+
+def route_map_copy(dst_ptr: int, src_ptr: int) -> int:
+    return int(_route_map_func("copy")(dst_ptr, src_ptr))
+
+
+def route_map_size(ptr: int) -> int:
+    return int(_route_map_func("size")(ptr))
+
+
+@dataclass(frozen=True)
+class RouteMapSpec:
+    site: str
+    operand_index: int
+    min_value: int
+    max_value: int
+    strategy: str
+    jit_mode: str
+    residual_key: tuple
+    residual_guard_attrs: tuple[str, ...]
+
+    @property
+    def getter_symbol(self) -> str:
+        return f"__trident_get_routes_{self.site}"
+
+
+def compute_route_key(route: RouteMapSpec, value: int) -> int | None:
+    if type(value) is not int or not route.min_value <= value <= route.max_value:
+        return None
+    if route.strategy == "align32":
+        row = (
+            0
+            if value == 0
+            else 1 + (value - 1).bit_length()
+            if value <= 32
+            else 6 + ((value - 1) >> 5)
+        )
+    elif route.strategy == "log":
+        if value < 1:
+            return None
+        row = 1 + (value - 1).bit_length()
+    elif route.strategy == "exact":
+        row = value - route.min_value
+    else:
+        return None
+    if route.jit_mode == "align16":
+        idx = (row << 1) | int((value & 15) == 0)
+    elif route.jit_mode == "none":
+        idx = row
+    else:
+        return None
+    return idx
+
+
+def residual_key_and_attrs(
+    spec: PendingDispatchCase, operand_index: int
+) -> tuple[tuple, tuple[str, ...]]:
+    tuner = tuple(g for g in spec.tuner_guard if g[1] != operand_index)
+    jit = tuple(
+        (idx, specialization)
+        for idx, specialization in enumerate(spec.specializations)
+        if idx != operand_index and idx not in spec.config_indices
+    )
+    # clause_attr preserves tuner/JIT pairing, including variable_const ranges.
+    attrs = tuple(
+        str(attr)
+        for attr in clause_attr(spec)
+        if int(re.search(r"index = (\d+)", str(attr)).group(1)) != operand_index
+    )
+    return (tuner, jit), attrs
+
+
+def _operand_jit_compatible(
+    spec: PendingDispatchCase, operand_index: int, jit_mode: str
+) -> bool:
+    specialization = spec.specializations[operand_index]
+    if specialization[0] != "variable":
+        return False
+    fields = dict(specialization[1])
+    if not re.fullmatch(r"i\d+", fields.get("kind", "")) or fields.get(
+        "exclude_i32", False
+    ):
+        return False
+    allowed = (1,) if jit_mode == "none" else (1, 16) if jit_mode == "align16" else ()
+    return all(
+        fields.get(name, 1) in allowed for name in ("divisibility", "not_divisible")
+    )
+
+
+def build_route_map_spec(
+    site, spec, dispatch_values, observed_values, site_name
+) -> tuple[RouteMapSpec, int] | None:
+    tuner = site.source_tuner
+    if tuner is None or not eligible(site):
+        return None
+    if any(
+        getattr(tuner, name, None) is not None
+        for name in ("early_config_prune", "perf_model")
+    ):
+        return None
+    strategies = getattr(tuner, "strategy", None)
+    if not isinstance(strategies, (tuple, list)):
+        strategies = [strategies] * len(tuner.keys)
+    kinds = [strategy_name(tuner, strategy) for strategy in strategies]
+    if any(kind not in ("default", "log", "align32") for kind in kinds):
+        return None
+    candidate = None
+    for key, kind in zip(tuner.keys, kinds, strict=True):
+        idx = site.names.index(key)
+        if kind not in ("align32", "log") or type(observed_values[idx]) is not int:
+            continue
+        value = dispatch_values[idx]
+        owner = getattr(value, "owner", None)
+        if getattr(owner, "name", None) in (
+            "tvm_ffi_abi.constant.int",
+            "arith.constant",
+        ):
+            continue
+        candidate = idx, kind
+        break
+    if candidate is None:
+        return None
+    idx, kind = candidate
+    param = site.jit_fn.params[idx]
+    jit_mode = (
+        "none"
+        if param.do_not_specialize or param.do_not_specialize_on_alignment
+        else "align16"
+    )
+    if not _operand_jit_compatible(spec, idx, jit_mode):
+        return None
+    minimum = 0 if kind == "align32" else 1
+    residual_key, attrs = residual_key_and_attrs(spec, idx)
+    route = RouteMapSpec(
+        site_name, idx, minimum, (1 << 31) - 1, kind, jit_mode, residual_key, attrs
+    )
+    initial = compute_route_key(route, observed_values[idx])
+    return None if initial is None else (route, initial)
+
+
+def route_map_attr(route: RouteMapSpec) -> ir.Attribute:
+    return ir.Attribute.parse(
+        f'#tvm_ffi_api.route_map<site = "{route.site}", '
+        f"operand_index = {route.operand_index}, min_value = {route.min_value}, "
+        f'max_value = {route.max_value}, strategy = "{route.strategy}", '
+        f'jit_mode = "{route.jit_mode}", residual_guards = [{", ".join(route.residual_guard_attrs)}]>'
+    )
+
+
+def route_key_for_capture(site, spec, observed_values) -> int | None:
+    route = site.route_spec
+    if route is None:
+        return None
+    key = (
+        tuple(g for g in spec.tuner_guard if g[1] != route.operand_index),
+        tuple(
+            (idx, specialization)
+            for idx, specialization in enumerate(spec.specializations)
+            if idx != route.operand_index and idx not in spec.config_indices
+        ),
+    )
+    if key != route.residual_key or not _operand_jit_compatible(
+        spec, route.operand_index, route.jit_mode
+    ):
+        return None
+    return compute_route_key(route, observed_values[route.operand_index])
+
+
+def same_semantic_epoch(site) -> bool:
+    return eligible(site) and (
+        site.device < 0
+        or triton.runtime.driver.active.get_current_device() == site.device
+    )
+
+
 @dataclass
 class DispatchSite:
     owner: Any
@@ -456,6 +655,19 @@ class DispatchSite:
     cases: list = field(default_factory=list)
     fallback_call_count: int = 0
     grid_config_kwargs: tuple = field(init=False)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    device: int = -1
+    route_spec: RouteMapSpec | None = None
+    case_ids: list[int] = field(default_factory=list)
+    equivalence_to_case_id: dict[tuple, int] = field(default_factory=dict)
+    route_map: dict[int, int] = field(default_factory=dict)
+    route_clauses: dict[int, tuple] = field(default_factory=dict)
+    # Borrowed RouteMapState*; the current sub-engine owns and destroys it.
+    active_route_ptr: int | None = None
+    route_update_count: int = 0
+
+    def same_semantic_epoch(self) -> bool:
+        return same_semantic_epoch(self)
 
     def __post_init__(self):
         # Configs themselves belong to the original tuner. Freeze the grid map
@@ -640,7 +852,11 @@ def execute_fallback(site, *ffi_args):
         )
         gm = site.owner()
         if gm is not None and spec is not None:
-            gm._pending_dispatch_update = (site, spec)
+            gm._pending_dispatch_update = (
+                site,
+                spec,
+                route_key_for_capture(site, spec, values),
+            )
     finally:
         for name, empty in (
             ("nargs", None),
@@ -670,7 +886,21 @@ def insert_binary(module, spec):
         )
 
 
-def emit_case(dispatch, index, operands, spec):
+def _abi_specialization(specialization):
+    if specialization[0] in ("variable", "variable_const"):
+        return (
+            "variable",
+            tuple(
+                (k, v)
+                for k, v in specialization[1]
+                if k
+                in ("kind", "is_unsigned", "dtype_code", "dtype_bits", "dtype_lanes")
+            ),
+        )
+    return specialization
+
+
+def emit_case(dispatch, index, operands, spec, *, strip_class_checks: bool = False):
     block = dispatch.regions[index].blocks.append()
     with ir.InsertionPoint(block):
         grid = [emit_grid_expr(e, operands) for e in spec.grid]
@@ -689,7 +919,14 @@ def emit_case(dispatch, index, operands, spec):
                 else value
                 for i, value in enumerate(operands[: len(spec.specializations)])
             ],
-            ir.ArrayAttr.get([specialization_attr(s) for s in spec.specializations]),
+            ir.ArrayAttr.get(
+                [
+                    specialization_attr(
+                        _abi_specialization(s) if strip_class_checks else s
+                    )
+                    for s in spec.specializations
+                ]
+            ),
             cluster_size_x=native(constant(spec.cluster[0])),
             cluster_size_y=native(constant(spec.cluster[1])),
             cluster_size_z=native(constant(spec.cluster[2])),
@@ -735,73 +972,94 @@ def clause_subsumes(existing, incoming):
     return True
 
 
-def apply_dispatch_update_to_trial(trial, site, new_spec):
+def apply_dispatch_update_to_trial(trial, site, new_spec, *, routed_slot: bool = False):
     found = []
 
     def collect(op):
-        if op.name == "tvm_ffi_api.triton_dispatch":
-            found.append(op)
+        if op.name != "tvm_ffi_api.triton_dispatch":
+            return ir.WalkResult.ADVANCE
+        if site.route_spec is not None:
+            if "routeMap" in op.attributes:
+                match = re.search(r'site = "([^"]+)"', str(op.attributes["routeMap"]))
+                if match and match.group(1) == site.route_spec.site:
+                    found.append(op)
+        else:
+            matches_fallback = False
+
+            def find_fallback(nested):
+                nonlocal matches_fallback
+                if (
+                    nested.name == "tvm_ffi_api.global.call"
+                    and ir.StringAttr(nested.attributes["name"]).value
+                    == site.fallback_name
+                ):
+                    matches_fallback = True
+                return ir.WalkResult.ADVANCE
+
+            op.walk(find_fallback)
+            if matches_fallback:
+                found.append(op)
         return ir.WalkResult.ADVANCE
 
     trial.operation.walk(collect)
+    if len(found) != 1:
+        raise RuntimeError("cannot uniquely identify the Triton dispatch update site")
     [operation] = found
     dispatch = operation.opview
-    clause = clause_attr(new_spec)
     cases = list(dispatch.cases)
-    for alternatives in cases:
-        if any(clause_subsumes(old, clause) for old in alternatives):
-            return None
     records = list(site.cases)
-    for idx, old in enumerate(records):
-        if old.equivalence_key == new_spec.equivalence_key:
-            cases[idx] = ir.ArrayAttr.get([*cases[idx], clause])
-            dispatch.operation.attributes["cases"] = ir.ArrayAttr.get(cases)
-            # The dispatch owns class checks. Equivalent cubins can serve distinct
-            # JIT classes with the same ABI; their shared inner launch must accept
-            # both observed classes after the paired clause has matched.
-            for op in dispatch.regions[idx].blocks[0].operations:
-                if op.operation.name == "tvm_ffi_api.kernel_launch":
-                    abi_specs = []
-                    for specialization in old.specializations:
-                        if specialization[0] in ("variable", "variable_const"):
-                            specialization = (
-                                "variable",
-                                tuple(
-                                    (k, v)
-                                    for k, v in specialization[1]
-                                    if k
-                                    in (
-                                        "kind",
-                                        "is_unsigned",
-                                        "dtype_code",
-                                        "dtype_bits",
-                                        "dtype_lanes",
-                                    )
-                                ),
-                            )
-                        abi_specs.append(specialization_attr(specialization))
-                    op.operation.attributes["specializations"] = ir.ArrayAttr.get(
-                        abi_specs
-                    )
-            trial.operation.verify()
-            return records
+    routed = "routeMap" in operation.attributes
+    case_ids = (
+        list(dispatch.caseIds)
+        if "caseIds" in operation.attributes
+        else list(range(1, len(cases) + 1))
+    )
+    clause = None if routed and routed_slot else clause_attr(new_spec)
+    if clause is not None:
+        for alternatives in cases:
+            if any(clause_subsumes(old, clause) for old in alternatives):
+                return None
+        for idx, old in enumerate(records):
+            if old.equivalence_key == new_spec.equivalence_key:
+                cases[idx] = ir.ArrayAttr.get([*cases[idx], clause])
+                dispatch.operation.attributes["cases"] = ir.ArrayAttr.get(cases)
+                for op in dispatch.regions[idx].blocks[0].operations:
+                    if op.operation.name == "tvm_ffi_api.kernel_launch":
+                        op.operation.attributes["specializations"] = ir.ArrayAttr.get(
+                            [
+                                specialization_attr(_abi_specialization(s))
+                                for s in old.specializations
+                            ]
+                        )
+                trial.operation.verify()
+                return records, case_ids, case_ids[idx]
     insert_binary(trial, new_spec)
     operands = list(dispatch.dispatchOperands)
+    new_cid = max(case_ids, default=0) + 1
+    kwargs = {}
+    if routed:
+        kwargs = {
+            "caseIds": ir.DenseI32ArrayAttr.get([*case_ids, new_cid]),
+            "routeMap": dispatch.routeMap,
+        }
     with ir.InsertionPoint(dispatch):
         replacement = tvm_ffi.api.TritonDispatchOp(
             dispatch.result.type,
             operands,
-            ir.ArrayAttr.get([*cases, ir.ArrayAttr.get([clause])]),
+            ir.ArrayAttr.get(
+                [*cases, ir.ArrayAttr.get([] if clause is None else [clause])]
+            ),
             len(cases) + 2,
+            **kwargs,
         )
     for idx in range(len(cases)):
         dispatch.regions[idx].blocks[0].append_to(replacement.regions[idx])
-    emit_case(replacement, len(cases), operands, new_spec)
+    emit_case(replacement, len(cases), operands, new_spec, strip_class_checks=routed)
     dispatch.regions[-1].blocks[0].append_to(replacement.regions[-1])
     dispatch.result.replace_all_uses_with(replacement.result)
     dispatch.operation.erase()
     trial.operation.verify()
-    return [*records, new_spec]
+    return [*records, new_spec], [*case_ids, new_cid], new_cid
 
 
 def invalidate_dispatch_in_trial(trial):

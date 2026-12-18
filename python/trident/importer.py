@@ -466,12 +466,14 @@ class TridentFxImporter:
             _SOURCE_TUNERS,
             DispatchSite,
             build_grid_expr,
+            build_route_map_spec,
             clause_attr,
             emit_case,
             emit_fallback,
             insert_binary,
             policy_fingerprint,
             register_fallback,
+            route_map_attr,
             snapshot,
         )
 
@@ -531,23 +533,53 @@ class TridentFxImporter:
         best = getattr(wrapped, "best_config", None)
         config_idx = configs.index(best) if configs and best is not None else 0
         spec = snapshot(site, values, config_idx)
+        site.device = triton.runtime.driver.active.get_current_device()
         register_fallback(site, self.owner)
         self.owner._dispatch_sites.append(site)
+        route_info = None
         if spec is not None:
+            route_info = build_route_map_spec(
+                site,
+                spec,
+                dispatch_values,
+                values,
+                site_name=f"s_{id(self.owner)}_{self.specialization_id}_{len(self.owner._dispatch_sites)}",
+            )
             site.cases.append(spec)
+            site.case_ids.append(1)
+            site.equivalence_to_case_id[spec.equivalence_key] = 1
             insert_binary(self.module, spec)
-        cases = ir.ArrayAttr.get(
-            [ir.ArrayAttr.get([clause_attr(spec)])] if spec is not None else []
-        )
+        kwargs = {}
+        if route_info is not None:
+            route_spec, initial_key = route_info
+            site.route_spec = route_spec
+            site.route_map[initial_key] = 1
+            site.route_clauses[initial_key] = (spec.tuner_guard, spec.specializations)
+            cases = ir.ArrayAttr.get([ir.ArrayAttr.get([])])
+            kwargs = {
+                "caseIds": ir.DenseI32ArrayAttr.get([1]),
+                "routeMap": route_map_attr(route_spec),
+            }
+        else:
+            cases = ir.ArrayAttr.get(
+                [ir.ArrayAttr.get([clause_attr(spec)])] if spec is not None else []
+            )
         dispatch = tvm_ffi.api.TritonDispatchOp(
             tvm_ffi.monad.ResultType.get(tvm_ffi.abi.NoneType.get()),
             dispatch_values,
             cases,
             len(site.cases) + 1,
             loc=loc,
+            **kwargs,
         )
         if spec is not None:
-            emit_case(dispatch, 0, dispatch_values, spec)
+            emit_case(
+                dispatch,
+                0,
+                dispatch_values,
+                spec,
+                strip_class_checks=route_info is not None,
+            )
         emit_fallback(dispatch, dispatch_values, site.fallback_name)
         return dispatch.result
 

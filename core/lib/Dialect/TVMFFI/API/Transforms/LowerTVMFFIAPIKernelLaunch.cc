@@ -21,11 +21,13 @@
 #include "trident/core/Dialect/TVMFFI/API/IR/TVMFFIOps.h"
 #include "trident/core/Dialect/TVMFFI/API/IR/TVMFFITypes.h"
 #include "trident/core/Dialect/TVMFFI/API/Transforms/LowerTVMFFIAPIKernelLaunch.h"
+#include <cassert>
 #include <functional>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <mlir/Dialect/Arith/IR/Arith.h>
 #include <mlir/Dialect/ControlFlow/IR/ControlFlow.h>
+#include <mlir/Dialect/ControlFlow/IR/ControlFlowOps.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/LLVMIR/LLVMDialect.h>
 #include <mlir/Dialect/LLVMIR/LLVMTypes.h>
@@ -33,10 +35,12 @@
 #include <mlir/IR/Builders.h>
 #include <mlir/IR/BuiltinAttributes.h>
 #include <mlir/IR/BuiltinDialect.h>
+#include <mlir/IR/BuiltinOps.h>
 #include <mlir/IR/BuiltinTypeInterfaces.h>
 #include <mlir/IR/BuiltinTypes.h>
 #include <mlir/IR/Location.h>
 #include <mlir/IR/PatternMatch.h>
+#include <mlir/IR/SymbolTable.h>
 #include <mlir/Support/LLVM.h>
 #include <mlir/Support/LogicalResult.h>
 #include <mlir/Transforms/DialectConversion.h>
@@ -90,6 +94,172 @@ public:
       }
       return caseCondition;
     };
+    if (auto route = op.getRouteMapAttr()) {
+      auto i32 = rewriter.getI32Type();
+      auto i64 = rewriter.getI64Type();
+      auto execute = mlir::scf::ExecuteRegionOp::create(rewriter, loc,
+                                                        op->getResultTypes());
+      auto *entry = rewriter.createBlock(&execute.getRegion());
+      auto constant = [&](int64_t value) -> mlir::Value {
+        return mlir::arith::ConstantIntOp::create(rewriter, loc, value, 64);
+      };
+      auto compare = [&](mlir::Value value, mlir::arith::CmpIPredicate pred,
+                         int64_t bound) -> mlir::Value {
+        return mlir::arith::CmpIOp::create(rewriter, loc, pred, value,
+                                           constant(bound));
+      };
+      mlir::Value zero =
+          mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 32);
+      mlir::Value residual =
+          mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 1);
+      for (auto attr : route.getResidualGuards()) {
+        auto guard = mlir::cast<OperandGuardAttr>(attr);
+        if (auto check = guard.getGuard().buildCheck(
+                rewriter, loc, op.getDispatchOperands()[guard.getIndex()]))
+          residual =
+              mlir::arith::AndIOp::create(rewriter, loc, residual, check);
+      }
+      mlir::Value m = op.getDispatchOperands()[route.getOperandIndex()];
+      if (mlir::isa<abi::IntType, abi::BoolType>(m.getType()))
+        m = abi::GetOp::create(rewriter, loc, m);
+      unsigned width = mlir::cast<mlir::IntegerType>(m.getType()).getWidth();
+      assert(width <= 64 &&
+             "route_map operand integer width must not exceed 64 bits");
+      if (width == 1)
+        m = mlir::arith::ExtUIOp::create(rewriter, loc, i64, m);
+      else if (width < 64)
+        m = mlir::arith::ExtSIOp::create(rewriter, loc, i64, m);
+      auto ge =
+          compare(m, mlir::arith::CmpIPredicate::sge, route.getMinValue());
+      auto le =
+          compare(m, mlir::arith::CmpIPredicate::sle, route.getMaxValue());
+      auto bounds = mlir::arith::AndIOp::create(rewriter, loc, ge, le);
+      auto routeOk =
+          mlir::arith::AndIOp::create(rewriter, loc, residual, bounds);
+      auto lookup = mlir::scf::IfOp::create(rewriter, loc, mlir::TypeRange{i32},
+                                            routeOk, true);
+      {
+        mlir::OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(lookup.thenBlock());
+        mlir::Value row;
+        if (route.getStrategy().getValue() == "align32") {
+          mlir::Value small = constant(6);
+          for (auto [bound, value] : {std::pair<int64_t, int64_t>{16, 5},
+                                      {8, 4},
+                                      {4, 3},
+                                      {2, 2},
+                                      {1, 1},
+                                      {0, 0}})
+            small = mlir::arith::SelectOp::create(
+                rewriter, loc,
+                compare(m, mlir::arith::CmpIPredicate::sle, bound),
+                constant(value), small);
+          auto minusOne =
+              mlir::arith::SubIOp::create(rewriter, loc, m, constant(1));
+          auto shifted = mlir::arith::ShRUIOp::create(rewriter, loc, minusOne,
+                                                      constant(5));
+          auto large =
+              mlir::arith::AddIOp::create(rewriter, loc, constant(6), shifted);
+          row = mlir::arith::SelectOp::create(
+              rewriter, loc, compare(m, mlir::arith::CmpIPredicate::sgt, 32),
+              large, small);
+        } else if (route.getStrategy().getValue() == "log") {
+          auto minusOne =
+              mlir::arith::SubIOp::create(rewriter, loc, m, constant(1));
+          auto leading = mlir::LLVM::CountLeadingZerosOp::create(
+              rewriter, loc, i64, minusOne, false);
+          auto bits =
+              mlir::arith::SubIOp::create(rewriter, loc, constant(64), leading);
+          row = mlir::arith::AddIOp::create(rewriter, loc, constant(1), bits);
+        } else {
+          row = mlir::arith::SubIOp::create(rewriter, loc, m,
+                                            constant(route.getMinValue()));
+        }
+        mlir::Value index = row;
+        if (route.getJitMode().getValue() == "align16") {
+          auto low =
+              mlir::arith::AndIOp::create(rewriter, loc, m, constant(15));
+          auto divisible = compare(low, mlir::arith::CmpIPredicate::eq, 0);
+          auto col =
+              mlir::arith::ExtUIOp::create(rewriter, loc, i64, divisible);
+          auto shifted =
+              mlir::arith::ShLIOp::create(rewriter, loc, row, constant(1));
+          index = mlir::arith::OrIOp::create(rewriter, loc, shifted, col);
+        }
+        auto map = abi::RouteMapGetOp::create(
+            rewriter, loc, abi::RouteMapRefType::get(getContext()),
+            route.getSite());
+        auto loaded =
+            abi::RouteMapLookupOp::create(rewriter, loc, i32, map, index);
+        mlir::scf::YieldOp::create(rewriter, loc, loaded.getResult());
+        rewriter.setInsertionPointToStart(lookup.elseBlock());
+        mlir::scf::YieldOp::create(rewriter, loc, zero);
+      }
+      mlir::Value cid = lookup.getResult(0);
+      auto ids = op.getCaseIdsAttr().asArrayRef();
+      if (llvm::any_of(op.getCases(), [](mlir::Attribute attr) {
+            return !mlir::cast<mlir::ArrayAttr>(attr).empty();
+          })) {
+        auto miss = mlir::arith::CmpIOp::create(
+            rewriter, loc, mlir::arith::CmpIPredicate::eq, cid, zero);
+        auto staticDispatch = mlir::scf::IfOp::create(
+            rewriter, loc, mlir::TypeRange{i32}, miss, true);
+        std::function<mlir::Value(unsigned)> staticCase =
+            [&](unsigned index) -> mlir::Value {
+          while (index < op.getCases().size() &&
+                 mlir::cast<mlir::ArrayAttr>(op.getCases()[index]).empty())
+            ++index;
+          if (index == op.getCases().size())
+            return zero;
+          auto condition =
+              buildCondition(mlir::cast<mlir::ArrayAttr>(op.getCases()[index]));
+          auto branch = mlir::scf::IfOp::create(
+              rewriter, loc, mlir::TypeRange{i32}, condition, true);
+          {
+            mlir::OpBuilder::InsertionGuard guard(rewriter);
+            rewriter.setInsertionPointToStart(branch.thenBlock());
+            auto id = mlir::arith::ConstantIntOp::create(rewriter, loc,
+                                                         ids[index], 32);
+            mlir::scf::YieldOp::create(rewriter, loc, id.getResult());
+            rewriter.setInsertionPointToStart(branch.elseBlock());
+            auto next = staticCase(index + 1);
+            mlir::scf::YieldOp::create(rewriter, loc, next);
+          }
+          return branch.getResult(0);
+        };
+        {
+          mlir::OpBuilder::InsertionGuard guard(rewriter);
+          rewriter.setInsertionPointToStart(staticDispatch.thenBlock());
+          auto matched = staticCase(0);
+          mlir::scf::YieldOp::create(rewriter, loc, matched);
+          rewriter.setInsertionPointToStart(staticDispatch.elseBlock());
+          mlir::scf::YieldOp::create(rewriter, loc, cid);
+        }
+        cid = staticDispatch.getResult(0);
+      }
+      llvm::SmallVector<mlir::Block *> caseBlocks;
+      llvm::SmallVector<mlir::ValueRange> caseOperands(ids.size());
+      for (auto &region : op.getRegions()) {
+        auto *block = rewriter.createBlock(&execute.getRegion());
+        auto value = inlineBody(region);
+        mlir::scf::YieldOp::create(rewriter, loc, value);
+        caseBlocks.push_back(block);
+      }
+      auto *fallback = caseBlocks.pop_back_val();
+      auto *error = rewriter.createBlock(&execute.getRegion());
+      auto fail = tvm_ffi::monad::FailOp::create(rewriter, loc,
+                                                 op.getResult().getType());
+      mlir::scf::YieldOp::create(rewriter, loc, fail.getResult(0));
+      llvm::SmallVector<int32_t> switchIds(ids.begin(), ids.end());
+      switchIds.push_back(0);
+      caseBlocks.push_back(fallback);
+      caseOperands.emplace_back();
+      rewriter.setInsertionPointToEnd(entry);
+      mlir::cf::SwitchOp::create(rewriter, loc, cid, error, mlir::ValueRange{},
+                                 switchIds, caseBlocks, caseOperands);
+      rewriter.replaceOp(op, execute.getResults());
+      return mlir::success();
+    }
     // Recursion keeps each next predicate in the preceding else block and
     // each case's grid computation in that case's then block.
     std::function<mlir::Value(unsigned)> lowerCase = [&](unsigned index) {

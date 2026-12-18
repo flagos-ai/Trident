@@ -19,6 +19,12 @@
 
 namespace trident::conversion::utils {
 
+/// Load the borrowed map owned by this module and dispatch site.
+mlir::FailureOr<mlir::Value> loadModuleRouteMap(mlir::OpBuilder &builder,
+                                                mlir::Location loc,
+                                                mlir::ModuleOp moduleOp,
+                                                llvm::StringRef site);
+
 /// Emit an assertion in every build mode and resume at the success block.
 mlir::LogicalResult emitLLVMAssert(mlir::RewriterBase &rewriter,
                                    mlir::Location loc, mlir::Value condition);

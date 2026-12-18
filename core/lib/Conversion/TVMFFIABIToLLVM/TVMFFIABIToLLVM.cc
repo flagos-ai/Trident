@@ -108,6 +108,40 @@ public:
   }
 };
 
+class ConvertRouteMapGetOp final
+    : public mlir::OpConversionPattern<tvm_ffi::abi::RouteMapGetOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult
+  matchAndRewrite(tvm_ffi::abi::RouteMapGetOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rewriter) const override {
+    auto map = utils::loadModuleRouteMap(rewriter, op.getLoc(),
+                                         op->getParentOfType<mlir::ModuleOp>(),
+                                         op.getSite());
+    if (mlir::failed(map))
+      return mlir::failure();
+    rewriter.replaceOp(op, *map);
+    return mlir::success();
+  }
+};
+
+class ConvertRouteMapLookupOp final
+    : public mlir::OpConversionPattern<tvm_ffi::abi::RouteMapLookupOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult
+  matchAndRewrite(tvm_ffi::abi::RouteMapLookupOp op, OpAdaptor adaptor,
+                  mlir::ConversionPatternRewriter &rewriter) const override {
+    auto function = utils::getOrCreateCAPI<int32_t (*)(void *, int64_t)>(
+        op->getParentOfType<mlir::ModuleOp>(), "trident_route_map_lookup");
+    if (mlir::failed(function))
+      return mlir::failure();
+    rewriter.replaceOpWithNewOp<mlir::LLVM::CallOp>(
+        op, *function, mlir::ValueRange{adaptor.getMap(), adaptor.getKey()});
+    return mlir::success();
+  }
+};
+
 class ConvertPackSizeOp final
     : public mlir::OpConversionPattern<tvm_ffi::abi::PackSizeOp> {
 public:
@@ -1043,7 +1077,8 @@ void populateTVMFFIABIToLLVMConversionPatterns(
             [](dlpack::DLTensorType type) -> std::optional<mlir::Type> {
               return dlpack::DLTensorType::getLLVMType(type.getContext());
             })
-        .Case<tvm_ffi::abi::FunctionType, tvm_ffi::abi::ObjectType>(
+        .Case<tvm_ffi::abi::FunctionType, tvm_ffi::abi::ObjectType,
+              tvm_ffi::abi::RouteMapRefType>(
             [](mlir::Type type) -> std::optional<mlir::Type> {
               return mlir::LLVM::LLVMPointerType::get(type.getContext());
             })
@@ -1067,6 +1102,7 @@ void populateTVMFFIABIToLLVMConversionPatterns(
            ConvertConstantRawStrOp, ConvertEqOp, ConvertExceptionOp,
            ConvertFunctionCallOp, ConvertFunctionGetGlobalOp, ConvertGetOp,
            ConvertIsaOp, ConvertPackGetOp, ConvertPackSizeOp,
+           ConvertRouteMapGetOp, ConvertRouteMapLookupOp,
            ConvertRefOp<tvm_ffi::abi::ObjectDecRefOp,
                         &conversion::utils::getOrCreateTVMFFIObjectDecRef>,
            ConvertRefOp<tvm_ffi::abi::ObjectIncRefOp,
