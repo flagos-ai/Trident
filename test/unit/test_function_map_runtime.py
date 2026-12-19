@@ -5,9 +5,7 @@
 import ctypes
 import gc
 import re
-import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import tvm_ffi as runtime
@@ -271,45 +269,20 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         self.assertEqual(len(misses), len(values) + 1)
         self.assertIsNone(clear())
 
-    def test_concurrent_install_and_call(self):
-        misses, calls = [], []
-        (host, install, _), _ = compile_host(lambda *args: misses.append(args))
-        fn = runtime.convert(lambda m: calls.append(m))
-
-        def worker(i):
-            m = 64 + 32 * i
-            install(((6 + ((m - 1) >> 5)) << 1) | 1, fn)
-            host(m)
-
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(worker, range(40)))
-        self.assertEqual(sorted(calls), [64 + 32 * i for i in range(40)])
-        self.assertFalse(misses)
-
     def test_inflight_reader_retains_engine_until_exit(self):
         events = []
         callback = ctypes.CFUNCTYPE(None)(lambda: events.append("destroy"))
-        entered, release = threading.Event(), threading.Event()
 
         def launch(m):
-            entered.set()
-            if not release.wait(10):
-                raise RuntimeError("reader release timed out")
+            nonlocal functions, host, install, clear
+            del functions, host, install, clear
+            gc.collect()
+            self.assertEqual(events, [])
 
         functions, _ = compile_host(lambda *args: None, callback)
         host, install, clear = functions
         install(91, runtime.convert(launch))
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(host, 1264)
-            try:
-                self.assertTrue(entered.wait(10))
-                del functions, host, install, clear
-                gc.collect()
-                self.assertEqual(events, [])
-            finally:
-                release.set()
-            self.assertIsNone(future.result(timeout=10))
-        del future
+        self.assertIsNone(host(1264))
         gc.collect()
         self.assertEqual(events, ["destroy"])
         gc.collect()

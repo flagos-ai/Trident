@@ -15,11 +15,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <dlpack/dlpack.h>
-#include <mutex>
 #include <new>
 #include <optional>
 #include <pystate.h>
-#include <shared_mutex>
 #include <stdexcept>
 #include <torch/csrc/Layout.h>
 #include <torch/csrc/MemoryFormat.h>
@@ -68,7 +66,6 @@
 
 namespace {
 struct FunctionRouteState {
-  mutable std::shared_mutex mu;
   tvm::ffi::Map<int64_t, tvm::ffi::Function> entries;
 };
 int32_t routeError(const char *kind, const char *message) noexcept {
@@ -107,10 +104,7 @@ trident_route_clear(void *raw) noexcept {
   try {
     auto *state = static_cast<FunctionRouteState *>(raw);
     tvm::ffi::Map<int64_t, tvm::ffi::Function> oldEntries;
-    {
-      std::unique_lock lock(state->mu);
-      std::swap(state->entries, oldEntries);
-    }
+    std::swap(state->entries, oldEntries);
     return 0;
   } catch (...) {
     return routeError("RuntimeError", "trident route clear failed");
@@ -133,30 +127,18 @@ trident_route_install(void *raw, int64_t key, const TVMFFIAny *fnAny) noexcept {
                         "trident route install requires a TVM-FFI Function");
     tvm::ffi::Function fn = *opt;
     auto *state = static_cast<FunctionRouteState *>(raw);
-    // Declare the displaced snapshot before the lock so even exception
-    // unwinding releases references only after unlocking.
-    tvm::ffi::Map<int64_t, tvm::ffi::Function> next;
-    bool conflict = false;
-    {
-      std::unique_lock lock(state->mu);
-      if (auto existing = state->entries.Get(key)) {
-        if (existing->same_as(fn))
-          return 0;
-        std::swap(state->entries, next);
-        conflict = true;
-      } else {
-        next = state->entries;
-        next.Set(key, fn);
-        std::swap(state->entries, next);
-      }
+    if (auto existing = state->entries.Get(key)) {
+      if (existing->same_as(fn))
+        return 0;
+      // Release displaced functions before raising the diagnostic because
+      // their destructors may call into TVM-FFI and change the error state.
+      tvm::ffi::Map<int64_t, tvm::ffi::Function> next;
+      std::swap(state->entries, next);
+    } else {
+      state->entries.Set(key, fn);
+      return 0;
     }
-    if (conflict) {
-      // Release every displaced Function before raising the diagnostic: a
-      // keep-alive destructor may itself call into TVM-FFI and affect TLS.
-      next = tvm::ffi::Map<int64_t, tvm::ffi::Function>();
-      return routeError("RuntimeError", "trident route map conflict for key");
-    }
-    return 0;
+    return routeError("RuntimeError", "trident route map conflict for key");
   } catch (...) {
     return routeError("RuntimeError", "trident route install failed");
   }
@@ -175,14 +157,11 @@ trident_route_try_call(void *raw, int64_t key, const TVMFFIAny *args,
                       "invalid arguments to trident_route_try_call");
   try {
     auto *state = static_cast<FunctionRouteState *>(raw);
-    tvm::ffi::Function fn;
-    {
-      std::shared_lock lock(state->mu);
-      auto found = state->entries.Get(key);
-      if (!found)
-        return 1;
-      fn = *found;
-    }
+    auto found = state->entries.Get(key);
+    if (!found)
+      return 1;
+    // Keep the function alive if its callback clears the map.
+    tvm::ffi::Function fn = *found;
     if (!fn.defined())
       return routeError("RuntimeError",
                         "trident route map contains null function");

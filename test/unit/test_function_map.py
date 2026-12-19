@@ -4,7 +4,6 @@
 """CPU regressions for Function Map publication, ownership, and fallback."""
 
 import gc
-import threading
 import weakref
 import unittest
 from contextlib import contextmanager
@@ -48,7 +47,6 @@ def make_site():
         arg_schema=schema,
         device=0,
         source_tuner=None,
-        lock=threading.Lock(),
         semantic_epoch=lambda: ("epoch",),
         same_semantic_epoch=lambda: True,
     )
@@ -443,14 +441,6 @@ class FunctionMapUnitTest(unittest.TestCase):
         record.fn.assert_not_called()
         assert version.routes == version.bodies == {}
 
-    def test_host_accepts_expected_executor_keyword(self):
-        def f(expected_executor):
-            return expected_executor
-
-        gm = TridentGraphModule(f)
-        x = torch.arange(4)
-        torch.testing.assert_close(gm(expected_executor=x), x)
-
     def test_host_compiles_without_python_source(self):
         namespace = {"__name__": __name__}
         exec("def identity(x): return x", namespace)
@@ -581,58 +571,6 @@ class FunctionMapUnitTest(unittest.TestCase):
         self.assertEqual(version.routes, old.routes)
         self.assertEqual(version.bodies, old.bodies)
         install.assert_any_call(91, learned.fn)
-
-    def test_concurrent_initial_compile(self):
-        gm = TridentGraphModule(lambda x: x)
-        self.assertEqual(gm.executor, gm.compile)
-        self.check_concurrent_compile(gm)
-
-    def test_concurrent_guard_miss(self):
-        class GuardMiss:
-            def get_kind(self):
-                return "GuardMiss"
-
-        gm = TridentGraphModule(lambda x: x)
-        stale = gm.executor = Mock(return_value=GuardMiss())
-        with patch("trident.backend.Exception", GuardMiss):
-            self.check_concurrent_compile(gm)
-        self.assertEqual(stale.call_count, 2)
-
-    def check_concurrent_compile(self, gm):
-        ready = threading.Barrier(2, timeout=5)
-        compile_if_current = gm._compile_if_current
-        published = Mock(return_value="retried")
-        results = []
-
-        def synchronize(expected_executor, *args, **kwargs):
-            # Both callers must observe the old executor before either publishes.
-            ready.wait()
-            return compile_if_current(expected_executor, *args, **kwargs)
-
-        def publish(x):
-            gm.executor = published
-            return "compiled"
-
-        def call():
-            try:
-                results.append(gm(42))
-            except BaseException as exc:
-                results.append(exc)
-
-        with (
-            patch.object(gm, "_compile_if_current", synchronize),
-            patch.object(gm, "_compile_locked", side_effect=publish) as compile_locked,
-        ):
-            threads = [threading.Thread(target=call, daemon=True) for _ in range(2)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(timeout=10)
-                self.assertFalse(thread.is_alive(), "dispatch timed out")
-
-        self.assertCountEqual(results, ["compiled", "retried"])
-        compile_locked.assert_called_once_with(42)
-        published.assert_called_once_with(42)
 
     def test_call_keeps_host_alive_through_pending_commit(self):
         gm = TridentGraphModule(lambda x: x)

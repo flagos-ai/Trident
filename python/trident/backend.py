@@ -8,7 +8,6 @@ import gc
 import inspect
 import operator
 import time
-import threading
 import warnings
 from collections.abc import Callable
 from itertools import islice
@@ -81,76 +80,31 @@ class TridentGraphModule:
     its result or failure ends the call.
     """
 
-    @property
-    def _pending_dispatch_update(self):
-        return getattr(self._dispatch_call_state, "update", None)
-
-    @_pending_dispatch_update.setter
-    def _pending_dispatch_update(self, value):
-        self._dispatch_call_state.update = value
-
-    @property
-    def _pending_fallback_error(self):
-        return getattr(self._dispatch_call_state, "error", None)
-
-    @_pending_fallback_error.setter
-    def _pending_fallback_error(self, value):
-        self._dispatch_call_state.error = value
-
-    def _compile_if_current(
-        self, expected_executor: Callable[..., Any], /, *args: Any, **kwargs: Any
-    ) -> tuple[bool, Any]:
-        with self._dispatch_update_lock:
-            if self.executor is not expected_executor:
-                return False, None
-            return True, self.compile(*args, **kwargs)
-
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        while True:
+        self._pending_dispatch_update = None
+        self._pending_fallback_error = None
+        # Keep this call's engine alive through any pending commit.
+        executor = self.executor
+        try:
+            result = executor(*args, **kwargs)
+            if self._pending_fallback_error is not None:
+                raise self._pending_fallback_error
+            if isinstance(result, Exception):
+                kind = result.get_kind()
+                if kind == "GuardMiss":
+                    return self.compile(*args, **kwargs)
+                raise RuntimeError(f"Compiled execution failed: {kind}")
+            if self._pending_dispatch_update is not None:
+                self._commit_dispatch_update(*self._pending_dispatch_update)
+            return result
+        finally:
             self._pending_dispatch_update = None
             self._pending_fallback_error = None
-            # Keep this call's engine alive through any pending commit.
-            executor = self.executor
-            try:
-                if executor == self._compile_fn:
-                    compiled, result = self._compile_if_current(
-                        executor, *args, **kwargs
-                    )
-                    if not compiled:
-                        continue
-                    return result
-                result = executor(*args, **kwargs)
-                if self._pending_fallback_error is not None:
-                    raise self._pending_fallback_error
-                if isinstance(result, Exception):
-                    kind = result.get_kind()
-                    if kind == "GuardMiss":
-                        compiled, result = self._compile_if_current(
-                            executor, *args, **kwargs
-                        )
-                        if not compiled:
-                            continue
-                        return result
-                    raise RuntimeError(f"Compiled execution failed: {kind}")
-                if self._pending_dispatch_update is not None:
-                    self._commit_dispatch_update(*self._pending_dispatch_update)
-                return result
-            finally:
-                self._pending_dispatch_update = None
-                self._pending_fallback_error = None
 
     def _commit_dispatch_update(
         self, site, spec, observed_key, caller_key=None, pending_epoch=None
     ) -> None:
-        with self._dispatch_update_lock:
-            self._commit_dispatch_update_locked(
-                site, spec, observed_key, caller_key, pending_epoch
-            )
-
-    def _commit_dispatch_update_locked(
-        self, site, spec, observed_key, caller_key=None, pending_epoch=None
-    ) -> None:
-        """Commit completed captures against the latest live module under its writer lock."""
+        """Commit completed captures against the latest live module."""
         if site.function_route_spec is not None:
             self._commit_function_route_update(
                 site, spec, observed_key, caller_key, pending_epoch
@@ -158,7 +112,7 @@ class TridentGraphModule:
             return
         trial = None
         try:
-            with site.lock, self.ctx, ir.Location.unknown(self.ctx):
+            with self.ctx, ir.Location.unknown(self.ctx):
                 if not site.same_semantic_epoch():
                     warnings.warn(
                         "Triton dispatch semantic epoch changed", RuntimeWarning
@@ -194,54 +148,51 @@ class TridentGraphModule:
         self, site, spec, observed_key, caller_key, pending_epoch
     ):
         """Install one completed capture without rebuilding or replaying its launch."""
-        with site.lock:
-            version = site.active_function_version
-            if version is None or version.disabled:
-                return
-            try:
-                if (
-                    not site.same_semantic_epoch()
-                    or site.semantic_epoch() != version.semantic_epoch
-                ):
-                    version.invalidate()
-                    warnings.warn(
-                        "Triton dispatch semantic epoch changed; function routes cleared",
-                        RuntimeWarning,
-                    )
-                    return
-                if pending_epoch != version.semantic_epoch:
-                    return
-                if observed_key is None or observed_key != caller_key:
-                    version.invalidate()
-                    warnings.warn(
-                        "Triton dispatch key classification mismatch; function routes cleared",
-                        RuntimeWarning,
-                    )
-                    return
-                body_key = canonical_body_key(site, spec)
-                existing = version.routes.get(observed_key)
-                if existing is not None:
-                    if existing.body_key != body_key or existing.cubin != spec.cubin:
-                        version.invalidate()
-                        warnings.warn(
-                            "Triton dispatch route conflict detected; function routes cleared",
-                            RuntimeWarning,
-                        )
-                    return
-                record = version.bodies.get(body_key)
-                if record is not None and record.cubin != spec.cubin:
-                    raise RuntimeError("Triton dispatch launcher body collision")
-                if record is None:
-                    record = compile_launcher(site, spec)
-                result = version.installer(observed_key, record.fn)
-                if result is not None:
-                    raise RuntimeError(f"Triton function installer failed: {result}")
-                version.bodies[body_key] = record
-                version.routes[observed_key] = record
-            except BaseException as exc:
+        version = site.active_function_version
+        if version is None or version.disabled:
+            return
+        try:
+            if (
+                not site.same_semantic_epoch()
+                or site.semantic_epoch() != version.semantic_epoch
+            ):
+                version.invalidate()
                 warnings.warn(
-                    f"Triton dispatch update discarded: {exc}", RuntimeWarning
+                    "Triton dispatch semantic epoch changed; function routes cleared",
+                    RuntimeWarning,
                 )
+                return
+            if pending_epoch != version.semantic_epoch:
+                return
+            if observed_key is None or observed_key != caller_key:
+                version.invalidate()
+                warnings.warn(
+                    "Triton dispatch key classification mismatch; function routes cleared",
+                    RuntimeWarning,
+                )
+                return
+            body_key = canonical_body_key(site, spec)
+            existing = version.routes.get(observed_key)
+            if existing is not None:
+                if existing.body_key != body_key or existing.cubin != spec.cubin:
+                    version.invalidate()
+                    warnings.warn(
+                        "Triton dispatch route conflict detected; function routes cleared",
+                        RuntimeWarning,
+                    )
+                return
+            record = version.bodies.get(body_key)
+            if record is not None and record.cubin != spec.cubin:
+                raise RuntimeError("Triton dispatch launcher body collision")
+            if record is None:
+                record = compile_launcher(site, spec)
+            result = version.installer(observed_key, record.fn)
+            if result is not None:
+                raise RuntimeError(f"Triton function installer failed: {result}")
+            version.bodies[body_key] = record
+            version.routes[observed_key] = record
+        except BaseException as exc:
+            warnings.warn(f"Triton dispatch update discarded: {exc}", RuntimeWarning)
 
     def __init__(
         self,
@@ -257,14 +208,11 @@ class TridentGraphModule:
         register_all_passes()
         self._sub_modules: list[ir.Module] = []
         self._dispatcher: Root = Root()
-        self._compile_fn: Final[Callable[..., Any]] = self.compile
-        self.executor: Callable[..., Any] = self._compile_fn
+        self.executor: Callable[..., Any] = self.compile
         self._dispatch_sites = []
         self._host_capture_count = 0
         self._host_jit_count = 0
         self._launcher_compile_count = 0
-        self._dispatch_update_lock = threading.RLock()
-        self._dispatch_call_state = threading.local()
         self._pending_dispatch_update = None
         self._pending_fallback_error = None
 
@@ -272,10 +220,6 @@ class TridentGraphModule:
         return self.fn.__name__
 
     def compile(self, *args: Any, **kwargs: Any) -> Any:
-        with self._dispatch_update_lock:
-            return self._compile_locked(*args, **kwargs)
-
-    def _compile_locked(self, *args: Any, **kwargs: Any) -> Any:
         """Export and import one specialization, then rebuild its dispatcher."""
         index = len(self._sub_modules)
 
@@ -655,17 +599,16 @@ class TridentGraphModule:
             raise
 
     def stub_compile(self, modules=None) -> Callable[..., Any]:
-        with self._dispatch_update_lock:
-            executor, function_versions, elapsed = self._compile_host_module(
-                self._sub_modules if modules is None else modules
-            )
-            if modules is None:
-                for version in function_versions:
-                    version.site.active_function_version = version
-                self._host_jit_count += 1
-                self._last_host_jit_seconds = elapsed
-                self.executor = executor
-            return executor
+        executor, function_versions, elapsed = self._compile_host_module(
+            self._sub_modules if modules is None else modules
+        )
+        if modules is None:
+            for version in function_versions:
+                version.site.active_function_version = version
+            self._host_jit_count += 1
+            self._last_host_jit_seconds = elapsed
+            self.executor = executor
+        return executor
 
     def _build_dispatcher(self, combined: ir.Module) -> None:
         """Generate the ordered guard tree directly as an execute-region CFG."""

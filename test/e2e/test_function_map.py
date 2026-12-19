@@ -12,7 +12,6 @@ import gc
 import sys
 import unittest
 import weakref
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields, replace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -551,19 +550,6 @@ class FunctionMapLaunchTest(unittest.TestCase):
         del old
         gc.collect()
         self.assertIsNone(old_ref())
-
-    def test_concurrent_calls_execute_once(self):
-        compiled = trident.jit(three_increment_wrapper)
-        compiled(torch.zeros(48, device="cuda"))
-        inputs = [torch.zeros(n, device="cuda") for n in (49, 65, 49, 65, 2048, 2048)]
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            outputs = list(pool.map(compiled, inputs))
-        torch.cuda.synchronize()
-        for x, y in zip(inputs, outputs, strict=True):
-            self.assertEqual(x.data_ptr(), y.data_ptr())
-            torch.testing.assert_close(x, torch.ones_like(x))
-        self.routed_site(compiled)
-        self.assertIsNone(compiled._pending_dispatch_update)
 
     def test_current_nondefault_stream_not_capture_stream(self):
         compiled = trident.jit(three_increment_wrapper)
