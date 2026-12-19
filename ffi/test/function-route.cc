@@ -5,10 +5,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
-#include <thread>
 #include <tvm/ffi/error.h>
 #include <tvm/ffi/function.h>
-#include <vector>
 
 extern "C" {
 void *trident_route_create() noexcept;
@@ -77,22 +75,12 @@ int main() {
   check(reinterpret_cast<trident::runtime::ExceptionObj *>(out.v_obj)
             ->GetKind() == "LauncherGuardMiss");
   TVMFFIObjectDecRef(out.v_obj);
-  // The callback can mutate its own map: execution must not hold a read lock.
+  // A callback can clear its own map.
   auto reentrant = tvm::ffi::Function::FromTyped(
       [&]() { check(trident_route_clear(state) == 0); });
   auto reentrantAny = view(reentrant);
   check(trident_route_install(state, 5, &reentrantAny) == 0);
   check(trident_route_try_call(state, 5, nullptr, 0, &out) == 0);
-  std::vector<std::thread> writers;
-  for (int i = 0; i < 4; ++i)
-    writers.emplace_back([&, i]() {
-      for (int j = 0; j < 100; ++j)
-        check(trident_route_install(state, i * 100 + j, &otherAny) == 0);
-    });
-  for (auto &writer : writers)
-    writer.join();
-  for (int i = 0; i < 400; ++i)
-    check(trident_route_try_call(state, i, nullptr, 0, &out) == 0);
   check(trident_route_clear(state) == 0);
   // Final Function destruction can reenter the state while clear releases it.
   bool released = false;

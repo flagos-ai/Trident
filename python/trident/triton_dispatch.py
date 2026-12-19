@@ -10,7 +10,6 @@ import math
 import operator
 import re
 import sys
-import threading
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -720,7 +719,6 @@ class DispatchSite:
     cases: list = field(default_factory=list)
     fallback_call_count: int = 0
     grid_config_kwargs: tuple = field(init=False)
-    lock: threading.Lock = field(default_factory=threading.Lock)
     device: int = -1
     function_route_spec: FunctionRouteSpec | None = None
     arg_schema: ArgSchema | None = None
