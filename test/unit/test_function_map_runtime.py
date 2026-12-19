@@ -136,7 +136,7 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         from trident.triton_dispatch import (
             FunctionRouteSpec,
             RouteFieldSpec,
-            compute_function_route_key,
+            compute_route_key,
         )
 
         route = FunctionRouteSpec(
@@ -156,7 +156,7 @@ class FunctionMapRuntimeTest(unittest.TestCase):
             lambda *args: misses.append(args), packed=True
         )
         for values in ((1, 1), (64, 1), (64, 17), (64, 32), (129, 32)):
-            key = compute_function_route_key(route, values)
+            key = compute_route_key(route, values)
             self.assertIsNone(host(*values))
             self.assertEqual(misses[-1], (True, key))
             self.assertIsNone(

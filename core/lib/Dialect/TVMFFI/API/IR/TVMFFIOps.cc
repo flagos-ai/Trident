@@ -12,7 +12,6 @@
 #include "trident/core/Dialect/TVMFFI/Support/TVMFFIInterfaces.h"
 #include "trident/core/Dialect/TVMFFI/Support/TVMFFITypes.h"
 #include <cassert>
-#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
@@ -340,27 +339,10 @@ mlir::LogicalResult TritonDispatchOp::verify() {
   if (getRegions().size() != getCases().size() + 1)
     return emitOpError(
         "region count must equal cases count plus one trailing fallback");
-  auto caseIds = getCaseIdsAttr();
-  auto routeMap = getRouteMapAttr();
   auto functionRoute = getFunctionRouteAttr();
-  if (routeMap && functionRoute)
-    return emitOpError("route_map and function_route are mutually exclusive");
-  if (functionRoute && caseIds)
-    return emitOpError("function_route forbids case_ids");
   if (functionRoute && (!getCases().empty() || getNumRegions() != 1))
     return emitOpError(
         "function_route requires empty cases and one fallback region");
-  if (caseIds) {
-    if (caseIds.asArrayRef().size() != getCases().size())
-      return emitOpError("case_ids count must match cases count");
-    llvm::SmallDenseSet<int32_t> seen;
-    for (int32_t id : caseIds.asArrayRef()) {
-      if (id <= 0)
-        return emitOpError("case_ids must be positive");
-      if (!seen.insert(id).second)
-        return emitOpError("case_ids must not contain duplicates");
-    }
-  }
   auto verifyGuard = [&](OperandGuardAttr operandGuard) -> mlir::LogicalResult {
     int64_t index = operandGuard.getIndex();
     if (index < 0 ||
@@ -378,31 +360,6 @@ mlir::LogicalResult TritonDispatchOp::verify() {
       return emitOpError("dtype specialization requires a tensor operand");
     return mlir::success();
   };
-  if (routeMap) {
-    if (!caseIds)
-      return emitOpError("route_map requires case_ids");
-    int64_t index = routeMap.getOperandIndex();
-    if (index < 0 ||
-        static_cast<uint64_t>(index) >= getDispatchOperands().size())
-      return emitOpError("route_map operand_index is out of bounds");
-    if (!mlir::isa<mlir::IntegerType, abi::IntType, abi::BoolType>(
-            getDispatchOperands()[index].getType()))
-      return emitOpError(
-          "route_map requires an integer or TVM FFI int/bool operand");
-    if (auto integerType = mlir::dyn_cast<mlir::IntegerType>(
-            getDispatchOperands()[index].getType());
-        integerType && integerType.getWidth() > 64)
-      return emitOpError(
-          "route_map operand integer width must not exceed 64 bits");
-    for (mlir::Attribute guardAttr : routeMap.getResidualGuards()) {
-      auto operandGuard = mlir::dyn_cast<OperandGuardAttr>(guardAttr);
-      if (!operandGuard)
-        return emitOpError(
-            "each residual_guards element must be an operand_guard");
-      if (mlir::failed(verifyGuard(operandGuard)))
-        return mlir::failure();
-    }
-  }
   if (functionRoute) {
     for (auto attr : functionRoute.getFields()) {
       int64_t index = mlir::cast<RouteFieldAttr>(attr).getOperandIndex();
@@ -431,7 +388,7 @@ mlir::LogicalResult TritonDispatchOp::verify() {
   }
   for (mlir::Attribute entry : getCases()) {
     auto clauses = mlir::dyn_cast<mlir::ArrayAttr>(entry);
-    if (!clauses || (!routeMap && clauses.empty()))
+    if (!clauses || clauses.empty())
       return emitOpError("each case must be a non-empty array of clauses");
     for (mlir::Attribute clauseAttr : clauses) {
       auto clause = mlir::dyn_cast<mlir::ArrayAttr>(clauseAttr);

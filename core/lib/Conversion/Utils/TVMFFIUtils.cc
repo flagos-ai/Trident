@@ -218,7 +218,7 @@ static void registerGlobalDtor(mlir::ModuleOp moduleOp,
 
 // Preserve ordinary site IDs verbatim. The dot reserves a disjoint namespace
 // for hex-encoded sites, so punctuation cannot alias another site's state.
-static std::string sanitizeRouteMapSite(llvm::StringRef site) {
+std::string sanitizeFunctionRouteSite(llvm::StringRef site) {
   if (llvm::all_of(site, [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                (c >= '0' && c <= '9') || c == '_';
@@ -231,82 +231,6 @@ static std::string sanitizeRouteMapSite(llvm::StringRef site) {
     result += hex[c & 15];
   }
   return result;
-}
-
-mlir::FailureOr<mlir::Value> loadModuleRouteMap(mlir::OpBuilder &builder,
-                                                mlir::Location loc,
-                                                mlir::ModuleOp moduleOp,
-                                                llvm::StringRef site) {
-  auto *ctx = moduleOp.getContext();
-  auto ptrTy = mlir::LLVM::LLVMPointerType::get(ctx);
-  std::string name = sanitizeRouteMapSite(site);
-  std::string globalName = "__trident_route_map_" + name;
-  auto global = moduleOp.lookupSymbol<mlir::LLVM::GlobalOp>(globalName);
-  if (global && global.getGlobalType() != ptrTy)
-    return global.emitError("route map global has incompatible type");
-  if (!global) {
-    mlir::OpBuilder globalBuilder(ctx);
-    globalBuilder.setInsertionPointToStart(moduleOp.getBody());
-    global = mlir::LLVM::GlobalOp::create(
-        globalBuilder, moduleOp.getLoc(), ptrTy, false,
-        mlir::LLVM::Linkage::Internal, globalName,
-        mlir::LLVM::ZeroAttr::get(ctx));
-  }
-  auto create =
-      getOrCreateCAPI<void *(*)()>(moduleOp, "trident_route_map_create");
-  auto destroy =
-      getOrCreateCAPI<void (*)(void *)>(moduleOp, "trident_route_map_destroy");
-  if (mlir::failed(create) || mlir::failed(destroy))
-    return mlir::failure();
-  auto ctor = getOrCreateTVMFFIHandleLifecycle(
-      moduleOp, "__trident_route_map_ctor_", name,
-      [&](mlir::OpBuilder &b, mlir::Location l) {
-        auto ptr = mlir::LLVM::CallOp::create(b, l, *create, mlir::ValueRange{})
-                       .getResult();
-        auto slot = mlir::LLVM::AddressOfOp::create(b, l, global);
-        mlir::LLVM::StoreOp::create(b, l, ptr, slot);
-        return mlir::success();
-      },
-      "route map constructor");
-  if (mlir::failed(ctor))
-    return mlir::failure();
-  auto dtor = getOrCreateTVMFFIHandleLifecycle(
-      moduleOp, "__trident_route_map_dtor_", name,
-      [&](mlir::OpBuilder &b, mlir::Location l) {
-        auto slot = mlir::LLVM::AddressOfOp::create(b, l, global);
-        auto ptr = mlir::LLVM::LoadOp::create(b, l, ptrTy, slot);
-        mlir::LLVM::StoreOp::create(
-            b, l, mlir::LLVM::ZeroOp::create(b, l, ptrTy), slot);
-        mlir::LLVM::CallOp::create(b, l, *destroy, mlir::ValueRange{ptr});
-        return mlir::success();
-      },
-      "route map destructor");
-  if (mlir::failed(dtor))
-    return mlir::failure();
-  registerGlobalCtor(moduleOp, *ctor);
-  registerGlobalDtor(moduleOp, *dtor);
-  auto getterTy = mlir::LLVM::LLVMFunctionType::get(ptrTy, {});
-  std::string getterName = "__trident_get_routes_" + name;
-  auto getter = moduleOp.lookupSymbol<mlir::LLVM::LLVMFuncOp>(getterName);
-  if (getter && getter.getFunctionType() != getterTy)
-    return getter.emitError("route map getter has incompatible type");
-  if (!getter) {
-    mlir::OpBuilder b(ctx);
-    b.setInsertionPointToEnd(moduleOp.getBody());
-    getter =
-        mlir::LLVM::LLVMFuncOp::create(b, moduleOp.getLoc(), getterName,
-                                       getterTy, mlir::LLVM::Linkage::External);
-    b.setInsertionPointToStart(getter.addEntryBlock(b));
-    auto slot = mlir::LLVM::AddressOfOp::create(b, loc, global);
-    auto ptr = mlir::LLVM::LoadOp::create(b, loc, ptrTy, slot);
-    mlir::LLVM::ReturnOp::create(b, loc, mlir::ValueRange{ptr});
-  }
-  auto slot = mlir::LLVM::AddressOfOp::create(builder, loc, global);
-  return mlir::LLVM::LoadOp::create(builder, loc, ptrTy, slot).getResult();
-}
-
-std::string sanitizeFunctionRouteSite(llvm::StringRef site) {
-  return sanitizeRouteMapSite(site);
 }
 
 mlir::FailureOr<mlir::Value> loadModuleFunctionRoute(mlir::OpBuilder &builder,

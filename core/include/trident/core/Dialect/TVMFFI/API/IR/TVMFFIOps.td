@@ -329,8 +329,7 @@ def TVMFFIAPI_TritonDispatchOp : TVMFFIAPI_Op<"triton_dispatch"> {
                 "a trailing fallback region";
   let arguments = (ins
       Variadic<AnyTypeOf<[TVMFFIAPI_KernelOperandType, AnyInteger]>>:$dispatchOperands,
-      ArrayAttr:$cases, OptionalAttr<DenseI32ArrayAttr>:$caseIds,
-      OptionalAttr<TVMFFIAPI_RouteMapAttr>:$routeMap,
+      ArrayAttr:$cases,
       OptionalAttr<TVMFFIAPI_FunctionRouteAttr>:$functionRoute);
   let results = (outs TVMFFI_ResultType:$result);
   let regions = (region VariadicRegion<SizedRegion<1>>:$regions);
@@ -348,8 +347,6 @@ def TVMFFIAPI_TritonDispatchOp : TVMFFIAPI_Op<"triton_dispatch"> {
   let assemblyFormat = [{
     `(` $dispatchOperands `)` `:` custom<DispatchOperandTypes>(type($dispatchOperands))
     `cases` `=` $cases
-    (`case_ids` `=` $caseIds^)?
-    (`route_map` `=` $routeMap^)?
     (`function_route` `=` $functionRoute^)?
     `->` type($result) `regions` $regions attr-dict
   }];

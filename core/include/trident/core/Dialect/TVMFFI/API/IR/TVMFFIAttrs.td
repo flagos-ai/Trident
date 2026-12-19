@@ -67,25 +67,6 @@ def TVMFFIAPI_OperandGuardAttr : AttrDef<TVMFFIAPI_Dialect, "OperandGuard"> {
   let genVerifyDecl = 1;
 }
 
-def TVMFFIAPI_RouteMapAttr : AttrDef<TVMFFIAPI_Dialect, "RouteMap"> {
-  let mnemonic = "route_map";
-  let summary = "Module-global route map for dynamic Triton dispatch";
-  let parameters = (ins "::mlir::StringAttr":$site,
-      "int64_t":$operandIndex,
-      "int64_t":$minValue, "int64_t":$maxValue,
-      "::mlir::StringAttr":$strategy, "::mlir::StringAttr":$jitMode,
-      "::mlir::ArrayAttr":$residualGuards);
-  // clang-format off
-  let assemblyFormat = [{
-    `<` `site` `=` $site `,`
-    `operand_index` `=` $operandIndex `,` `min_value` `=` $minValue `,`
-    `max_value` `=` $maxValue `,` `strategy` `=` $strategy `,`
-    `jit_mode` `=` $jitMode `,` `residual_guards` `=` $residualGuards `>`
-  }];
-  // clang-format on
-  let genVerifyDecl = 1;
-}
-
 def TVMFFIAPI_RouteFieldAttr : AttrDef<TVMFFIAPI_Dialect, "RouteField"> {
   let mnemonic = "route_field";
   let parameters = (ins "int64_t":$operand_index,

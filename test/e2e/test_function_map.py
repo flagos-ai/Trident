@@ -27,7 +27,6 @@ from trident.triton_dispatch import (
     PendingDispatchCase,
     canonical_body_key,
     compute_route_key,
-    compute_function_route_key,
 )
 
 from test.e2e.test_multibranch_launch import (
@@ -230,9 +229,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
     def counts(compiled):
         return (
             compiled._host_jit_count,
-            compiled._dispatcher_compile_count,
             compiled._launcher_compile_count,
-            compiled._sub_module_compile_count,
         )
 
     def test_host_and_each_launcher_ir_and_callable_exports(self):
@@ -266,7 +263,8 @@ class FunctionMapLaunchTest(unittest.TestCase):
 
         with patch.object(backend, "ExecutionEngine", side_effect=capture_host):
             compiled.executor = compiled.stub_compile()
-        host = next(text for text in host_modules if "__tvm_ffi_install_" in text)
+        [host] = host_modules
+        self.assertIn("__tvm_ffi_install_", host)
         for forbidden in (
             "gpu.binary",
             "gpu.launch_func",
@@ -351,6 +349,9 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.assertNotIn(91, version.routes)
         self.assertNotEqual(version.routes[90].cubin, version.routes[89].cubin)
         before = self.counts(compiled)
+        module = compiled._sub_modules[0]
+        executor = compiled.executor
+        self.assertEqual(len(version.bodies), 2)
         fallback = site.fallback_call_count
         with (
             patch(
@@ -367,7 +368,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
             ) as engine,
             patch.object(
                 compiled,
-                "stub_compile_with_replacement",
+                "_compile_host_module",
                 side_effect=AssertionError("unexpected Host compile"),
             ) as rebuild,
         ):
@@ -378,14 +379,16 @@ class FunctionMapLaunchTest(unittest.TestCase):
                 spy.assert_not_called()
         self.assertIs(version.routes[91], version.routes[89])
         self.assertEqual(self.counts(compiled), before)
+        self.assertIs(compiled._sub_modules[0], module)
+        self.assertIs(compiled.executor, executor)
+        self.assertIs(site.active_function_version, version)
+        self.assertEqual(len(version.routes), 3)
         old_routes = dict(version.routes)
         fallback = site.fallback_call_count
         for _ in range(2):
             self.check_copy(compiled, 2048, block=256)
         self.assertEqual(site.fallback_call_count, fallback + 1)
-        self.assertEqual(
-            self.counts(compiled), (before[0], before[1], before[2] + 1, before[3])
-        )
+        self.assertEqual(self.counts(compiled), (before[0], before[1] + 1))
         self.assertEqual(len(version.bodies), 3)
         for key, record in old_routes.items():
             self.assertIs(version.routes[key], record)
@@ -400,6 +403,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.check_copy(compiled, 48)
         site = self.routed_site(compiled)
         before = dict(site.active_function_version.routes)
+        fallbacks = site.fallback_call_count
         counts = self.counts(compiled)
         x = torch.arange(49, device="cuda", dtype=torch.float32)[1:]
         self.assertNotEqual(x.data_ptr() % 16, 0)
@@ -407,10 +411,15 @@ class FunctionMapLaunchTest(unittest.TestCase):
             dispatch, "execute_fallback", wraps=dispatch.execute_fallback
         ) as fallback:
             for _ in range(2):
-                torch.testing.assert_close(compiled(x)[0], x)
+                y, marker = compiled(x)
+                torch.testing.assert_close(y, x)
+                self.assertEqual(marker.item(), 512)
                 self.assertFalse(fallback.call_args.args[-2])
                 self.assertIsNone(compiled._pending_dispatch_update)
         self.assertEqual(fallback.call_count, 2)
+        self.assertEqual(site.fallback_call_count, fallbacks + 2)
+        self.check_copy(compiled, 48)
+        self.assertEqual(site.fallback_call_count, fallbacks + 2)
         self.assertEqual(site.active_function_version.routes, before)
         self.assertEqual(self.counts(compiled), counts)
         self.check_copy(compiled, 48, dtype=torch.float16)
@@ -621,8 +630,6 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
             site = self.routed_site(compiled)
             self.assertGreater(len(site.function_route_spec.fields), 1)
             self.assertEqual(compiled._host_jit_count, 1)
-            self.assertEqual(compiled._sub_module_compile_count, 1)
-            self.assertEqual(compiled._dispatcher_compile_count, 1)
         fallbacks = site.fallback_call_count
         self.assertGreater(fallbacks, 0)
         for a, b in inputs:
@@ -631,8 +638,6 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
             )
         self.assertEqual(site.fallback_call_count, fallbacks)
         self.assertEqual(compiled._host_jit_count, 1)
-        self.assertEqual(compiled._sub_module_compile_count, 1)
-        self.assertEqual(compiled._dispatcher_compile_count, 1)
 
     def test_real_config_cache_and_binder_joint_boundaries(self):
         compiled = trident.jit(gems_copy_wrapper)
@@ -691,7 +696,7 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
                 ],
             )
             self.assertIn(
-                compute_function_route_key(
+                compute_route_key(
                     site.function_route_spec,
                     tuple(
                         {"M": batch * seq, "N": 32, "K": 32}.get(name)
