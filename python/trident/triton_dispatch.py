@@ -14,7 +14,6 @@ import threading
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import cache
 from typing import Any
 from unittest.mock import patch
 
@@ -444,38 +443,6 @@ class PendingDispatchCase:
         )
 
 
-@cache
-def _route_map_func(name: str):
-    # Loading the extension registers the TVM-FFI cold-path runtime functions.
-    import trident.ffi  # noqa: F401
-
-    return runtime.get_global_func(f"trident.runtime.route_map_{name}")
-
-
-def route_map_lookup(ptr: int, key: int) -> int:
-    return int(_route_map_func("lookup")(ptr, key))
-
-
-def route_map_insert(ptr: int, key: int, case_id: int) -> int:
-    return int(_route_map_func("insert")(ptr, key, case_id))
-
-
-def route_map_erase(ptr: int, key: int) -> int:
-    return int(_route_map_func("erase")(ptr, key))
-
-
-def route_map_clear(ptr: int) -> int:
-    return int(_route_map_func("clear")(ptr))
-
-
-def route_map_copy(dst_ptr: int, src_ptr: int) -> int:
-    return int(_route_map_func("copy")(dst_ptr, src_ptr))
-
-
-def route_map_size(ptr: int) -> int:
-    return int(_route_map_func("size")(ptr))
-
-
 @dataclass(frozen=True)
 class ArgSchema:
     dispatch_indices: tuple[int, ...]
@@ -534,23 +501,6 @@ class LauncherRecord:
     fn: runtime.Function
     export_name: str
 
-    def spec_body_matches(self, spec):
-        key = self.body_key
-        return (
-            key.arch == spec.arch
-            and key.kernel_name == spec.kernel_name
-            and key.signature == spec.signature
-            and key.constexprs == spec.constexprs
-            and key.config_constants
-            == tuple((i, spec.specializations[i]) for i in spec.config_indices)
-            and key.abi_specializations
-            == tuple(_abi_specialization(s) for s in spec.specializations)
-            and key.grid == spec.grid
-            and key.block == spec.block
-            and key.shared == spec.shared
-            and key.cluster == spec.cluster
-        )
-
 
 @dataclass
 class FunctionRouteVersion:
@@ -608,22 +558,6 @@ class FunctionRouteSpec:
         return f"clear_{self.sanitized_site}"
 
 
-@dataclass(frozen=True)
-class RouteMapSpec:
-    site: str
-    operand_index: int
-    min_value: int
-    max_value: int
-    strategy: str
-    jit_mode: str
-    residual_key: tuple
-    residual_guard_attrs: tuple[str, ...]
-
-    @property
-    def getter_symbol(self) -> str:
-        return f"__trident_get_routes_{self.site}"
-
-
 def compute_field_code(field: RouteFieldSpec, value: int) -> int | None:
     code = _compute_route_code(field, value)
     if code is None or not 0 <= code < (1 << field.bit_width):
@@ -631,28 +565,18 @@ def compute_field_code(field: RouteFieldSpec, value: int) -> int | None:
     return code
 
 
-def compute_function_route_key(route: FunctionRouteSpec, observed_values) -> int | None:
+def compute_route_key(route: FunctionRouteSpec, observed_values) -> int | None:
+    scalar = type(observed_values) is int
+    if scalar and len(route.fields) != 1:
+        return None
     key = 0
-    for route_field in route.fields:
-        code = compute_field_code(
-            route_field, observed_values[route_field.operand_index]
-        )
+    for spec in route.fields:
+        value = observed_values if scalar else observed_values[spec.operand_index]
+        code = compute_field_code(spec, value)
         if code is None:
             return None
-        key |= code << route_field.bit_offset
+        key |= code << spec.bit_offset
     return key if 0 <= key < (1 << 63) else None
-
-
-def compute_route_key(route: RouteMapSpec | FunctionRouteSpec, value) -> int | None:
-    if isinstance(route, FunctionRouteSpec):
-        if type(value) is int:
-            if len(route.fields) != 1:
-                return None
-            field = route.fields[0]
-            code = compute_field_code(field, value)
-            return None if code is None else code << field.bit_offset
-        return compute_function_route_key(route, value)
-    return _compute_route_code(route, value)
 
 
 def _compute_route_code(route, value: int) -> int | None:
@@ -690,23 +614,25 @@ def _compute_route_code(route, value: int) -> int | None:
     return idx
 
 
-def residual_key_and_attrs(
-    spec: PendingDispatchCase, operand_index: int | set[int]
-) -> tuple[tuple, tuple[str, ...]]:
-    excluded = {operand_index} if isinstance(operand_index, int) else operand_index
+def _residual_key(spec: PendingDispatchCase, excluded: set[int]) -> tuple:
     tuner = tuple(g for g in spec.tuner_guard if g[1] not in excluded)
     jit = tuple(
         (idx, specialization)
         for idx, specialization in enumerate(spec.specializations)
         if idx not in excluded and idx not in spec.config_indices
     )
+    return tuner, jit
+
+
+def _residual_guard_attrs(
+    spec: PendingDispatchCase, excluded: set[int]
+) -> tuple[str, ...]:
     # clause_attr preserves tuner/JIT pairing, including variable_const ranges.
-    attrs = tuple(
+    return tuple(
         str(attr)
         for attr in clause_attr(spec)
         if int(re.search(r"index = (\d+)", str(attr)).group(1)) not in excluded
     )
-    return (tuner, jit), attrs
 
 
 def _operand_jit_compatible(
@@ -742,80 +668,29 @@ def _operand_jit_compatible(
     )
 
 
-def build_route_map_spec(
-    site, spec, dispatch_values, observed_values, site_name
-) -> tuple[RouteMapSpec, int] | None:
-    tuner = site.source_tuner
-    if tuner is None or not eligible(site):
+def _specialization_int_bounds(specialization) -> tuple[int, int] | None:
+    if specialization[0] == "constant" and type(specialization[1]) is int:
+        # Unannotated equal-to-one specializations otherwise use i32.
+        return -(1 << 31), (1 << 31) - 1
+    if specialization[0] not in ("variable", "variable_const"):
         return None
-    if any(
-        getattr(tuner, name, None) is not None
-        for name in ("early_config_prune", "perf_model")
-    ):
+    fields = dict(specialization[1])
+    kind = fields.get("kind")
+    if kind not in ("i8", "i16", "i32", "i64"):
         return None
-    strategies = getattr(tuner, "strategy", None)
-    if not isinstance(strategies, (tuple, list)):
-        strategies = [strategies] * len(tuner.keys)
-    kinds = [strategy_name(tuner, strategy) for strategy in strategies]
-    if any(kind not in ("default", "log", "align32") for kind in kinds):
-        return None
-    candidate = None
-    for key, kind in zip(tuner.keys, kinds, strict=True):
-        idx = site.names.index(key)
-        if kind not in ("align32", "log") or type(observed_values[idx]) is not int:
-            continue
-        value = dispatch_values[idx]
-        owner = getattr(value, "owner", None)
-        if getattr(owner, "name", None) in (
-            "tvm_ffi_abi.constant.int",
-            "arith.constant",
-        ):
-            continue
-        candidate = idx, kind
-        break
-    if candidate is None:
-        return None
-    idx, kind = candidate
-    param = site.jit_fn.params[idx]
-    jit_mode = (
-        "none"
-        if param.do_not_specialize or param.do_not_specialize_on_alignment
-        else "align16"
-    )
-    if not _operand_jit_compatible(spec, idx, jit_mode, observed_values[idx]):
-        return None
-    minimum = 0 if kind == "align32" else 1
-    residual_key, attrs = residual_key_and_attrs(spec, idx)
-    route = RouteMapSpec(
-        site_name, idx, minimum, (1 << 31) - 1, kind, jit_mode, residual_key, attrs
-    )
-    initial = compute_route_key(route, observed_values[idx])
-    return None if initial is None else (route, initial)
-
-
-def route_map_attr(route: RouteMapSpec) -> ir.Attribute:
-    return ir.Attribute.parse(
-        f'#tvm_ffi_api.route_map<site = "{route.site}", '
-        f"operand_index = {route.operand_index}, min_value = {route.min_value}, "
-        f'max_value = {route.max_value}, strategy = "{route.strategy}", '
-        f'jit_mode = "{route.jit_mode}", residual_guards = [{", ".join(route.residual_guard_attrs)}]>'
-    )
+    width = int(kind[1:])
+    if fields.get("is_unsigned", False):
+        return 0, (1 << min(width, 63)) - 1
+    return -(1 << (width - 1)), (1 << (width - 1)) - 1
 
 
 def route_key_for_capture(site, spec, observed_values) -> int | None:
-    route = getattr(site, "function_route_spec", None) or site.route_spec
+    route = site.function_route_spec
     if route is None:
         return None
-    fields = route.fields if isinstance(route, FunctionRouteSpec) else (route,)
+    fields = route.fields
     excluded = {field.operand_index for field in fields}
-    key = (
-        tuple(g for g in spec.tuner_guard if g[1] not in excluded),
-        tuple(
-            (idx, specialization)
-            for idx, specialization in enumerate(spec.specializations)
-            if idx not in excluded and idx not in spec.config_indices
-        ),
-    )
+    key = _residual_key(spec, excluded)
     if key != route.residual_key or any(
         not _operand_jit_compatible(
             spec,
@@ -826,16 +701,7 @@ def route_key_for_capture(site, spec, observed_values) -> int | None:
         for field in fields
     ):
         return None
-    if isinstance(route, FunctionRouteSpec):
-        return compute_function_route_key(route, observed_values)
-    return compute_route_key(route, observed_values[route.operand_index])
-
-
-def same_semantic_epoch(site) -> bool:
-    return eligible(site) and (
-        site.device < 0
-        or triton.runtime.driver.active.get_current_device() == site.device
-    )
+    return compute_route_key(route, observed_values)
 
 
 @dataclass
@@ -856,14 +722,6 @@ class DispatchSite:
     grid_config_kwargs: tuple = field(init=False)
     lock: threading.Lock = field(default_factory=threading.Lock)
     device: int = -1
-    route_spec: RouteMapSpec | None = None
-    case_ids: list[int] = field(default_factory=list)
-    equivalence_to_case_id: dict[tuple, int] = field(default_factory=dict)
-    route_map: dict[int, int] = field(default_factory=dict)
-    route_clauses: dict[int, tuple] = field(default_factory=dict)
-    # Borrowed RouteMapState*; the current sub-engine owns and destroys it.
-    active_route_ptr: int | None = None
-    route_update_count: int = 0
     function_route_spec: FunctionRouteSpec | None = None
     arg_schema: ArgSchema | None = None
     seed_spec: PendingDispatchCase | None = None
@@ -879,7 +737,10 @@ class DispatchSite:
         )
 
     def same_semantic_epoch(self) -> bool:
-        return same_semantic_epoch(self)
+        return eligible(self) and (
+            self.device < 0
+            or triton.runtime.driver.active.get_current_device() == self.device
+        )
 
     def __post_init__(self):
         # Configs themselves belong to the original tuner. Freeze the grid map
@@ -1126,7 +987,7 @@ def _abi_specialization(specialization):
     return specialization
 
 
-def emit_case(dispatch, index, operands, spec, *, strip_class_checks: bool = False):
+def emit_case(dispatch, index, operands, spec):
     block = dispatch.regions[index].blocks.append()
     with ir.InsertionPoint(block):
         grid = [emit_grid_expr(e, operands) for e in spec.grid]
@@ -1145,14 +1006,7 @@ def emit_case(dispatch, index, operands, spec, *, strip_class_checks: bool = Fal
                 else value
                 for i, value in enumerate(operands[: len(spec.specializations)])
             ],
-            ir.ArrayAttr.get(
-                [
-                    specialization_attr(
-                        _abi_specialization(s) if strip_class_checks else s
-                    )
-                    for s in spec.specializations
-                ]
-            ),
+            ir.ArrayAttr.get([specialization_attr(s) for s in spec.specializations]),
             cluster_size_x=native(constant(spec.cluster[0])),
             cluster_size_y=native(constant(spec.cluster[1])),
             cluster_size_z=native(constant(spec.cluster[2])),
@@ -1198,33 +1052,19 @@ def clause_subsumes(existing, incoming):
     return True
 
 
-def apply_dispatch_update_to_trial(trial, site, new_spec, *, routed_slot: bool = False):
+def apply_dispatch_update_to_trial(trial, site, new_spec):
     found = []
 
     def collect(op):
         if op.name != "tvm_ffi_api.triton_dispatch":
             return ir.WalkResult.ADVANCE
-        if site.route_spec is not None:
-            if "routeMap" in op.attributes:
-                match = re.search(r'site = "([^"]+)"', str(op.attributes["routeMap"]))
-                if match and match.group(1) == site.route_spec.site:
-                    found.append(op)
-        else:
-            matches_fallback = False
-
-            def find_fallback(nested):
-                nonlocal matches_fallback
-                if (
-                    nested.name == "tvm_ffi_api.global.call"
-                    and ir.StringAttr(nested.attributes["name"]).value
-                    == site.fallback_name
-                ):
-                    matches_fallback = True
-                return ir.WalkResult.ADVANCE
-
-            op.walk(find_fallback)
-            if matches_fallback:
-                found.append(op)
+        fallback = op.regions[-1].blocks[0]
+        if any(
+            call.operation.name == "tvm_ffi_api.global.call"
+            and ir.StringAttr(call.attributes["name"]).value == site.fallback_name
+            for call in fallback.operations
+        ):
+            found.append(op)
         return ir.WalkResult.ADVANCE
 
     trial.operation.walk(collect)
@@ -1234,82 +1074,41 @@ def apply_dispatch_update_to_trial(trial, site, new_spec, *, routed_slot: bool =
     dispatch = operation.opview
     cases = list(dispatch.cases)
     records = list(site.cases)
-    routed = "routeMap" in operation.attributes
-    case_ids = (
-        list(dispatch.caseIds)
-        if "caseIds" in operation.attributes
-        else list(range(1, len(cases) + 1))
-    )
-    clause = None if routed and routed_slot else clause_attr(new_spec)
-    if clause is not None:
-        for alternatives in cases:
-            if any(clause_subsumes(old, clause) for old in alternatives):
-                return None
-        for idx, old in enumerate(records):
-            if old.equivalence_key == new_spec.equivalence_key:
-                cases[idx] = ir.ArrayAttr.get([*cases[idx], clause])
-                dispatch.operation.attributes["cases"] = ir.ArrayAttr.get(cases)
-                for op in dispatch.regions[idx].blocks[0].operations:
-                    if op.operation.name == "tvm_ffi_api.kernel_launch":
-                        op.operation.attributes["specializations"] = ir.ArrayAttr.get(
-                            [
-                                specialization_attr(_abi_specialization(s))
-                                for s in old.specializations
-                            ]
-                        )
-                trial.operation.verify()
-                return records, case_ids, case_ids[idx]
+    clause = clause_attr(new_spec)
+    for alternatives in cases:
+        if any(clause_subsumes(old, clause) for old in alternatives):
+            return None
+    for idx, old in enumerate(records):
+        if old.equivalence_key == new_spec.equivalence_key:
+            cases[idx] = ir.ArrayAttr.get([*cases[idx], clause])
+            dispatch.operation.attributes["cases"] = ir.ArrayAttr.get(cases)
+            for op in dispatch.regions[idx].blocks[0].operations:
+                if op.operation.name == "tvm_ffi_api.kernel_launch":
+                    op.operation.attributes["specializations"] = ir.ArrayAttr.get(
+                        [
+                            specialization_attr(_abi_specialization(s))
+                            for s in old.specializations
+                        ]
+                    )
+            trial.operation.verify()
+            return records
     insert_binary(trial, new_spec)
     operands = list(dispatch.dispatchOperands)
-    new_cid = max(case_ids, default=0) + 1
-    kwargs = {}
-    if routed:
-        kwargs = {
-            "caseIds": ir.DenseI32ArrayAttr.get([*case_ids, new_cid]),
-            "routeMap": dispatch.routeMap,
-        }
     with ir.InsertionPoint(dispatch):
         replacement = tvm_ffi.api.TritonDispatchOp(
             dispatch.result.type,
             operands,
-            ir.ArrayAttr.get(
-                [*cases, ir.ArrayAttr.get([] if clause is None else [clause])]
-            ),
+            ir.ArrayAttr.get([*cases, ir.ArrayAttr.get([clause])]),
             len(cases) + 2,
-            **kwargs,
         )
     for idx in range(len(cases)):
         dispatch.regions[idx].blocks[0].append_to(replacement.regions[idx])
-    emit_case(replacement, len(cases), operands, new_spec, strip_class_checks=routed)
+    emit_case(replacement, len(cases), operands, new_spec)
     dispatch.regions[-1].blocks[0].append_to(replacement.regions[-1])
     dispatch.result.replace_all_uses_with(replacement.result)
     dispatch.operation.erase()
     trial.operation.verify()
-    return [*records, new_spec], [*case_ids, new_cid], new_cid
-
-
-def invalidate_dispatch_in_trial(trial):
-    """Drop stale native cases while preserving the original cold-path region."""
-    found = []
-
-    def collect(op):
-        if op.name == "tvm_ffi_api.triton_dispatch":
-            found.append(op.opview)
-        return ir.WalkResult.ADVANCE
-
-    trial.operation.walk(collect)
-    [dispatch] = found
-    with ir.InsertionPoint(dispatch):
-        replacement = tvm_ffi.api.TritonDispatchOp(
-            dispatch.result.type,
-            list(dispatch.dispatchOperands),
-            ir.ArrayAttr.get([]),
-            1,
-        )
-    dispatch.regions[-1].blocks[0].append_to(replacement.regions[0])
-    dispatch.result.replace_all_uses_with(replacement.result)
-    dispatch.operation.erase()
-    trial.operation.verify()
+    return [*records, new_spec]
 
 
 def _fx_free_symbols(value) -> frozenset:
@@ -1352,8 +1151,14 @@ def build_function_route_spec(
 
     candidates = []
     encoded_indices = set()
+    key_strategies: dict[int, str] = {}
     for key_name, kind in zip(tuner.keys, kinds, strict=True):
         idx = site.names.index(key_name)
+        if idx in key_strategies:
+            if key_strategies[idx] != kind:
+                return None
+            continue
+        key_strategies[idx] = kind
         if is_constant(idx):
             continue
         if type(observed_values[idx]) is not int or kind == "default":
@@ -1366,9 +1171,8 @@ def build_function_route_spec(
         )
         if not _operand_jit_compatible(spec, idx, jit_mode, observed_values[idx]):
             return None
-        if idx not in encoded_indices:
-            candidates.append((idx, kind, jit_mode))
-            encoded_indices.add(idx)
+        candidates.append((idx, kind, jit_mode))
+        encoded_indices.add(idx)
     if not candidates:
         return None
     for idx in range(len(spec.specializations)):
@@ -1379,6 +1183,7 @@ def build_function_route_spec(
             or type(observed_values[idx]) is not int
             or idx >= len(site.jit_fn.params)
             or site.jit_fn.params[idx].do_not_specialize
+            or site.jit_fn.params[idx].do_not_specialize_on_alignment
         ):
             continue
         if not _operand_jit_compatible(spec, idx, "align16_one", observed_values[idx]):
@@ -1423,11 +1228,18 @@ def build_function_route_spec(
         if kind == "align32":
             row_bits = width - (mode == "align16")
             maximum = min(maximum, (((1 << row_bits) - 1 - 6) << 5) + 32)
+        bounds = _specialization_int_bounds(spec.specializations[idx])
+        if bounds is None:
+            return None
+        minimum, maximum = max(minimum, bounds[0]), min(maximum, bounds[1])
+        if minimum > maximum:
+            return None
         fields.append(RouteFieldSpec(idx, minimum, maximum, kind, mode, offset, width))
         offset += width
     if offset > 63:
         return None
-    residual_key, attrs = residual_key_and_attrs(spec, encoded_indices)
+    residual_key = _residual_key(spec, encoded_indices)
+    attrs = _residual_guard_attrs(spec, encoded_indices)
     if fx_operands is not None:
         route_syms = frozenset().union(
             *(
@@ -1448,7 +1260,7 @@ def build_function_route_spec(
     route = FunctionRouteSpec(
         site_name, tuple(fields), residual_key, attrs, arg_schema.dispatch_indices
     )
-    key = compute_function_route_key(route, observed_values)
+    key = compute_route_key(route, observed_values)
     return None if key is None else (route, key)
 
 

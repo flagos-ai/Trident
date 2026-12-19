@@ -573,7 +573,6 @@ class TridentFxImporter:
         site.device = triton.runtime.driver.active.get_current_device()
         register_fallback(site, self.owner)
         self.owner._dispatch_sites.append(site)
-        route_info = None
         if spec is not None:
             config_indices = tuple(spec.config_indices)
             indices = tuple(
@@ -616,10 +615,7 @@ class TridentFxImporter:
                 )
                 return dispatch.result
             site.cases.append(spec)
-            site.case_ids.append(1)
-            site.equivalence_to_case_id[spec.equivalence_key] = 1
             insert_binary(self.module, spec)
-        kwargs = {}
         cases = ir.ArrayAttr.get(
             [ir.ArrayAttr.get([clause_attr(spec)])] if spec is not None else []
         )
@@ -629,16 +625,9 @@ class TridentFxImporter:
             cases,
             len(site.cases) + 1,
             loc=loc,
-            **kwargs,
         )
         if spec is not None:
-            emit_case(
-                dispatch,
-                0,
-                dispatch_values,
-                spec,
-                strip_class_checks=route_info is not None,
-            )
+            emit_case(dispatch, 0, dispatch_values, spec)
         emit_fallback(dispatch, dispatch_values, site.fallback_name)
         return dispatch.result
 

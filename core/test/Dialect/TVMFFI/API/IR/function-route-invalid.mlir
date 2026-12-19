@@ -71,16 +71,6 @@ func.func @function_route(%m: i64, %arg: !tvm_ffi_abi.int, %value: !tvm_ffi_mona
 }
 
 // -----
-func.func @function_route(%m: i64, %arg: !tvm_ffi_abi.int, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
-  // expected-error@+1 {{route_map and function_route are mutually exclusive}}
-  %r = tvm_ffi_api.triton_dispatch (%m, %arg) : (i64, !tvm_ffi_abi.int) cases = [] route_map = #tvm_ffi_api.route_map<site = "old", operand_index = 0, min_value = 0, max_value = 4096, strategy = "exact", jit_mode = "none", residual_guards = []> function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16", bit_offset = 0, bit_width = 63>], residual_guards = [], schema_indices = [1]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
-  ^bb0(%learn: i1, %key: i64):
-    tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
-  }
-  return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
-}
-
-// -----
 func.func @bad_install_key(%map: !tvm_ffi_abi.route_map_ref, %key: i32, %fn: !tvm_ffi_api.function) {
   // expected-error@+1 {{operand #1 must be 64-bit signless integer}}
   %r = tvm_ffi_api.route.install %map, %key, %fn : (!tvm_ffi_abi.route_map_ref, i32, !tvm_ffi_api.function) -> i32

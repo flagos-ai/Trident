@@ -20,12 +20,6 @@
 
 namespace trident::conversion::utils {
 
-/// Load the borrowed map owned by this module and dispatch site.
-mlir::FailureOr<mlir::Value> loadModuleRouteMap(mlir::OpBuilder &builder,
-                                                mlir::Location loc,
-                                                mlir::ModuleOp moduleOp,
-                                                llvm::StringRef site);
-
 /// Encode a site without collisions for module symbols.
 std::string sanitizeFunctionRouteSite(llvm::StringRef site);
 

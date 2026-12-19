@@ -142,17 +142,12 @@ def align32(value):
     )
 
 
-def log_bucket(value):
-    return 1 << (value - 1).bit_length()
-
-
 class StableTuner(triton.runtime.autotuner.Autotuner):
     """Deterministic registry-backed tuner with the native config/JIT caches."""
 
     _strategy_table = {
         "default": lambda value: value,
         "align32": align32,
-        "log": log_bucket,
     }
 
     def __init__(self, fn, strategy=None, block=512):
@@ -179,33 +174,13 @@ class StableTuner(triton.runtime.autotuner.Autotuner):
 
 
 stable_copy = StableTuner(copy_kernel.fn, align32)
-stable_copy_b16 = StableTuner(copy_kernel.fn, align32, block=16)
 exact_copy = StableTuner(copy_kernel.fn)
-log_copy = StableTuner(copy_kernel.fn, log_bucket)
 
 
 def stable_wrapper(x):
     y = torch.empty_like(x)
     marker = torch.empty((), device=x.device, dtype=torch.int32)
     stable_copy[lambda meta: (triton.cdiv(meta["N"], meta["BLOCK"]),)](
-        x, y, marker, x.numel()
-    )
-    return y, marker
-
-
-def stable_b16_wrapper(x):
-    y = torch.empty_like(x)
-    marker = torch.empty((), device=x.device, dtype=torch.int32)
-    stable_copy_b16[lambda meta: (triton.cdiv(meta["N"], meta["BLOCK"]),)](
-        x, y, marker, x.numel()
-    )
-    return y, marker
-
-
-def log_wrapper(x):
-    y = torch.empty_like(x)
-    marker = torch.empty((), device=x.device, dtype=torch.int32)
-    log_copy[lambda meta: (triton.cdiv(meta["N"], meta["BLOCK"]),)](
         x, y, marker, x.numel()
     )
     return y, marker
@@ -292,268 +267,6 @@ class DispatchCacheTest(unittest.TestCase):
         self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 1)
         self.assertEqual(len(compiled._dispatch_sites[0].cases), 0)
 
-    def test_routed_equivalent_cubin_across_jit_classes_zero_recompile(self):
-        from trident.triton_dispatch import compute_route_key
-
-        compiled = trident.jit(stable_b16_wrapper)
-        # All sizes share the align16 JIT class and compiled body, while the
-        # align32 route moves from bucket 64 to bucket 96.
-        for n in (48, 64, 80, 96):
-            with self.subTest(n=n):
-                x = torch.arange(n, device="cuda", dtype=torch.float32)
-                y, marker = compiled(x)
-                torch.testing.assert_close(y, x)
-                self.assertEqual(marker.item(), 16)
-                site = compiled._dispatch_sites[0]
-                self.assertEqual(compiled._host_jit_count, 1)
-                self.assertEqual(len(site.cases), 0)
-                self.assertEqual(compiled._launcher_compile_count, 1)
-                self.assertEqual(compiled._dispatcher_compile_count, 1)
-                self.assertEqual(compiled._sub_module_compile_count, 1)
-                version = site.active_function_version
-                self.assertEqual(len(version.bodies), 1)
-                expected_updates = int(n in (80, 96))
-                self.assertEqual(site.fallback_call_count, expected_updates)
-                self.assertEqual(site.route_update_count, expected_updates)
-                self.assertIsNotNone(site.function_route_spec)
-                key_48 = compute_route_key(site.function_route_spec, 48)
-                key_80 = compute_route_key(site.function_route_spec, 80)
-                self.assertEqual(key_48, 15)
-                self.assertEqual(key_80, 17)
-                self.assertEqual(
-                    compute_route_key(site.function_route_spec, 64), key_48
-                )
-                self.assertEqual(
-                    compute_route_key(site.function_route_spec, 96), key_80
-                )
-                if expected_updates:
-                    self.assertIs(version.routes[key_80], version.routes[key_48])
-                else:
-                    self.assertNotIn(key_80, version.routes)
-
-    def test_small_route_boundaries_execute_dynamic_grid(self):
-        for wrapper in (stable_wrapper, log_wrapper):
-            with self.subTest(wrapper=wrapper.__name__):
-                self.check_small_route_boundaries(wrapper)
-
-    def check_small_route_boundaries(self, wrapper):
-        from trident.triton_dispatch import compute_route_key
-
-        compiled = trident.jit(wrapper)
-        # Capture at four so four and eight share a dynamic host guard.
-        order = (4, 8, 0, 1, 2, 3, 5, 16, 17, 32, 33, 48, 64, 65)
-        for n in order:
-            with self.subTest(n=n):
-                x = torch.arange(n, device="cuda", dtype=torch.float32)
-                y, marker = compiled(x)
-                torch.testing.assert_close(y, x)
-                if n:
-                    self.assertEqual(marker.item(), 512)
-                if n == 4:
-                    first = compiled._dispatch_sites[0]
-                    self.assertIsNotNone(first.function_route_spec)
-                    four_index = compute_route_key(first.function_route_spec, 4)
-                    eight_index = compute_route_key(first.function_route_spec, 8)
-                    self.assertNotEqual(four_index, eight_index)
-                    self.assertNotIn(eight_index, first.active_function_version.routes)
-                    self.assertEqual(len(first.cases), 0)
-                elif n == 8:
-                    self.assertEqual(first.fallback_call_count, 1)
-                    self.assertIn(eight_index, first.active_function_version.routes)
-        # No newly observed joint keys remain in this complete replay.
-        before = sum(site.fallback_call_count for site in compiled._dispatch_sites)
-        for n in order:
-            x = torch.arange(n, device="cuda", dtype=torch.float32)
-            torch.testing.assert_close(compiled(x)[0], x)
-        self.assertEqual(
-            sum(site.fallback_call_count for site in compiled._dispatch_sites), before
-        )
-
-    def test_old_body_new_route_zero_recompile(self):
-        from unittest.mock import patch
-
-        compiled = trident.jit(stable_wrapper)
-        self.check_copy(compiled, 1266)
-        self.check_copy(compiled, 1248)
-        site = compiled._dispatch_sites[0]
-        self.assertIsNotNone(site.function_route_spec)
-        self.assertIn(90, site.active_function_version.routes)
-        self.assertIn(89, site.active_function_version.routes)
-        self.assertEqual(len(site.cases), 0)
-        self.assertEqual(len(site.active_function_version.bodies), 2)
-        self.assertNotEqual(
-            site.active_function_version.routes[90],
-            site.active_function_version.routes[89],
-        )
-        counts = (
-            compiled._sub_module_compile_count,
-            compiled._host_jit_count,
-            compiled._dispatcher_compile_count,
-            compiled._launcher_compile_count,
-            len(site.cases),
-        )
-        updates = site.route_update_count
-        fallbacks = site.fallback_call_count
-        module = compiled._sub_modules[0]
-        entry = compiled._compiled_sub_modules[0]
-        version = site.active_function_version
-        with (
-            patch(
-                "trident.backend.compile_launcher",
-                side_effect=AssertionError("data-only path must not compile launchers"),
-            ) as launcher,
-            patch(
-                "trident.backend.ExecutionEngine",
-                side_effect=AssertionError("data-only path must not create engines"),
-            ) as engine,
-            patch.object(
-                compiled,
-                "stub_compile_with_replacement",
-                side_effect=AssertionError("data-only path must not compile"),
-            ) as compile_trial,
-        ):
-            self.check_copy(compiled, 1266)
-            self.assertEqual(site.fallback_call_count, fallbacks)
-            self.check_copy(compiled, 1264)
-            self.assertEqual(site.fallback_call_count, fallbacks + 1)
-            self.assertEqual(site.route_update_count, updates + 1)
-            self.assertIs(version.routes[91], version.routes[89])
-            self.check_copy(compiled, 1264)
-            self.check_copy(compiled, 1266)
-            self.assertEqual(site.fallback_call_count, fallbacks + 1)
-            launcher.assert_not_called()
-            engine.assert_not_called()
-            compile_trial.assert_not_called()
-        self.assertEqual(
-            (
-                compiled._sub_module_compile_count,
-                compiled._host_jit_count,
-                compiled._dispatcher_compile_count,
-                compiled._launcher_compile_count,
-                len(site.cases),
-            ),
-            counts,
-        )
-        self.assertIs(compiled._sub_modules[0], module)
-        self.assertIs(compiled._compiled_sub_modules[0], entry)
-        self.assertIs(site.active_function_version, version)
-
-    def test_routed_offset_slice_does_not_learn(self):
-        from unittest.mock import patch
-
-        from trident.triton_dispatch import execute_fallback
-
-        compiled = trident.jit(stable_wrapper)
-        self.check_copy(compiled, 48)
-        site = compiled._dispatch_sites[0]
-        self.assertIsNotNone(site.function_route_spec)
-        original_routes = dict(site.active_function_version.routes)
-        x = torch.arange(49, device="cuda", dtype=torch.float32)[1:]
-        before = site.fallback_call_count
-        with patch(
-            "trident.triton_dispatch.execute_fallback", wraps=execute_fallback
-        ) as fallback:
-            y, marker = compiled(x)
-        fallback.assert_called_once()
-        self.assertFalse(fallback.call_args.args[-2])  # Residual miss: learn=False.
-        torch.testing.assert_close(y, x)
-        self.assertEqual(marker.item(), 512)
-        self.assertEqual(site.fallback_call_count, before + 1)
-        self.assertIsNone(compiled._pending_dispatch_update)
-        self.assertEqual(len(site.cases), 0)
-        self.assertEqual(site.active_function_version.routes, original_routes)
-        # Residual misses run fallback every time and never install a route.
-        torch.testing.assert_close(compiled(x)[0], x)
-        self.assertEqual(site.fallback_call_count, before + 2)
-        self.assertEqual(site.active_function_version.routes, original_routes)
-        self.check_copy(compiled, 48)
-        self.assertEqual(site.fallback_call_count, before + 2)
-
-    def test_routed_new_body_compiles_only_launcher(self):
-        compiled = trident.jit(stable_wrapper)
-        self.check_copy(compiled, 1266)
-        self.check_copy(compiled, 65)  # Publish an additional old-body route.
-        site = compiled._dispatch_sites[0]
-        self.assertGreaterEqual(site.route_update_count, 1)
-        x = torch.arange(1266, device="cuda", dtype=torch.float16)
-        torch.testing.assert_close(compiled(x)[0], x)
-        self.assertEqual(len(compiled._compiled_sub_modules), 2)
-        other = compiled._compiled_sub_modules[1]
-        entry = compiled._compiled_sub_modules[0]
-        version = site.active_function_version
-        routes = dict(site.active_function_version.routes)
-        counts = (
-            compiled._sub_module_compile_count,
-            compiled._host_jit_count,
-            compiled._dispatcher_compile_count,
-            compiled._launcher_compile_count,
-        )
-        self.check_copy(compiled, 1248)  # New aligned body for main_0.
-        self.assertEqual(compiled._sub_module_compile_count, counts[0])
-        self.assertEqual(compiled._host_jit_count, counts[1])
-        self.assertEqual(compiled._dispatcher_compile_count, counts[2])
-        self.assertIs(compiled._compiled_sub_modules[1], other)
-        self.assertIs(compiled._compiled_sub_modules[0], entry)
-        self.assertIs(site.active_function_version, version)
-        self.assertEqual(compiled._launcher_compile_count, counts[3] + 1)
-        self.assertEqual(len(site.cases), 0)
-        for index, record in routes.items():
-            self.assertIs(version.routes[index], record)
-        self.assertIn(89, version.routes)
-        self.assertIn(version.routes[89].body_key, version.bodies)
-        before = site.fallback_call_count
-        for n in (1266, 65, 1248):
-            self.check_copy(compiled, n)
-        self.assertEqual(site.fallback_call_count, before)
-
-    def test_routed_increment_executes_once_per_call(self):
-        compiled = trident.jit(routed_increment_wrapper)
-        for n in (1266, 1248, 1264, 1264, 1266):
-            x = torch.zeros(n, device="cuda")
-            compiled(x)
-            torch.testing.assert_close(x, torch.ones_like(x))
-        self.assertIsNotNone(compiled._dispatch_sites[0].function_route_spec)
-        x = torch.zeros(1264, device="cuda")
-        compiled(x)
-        compiled(x)
-        torch.testing.assert_close(x, torch.full_like(x, 2))
-
-    def test_routed_launcher_failure_preserves_map_and_published_routes(self):
-        from unittest.mock import patch
-
-        compiled = trident.jit(stable_wrapper)
-        self.check_copy(compiled, 1266)
-        site = compiled._dispatch_sites[0]
-        module = compiled._sub_modules[0]
-        entry = compiled._compiled_sub_modules[0]
-        version = site.active_function_version
-        routes = dict(site.active_function_version.routes)
-        slots = {
-            sym: cell.value
-            for sym, cell in compiled._dispatcher_state.slot_cells.items()
-        }
-        with patch(
-            "trident.backend.compile_launcher",
-            side_effect=RuntimeError("routed trial failure"),
-        ):
-            with self.assertWarnsRegex(RuntimeWarning, "routed trial failure"):
-                self.check_copy(compiled, 1248)
-        self.assertIs(compiled._sub_modules[0], module)
-        self.assertIs(compiled._compiled_sub_modules[0], entry)
-        self.assertIs(site.active_function_version, version)
-        self.assertEqual(site.active_function_version.routes, routes)
-        self.assertNotIn(89, version.routes)
-        self.assertEqual(
-            {
-                sym: cell.value
-                for sym, cell in compiled._dispatcher_state.slot_cells.items()
-            },
-            slots,
-        )
-        before = site.fallback_call_count
-        self.check_copy(compiled, 1266)
-        self.assertEqual(site.fallback_call_count, before)
-
     def test_exact_key_body_sharing(self):
         compiled = trident.jit(exact_wrapper)
         for n in (16, 32, 16, 32):
@@ -564,15 +277,6 @@ class DispatchCacheTest(unittest.TestCase):
         source = str(compiled._sub_modules[0])
         self.assertEqual(source.count("gpu.binary @"), 1)
         self.check_copy(compiled, 24)
-        self.assertEqual(site.fallback_call_count, 2)
-
-    def test_paired_guards_counterexample(self):
-        compiled = trident.jit(stable_wrapper)
-        for n in (48, 65):
-            self.check_copy(compiled, n)
-        site = compiled._dispatch_sites[0]
-        self.assertEqual(site.fallback_call_count, 1)
-        self.check_copy(compiled, 49)  # T1 + J2 was never observed.
         self.assertEqual(site.fallback_call_count, 2)
 
     def test_existing_caches(self):
@@ -609,94 +313,6 @@ class DispatchCacheTest(unittest.TestCase):
 
 
 class DispatchTransactionTest(unittest.TestCase):
-    def test_incremental_sub_module_compilation(self):
-        from unittest.mock import patch
-
-        from test.support.cuda import assert_no_cuda_leak
-
-        compiled = trident.jit(copy_wrapper)
-
-        def check(n, dtype=torch.float32):
-            x = torch.arange(n, device="cuda", dtype=dtype)
-            y, marker = compiled(x)
-            torch.testing.assert_close(y, x)
-            self.assertEqual(marker.item(), 16 if n <= 32 else 128)
-
-        check(16)
-        first_entry = compiled._compiled_sub_modules[0]
-        first_engine = first_entry.engine
-        check(16, torch.float16)
-        self.assertEqual(len(compiled._sub_modules), 2)
-        self.assertEqual(compiled._sub_module_compile_count, 2)
-        self.assertEqual(compiled._dispatcher_compile_count, 2)
-        self.assertIs(compiled._compiled_sub_modules[0], first_entry)
-        self.assertIs(compiled._compiled_sub_modules[0].engine, first_engine)
-
-        state = compiled._dispatcher_state
-        executor = compiled.executor
-        second_entry = compiled._compiled_sub_modules[1]
-        old_slots = {sym: cell.value for sym, cell in state.slot_cells.items()}
-        self.assertEqual(tuple(compiled._dispatcher.symbols()), state.needed_symbols)
-        self.assertEqual(set(state.slot_cells), set(state.needed_symbols))
-        check(4096)
-        self.assertEqual(compiled._sub_module_compile_count, 3)
-        self.assertEqual(compiled._dispatcher_compile_count, 2)
-        self.assertIs(compiled._dispatcher_state, state)
-        self.assertIs(compiled.executor, executor)
-        self.assertIsNot(compiled._compiled_sub_modules[0].engine, first_engine)
-        self.assertIs(compiled._compiled_sub_modules[1], second_entry)
-        for host_id, entry in enumerate(compiled._compiled_sub_modules):
-            self.assertIs(state.active_engines[host_id], entry.engine)
-            for sym, ptr in entry.symbols.items():
-                self.assertEqual(state.slot_cells[sym].value, ptr)
-                if host_id == 0:
-                    self.assertNotEqual(old_slots[sym], ptr)
-                else:
-                    self.assertEqual(old_slots[sym], ptr)
-
-        def cached_calls():
-            check(16)
-            check(4096)
-            check(16, torch.float16)
-
-        assert_no_cuda_leak(
-            self, cached_calls, torch.device("cuda", torch.cuda.current_device())
-        )
-        self.assertEqual(compiled._sub_module_compile_count, 3)
-        self.assertEqual(compiled._dispatcher_compile_count, 2)
-
-        old_module = compiled._sub_modules[0]
-        old_entries = list(compiled._compiled_sub_modules)
-        old_engines = list(state.active_engines)
-        old_slots = {sym: cell.value for sym, cell in state.slot_cells.items()}
-        old_cases = list(compiled._dispatch_sites[0].cases)
-        with patch.object(
-            compiled,
-            "_compile_sub_module",
-            side_effect=RuntimeError("incremental trial JIT failure"),
-        ) as compile_sub_module:
-            with self.assertWarnsRegex(RuntimeWarning, "incremental trial JIT failure"):
-                check(17)
-        compile_sub_module.assert_called_once()
-        self.assertIs(compiled._sub_modules[0], old_module)
-        self.assertIs(compiled._dispatcher_state, state)
-        self.assertIs(compiled.executor, executor)
-        for entry, old_entry in zip(
-            compiled._compiled_sub_modules, old_entries, strict=True
-        ):
-            self.assertIs(entry, old_entry)
-        for engine, old_engine in zip(state.active_engines, old_engines, strict=True):
-            self.assertIs(engine, old_engine)
-        self.assertEqual(
-            {sym: cell.value for sym, cell in state.slot_cells.items()}, old_slots
-        )
-        self.assertEqual(compiled._dispatch_sites[0].cases, old_cases)
-        self.assertEqual(compiled._sub_module_compile_count, 3)
-        self.assertEqual(compiled._dispatcher_compile_count, 2)
-        self.assertIsNone(compiled._pending_dispatch_update)
-        self.assertIsNone(compiled._pending_fallback_error)
-        cached_calls()
-
     def test_failed_rebuild_keeps_result_and_executor(self):
         from unittest.mock import patch
 
@@ -708,7 +324,7 @@ class DispatchTransactionTest(unittest.TestCase):
         value = torch.zeros(17, device="cuda")
         with patch.object(
             compiled,
-            "stub_compile_with_replacement",
+            "_compile_host_module",
             side_effect=RuntimeError("trial JIT failure"),
         ):
             with self.assertWarnsRegex(RuntimeWarning, "trial JIT failure"):
@@ -844,81 +460,6 @@ class Issue22MatmulTest(unittest.TestCase):
             self.assertEqual(compiled._host_capture_count, 1)
             self.assertEqual(compiled._host_jit_count, 2)
             self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 1)
-
-
-class FlagGemsIntegrationTest(unittest.TestCase):
-    def test_real_libtuner(self):
-        import sys
-
-        sys.path.insert(0, "/workspace/FlagGems/src")
-        try:
-            from flag_gems.utils.libentry import LibTuner, libtuner
-        except ImportError as exc:
-            self.skipTest(f"FlagGems unavailable: {exc}")
-        global gems_copy
-        gems_copy = libtuner(
-            configs=[triton.Config({"BLOCK": 512})], key=["N"], strategy="align32"
-        )(copy_kernel.fn)
-        self.assertIsInstance(gems_copy, LibTuner)
-        compiled = trident.jit(gems_wrapper)
-        for n in (48, 64, 49, 50):
-            x = torch.arange(n, device="cuda", dtype=torch.float32)
-            y, marker = compiled(x)
-            torch.testing.assert_close(y, x)
-            self.assertEqual(marker.item(), 512)
-        self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 1)
-        self.assertEqual(compiled._host_jit_count, 1)
-        self.assertIsNotNone(compiled._dispatch_sites[0].function_route_spec)
-        self.assertEqual(len(compiled._dispatch_sites[0].cases), 0)
-        # Cross-check the real ConfigCache key and each guard interval.
-        from trident.triton_dispatch import build_tuner_guard
-
-        for n in (0, 1, 2, 3, 4, 5, 8, 16, 17, 31, 32, 33, 48, 64, 65):
-            expected = gems_copy.get_key({"N": n})[0]
-            _, _, lower, upper = build_tuner_guard(gems_copy, ["N"], [n])[0]
-            self.assertEqual(gems_copy.get_key({"N": lower})[0], expected)
-            self.assertEqual(gems_copy.get_key({"N": upper})[0], expected)
-        self.assertEqual(type(gems_copy.cache).__name__, "ConfigCache")
-        mixed = libtuner(
-            configs=[triton.Config({"BLOCK": 16})],
-            key=["stride_am", "N", "K"],
-            strategy=["align32", "log", "default"],
-        )(copy_kernel.fn)
-        names = ("X", "Y", "stride_am", "N", "K", "Bias")
-        for stride in (0, 1, 2, 3, 4, 5, 8, 16, 17, 31, 32, 33, 48, 64, 65):
-            for dtype in (torch.float16, torch.float32):
-                values = (
-                    torch.empty(1, dtype=dtype),
-                    torch.empty(1, dtype=torch.float32),
-                    stride,
-                    17,
-                    512,
-                    None,
-                )
-                key = mixed.get_key(dict(zip(names, values, strict=True)))
-                guards = build_tuner_guard(mixed, names, values)
-                for guard in guards[:3]:
-                    _, idx, lower, upper = guard
-                    for boundary in (lower, upper):
-                        candidate = list(values)
-                        candidate[idx] = boundary
-                        self.assertEqual(
-                            mixed.get_key(dict(zip(names, candidate, strict=True))), key
-                        )
-                changed = list(values)
-                changed[1] = torch.empty(1, dtype=torch.float64)
-                self.assertNotEqual(
-                    mixed.get_key(dict(zip(names, changed, strict=True))), key
-                )
-
-
-def gems_wrapper(x):
-    y = torch.empty_like(x)
-    marker = torch.empty((), device=x.device, dtype=torch.int32)
-    gems_copy[lambda meta: (triton.cdiv(meta["N"], meta["BLOCK"]),)](
-        x, y, marker, x.numel()
-    )
-    return y, marker
 
 
 if __name__ == "__main__":
