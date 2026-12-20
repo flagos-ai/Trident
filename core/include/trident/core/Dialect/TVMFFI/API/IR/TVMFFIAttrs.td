@@ -69,9 +69,9 @@ def TVMFFIAPI_OperandGuardAttr : AttrDef<TVMFFIAPI_Dialect, "OperandGuard"> {
 
 def TVMFFIAPI_RouteFieldAttr : AttrDef<TVMFFIAPI_Dialect, "RouteField"> {
   let mnemonic = "route_field";
-  let parameters = (ins "int64_t":$operand_index,
-      "int64_t":$min_value, "int64_t":$max_value,
-      "mlir::StringAttr":$strategy, "mlir::StringAttr":$jit_mode);
+  let parameters = (ins "int64_t":$operand_index, "int64_t":$min_value,
+      "int64_t":$max_value, "mlir::StringAttr":$strategy,
+      "mlir::StringAttr":$jit_mode);
   let assemblyFormat = "`<` struct(params) `>`";
   let genVerifyDecl = 1;
 }
@@ -79,8 +79,8 @@ def TVMFFIAPI_RouteFieldAttr : AttrDef<TVMFFIAPI_Dialect, "RouteField"> {
 def TVMFFIAPI_FunctionRouteAttr : AttrDef<TVMFFIAPI_Dialect, "FunctionRoute"> {
   let mnemonic = "function_route";
   let summary = "Ordered route fields for module-global function dispatch";
-  let parameters = (ins "mlir::StringAttr":$site,
-      "mlir::ArrayAttr":$fields, "mlir::ArrayAttr":$residual_guards,
+  let parameters = (ins "mlir::StringAttr":$site, "mlir::ArrayAttr":$fields,
+      "mlir::ArrayAttr":$residual_guards,
       "mlir::DenseI32ArrayAttr":$schema_indices);
   let assemblyFormat = "`<` struct(params) `>`";
   let genVerifyDecl = 1;

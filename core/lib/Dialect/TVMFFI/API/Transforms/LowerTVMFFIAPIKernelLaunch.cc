@@ -6,22 +6,22 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "trident/core/Dialect/TVMFFI/API/Transforms/LowerTVMFFIAPIKernelLaunch.h"
 #include "trident/core/Conversion/Utils/TVMFFIUtils.h"
-#include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFIDialect.h"
-#include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFITypes.h"
-#include "trident/core/Dialect/TVMFFI/API/IR/TVMFFIInterfaces.h"
-#include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFIDialect.h"
-#include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFIOps.h"
-#include "trident/core/Dialect/TVMFFI/Support/TVMFFITypes.h"
 #include "trident/core/Dialect/DLPack/IR/DLPackDialect.h"
 #include "trident/core/Dialect/DLPack/IR/DLPackOps.h"
 #include "trident/core/Dialect/DLPack/IR/DLPackTypes.h"
+#include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFIDialect.h"
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFIOps.h"
+#include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFITypes.h"
 #include "trident/core/Dialect/TVMFFI/API/IR/TVMFFIAttrs.h"
 #include "trident/core/Dialect/TVMFFI/API/IR/TVMFFIDialect.h" // NOLINT(misc-include-cleaner)
+#include "trident/core/Dialect/TVMFFI/API/IR/TVMFFIInterfaces.h"
 #include "trident/core/Dialect/TVMFFI/API/IR/TVMFFIOps.h"
 #include "trident/core/Dialect/TVMFFI/API/IR/TVMFFITypes.h"
-#include "trident/core/Dialect/TVMFFI/API/Transforms/LowerTVMFFIAPIKernelLaunch.h"
+#include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFIDialect.h"
+#include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFIOps.h"
+#include "trident/core/Dialect/TVMFFI/Support/TVMFFITypes.h"
 #include <functional>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
@@ -127,8 +127,9 @@ public:
     };
     if (auto route = op.getFunctionRouteAttr()) {
       auto module = op->getParentOfType<mlir::ModuleOp>();
-      std::string siteName = trident::conversion::utils::sanitizeFunctionRouteSite(
-          route.getSite().getValue());
+      std::string siteName =
+          trident::conversion::utils::sanitizeFunctionRouteSite(
+              route.getSite().getValue());
       // These public packed entries stay with the Host module, so neither
       // installation nor clearing exposes the borrowed state pointer.
       for (bool install : {true, false}) {
@@ -169,16 +170,19 @@ public:
               rewriter, loc, rewriter.getI32Type(), ref, hash,
               function.getArguments().back(), words);
         } else {
-          status = RouteClearOp::create(rewriter, loc, rewriter.getI32Type(), ref);
+          status =
+              RouteClearOp::create(rewriter, loc, rewriter.getI32Type(), ref);
         }
         auto zero = mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 32);
         auto success = mlir::arith::CmpIOp::create(
             rewriter, loc, mlir::arith::CmpIPredicate::eq, status, zero);
         auto yes = abi::ConstantBoolOp::create(rewriter, loc, true);
         auto no = abi::ConstantBoolOp::create(rewriter, loc, false);
-        auto flag = mlir::arith::SelectOp::create(rewriter, loc, success, yes, no);
+        auto flag =
+            mlir::arith::SelectOp::create(rewriter, loc, success, yes, no);
         auto none = abi::ConstantNoneOp::create(rewriter, loc);
-        auto payload = UpcastOp::create(rewriter, loc, AnyType::get(getContext()), none);
+        auto payload =
+            UpcastOp::create(rewriter, loc, AnyType::get(getContext()), none);
         ReturnOp::create(rewriter, loc, flag, payload);
       }
       auto i64 = rewriter.getI64Type();
@@ -202,14 +206,17 @@ public:
       };
       auto compare = [&](mlir::Value value, mlir::arith::CmpIPredicate pred,
                          int64_t bound) -> mlir::Value {
-        return mlir::arith::CmpIOp::create(rewriter, loc, pred, value, constant(bound));
+        return mlir::arith::CmpIOp::create(rewriter, loc, pred, value,
+                                           constant(bound));
       };
-      mlir::Value residual = mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 1);
+      mlir::Value residual =
+          mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 1);
       for (auto attr : route.getResidualGuards()) {
         auto guard = mlir::cast<OperandGuardAttr>(attr);
         if (auto check = guard.getGuard().buildCheck(
                 rewriter, loc, op.getDispatchOperands()[guard.getIndex()]))
-          residual = mlir::arith::AndIOp::create(rewriter, loc, residual, check);
+          residual =
+              mlir::arith::AndIOp::create(rewriter, loc, residual, check);
       }
       mlir::Value encodable = residual;
       llvm::SmallVector<mlir::Value> fieldValues;
@@ -248,8 +255,9 @@ public:
         if (field.getStrategy().getValue() == "ptr_align16") {
           mlir::Value data = m;
           if (!mlir::isa<mlir::LLVM::LLVMPointerType>(m.getType()))
-            data = getTensorData(rewriter, loc, m,
-                                 mlir::LLVM::LLVMPointerType::get(getContext()));
+            data =
+                getTensorData(rewriter, loc, m,
+                              mlir::LLVM::LLVMPointerType::get(getContext()));
           auto addr = mlir::LLVM::PtrToIntOp::create(rewriter, loc, i64, data);
           auto low =
               mlir::arith::AndIOp::create(rewriter, loc, addr, constant(15));
@@ -330,9 +338,11 @@ public:
           rewriter, loc,
           mlir::TypeRange{rewriter.getI32Type(), AnyType::get(getContext())},
           ref, hash, words, arguments);
-      auto missStatus = mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 32);
+      auto missStatus =
+          mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 32);
       auto miss = mlir::arith::CmpIOp::create(rewriter, loc,
-          mlir::arith::CmpIPredicate::eq, call.getStatus(), missStatus);
+                                              mlir::arith::CmpIPredicate::eq,
+                                              call.getStatus(), missStatus);
       auto learn = mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 1);
       llvm::SmallVector<mlir::Value> missArgs{learn};
       llvm::append_range(missArgs, words);
@@ -341,19 +351,21 @@ public:
       rewriter.setInsertionPointToStart(classify);
       auto hitStatus = mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 32);
       auto success = mlir::arith::CmpIOp::create(rewriter, loc,
-          mlir::arith::CmpIPredicate::eq, call.getStatus(), hitStatus);
+                                                 mlir::arith::CmpIPredicate::eq,
+                                                 call.getStatus(), hitStatus);
       mlir::cf::CondBranchOp::create(rewriter, loc, success, hit, error);
       rewriter.setInsertionPointToStart(hit);
       auto none = abi::ConstantNoneOp::create(rewriter, loc);
-      auto pure = tvm_ffi::monad::PureOp::create(rewriter, loc,
-          op.getResult().getType(), none);
+      auto pure = tvm_ffi::monad::PureOp::create(
+          rewriter, loc, op.getResult().getType(), none);
       mlir::scf::YieldOp::create(rewriter, loc, pure.getResult());
       rewriter.setInsertionPointToStart(error);
       mlir::Value payload = call.getPayload();
       auto isExc = IsaOp::create(rewriter, loc, payload,
                                  ExceptionType::get(getContext()));
       auto errBranch = mlir::scf::IfOp::create(
-          rewriter, loc, mlir::TypeRange{AnyType::get(getContext())}, isExc, true);
+          rewriter, loc, mlir::TypeRange{AnyType::get(getContext())}, isExc,
+          true);
       {
         mlir::OpBuilder::InsertionGuard guard(rewriter);
         rewriter.setInsertionPointToStart(errBranch.thenBlock());
@@ -364,8 +376,8 @@ public:
                                       tlsMarker);
         mlir::scf::YieldOp::create(rewriter, loc, boxed.getResult());
       }
-      auto fail = tvm_ffi::monad::FailOp::create(rewriter, loc,
-          op->getResultTypes(), errBranch.getResult(0));
+      auto fail = tvm_ffi::monad::FailOp::create(
+          rewriter, loc, op->getResultTypes(), errBranch.getResult(0));
       mlir::scf::YieldOp::create(rewriter, loc, fail.getResults());
       rewriter.setInsertionPointToStart(fallback);
       auto &body = op.getRegions().front();

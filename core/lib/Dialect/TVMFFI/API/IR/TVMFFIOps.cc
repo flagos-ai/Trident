@@ -370,7 +370,8 @@ mlir::LogicalResult TritonDispatchOp::verify() {
       if (field.getStrategy().getValue() == "ptr_align16") {
         if (!mlir::isa<TensorType, abi::TensorType,
                        mlir::LLVM::LLVMPointerType>(type))
-          return emitOpError("ptr_align16 requires a tensor or LLVM pointer operand");
+          return emitOpError(
+              "ptr_align16 requires a tensor or LLVM pointer operand");
         continue;
       }
       if (!mlir::isa<mlir::IntegerType, abi::IntType, abi::BoolType>(type))
@@ -420,8 +421,8 @@ mlir::LogicalResult TritonDispatchOp::verify() {
           !llvm::all_of(block.getArguments().drop_front(), [](mlir::Value arg) {
             return arg.getType().isInteger(64);
           }))
-        return emitOpError(
-            "function_route fallback requires i1 followed by one i64 per field");
+        return emitOpError("function_route fallback requires i1 followed by "
+                           "one i64 per field");
     } else if (block.getNumArguments() != 0)
       return emitOpError("dispatch region blocks must have no arguments");
     auto yield = block.empty() ? DispatchYieldOp{}
