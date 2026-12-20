@@ -58,6 +58,59 @@ three_increment = ThreeBodyTuner(increment_dynamic)
 dynamic_increment = StableTuner(increment_dynamic, align32, block=16)
 
 
+def size_holder(value):
+    # A dynamic shape with just one byte of storage, even for large route keys.
+    return torch.empty_strided((value,), (0,), device="cuda", dtype=torch.int8)
+
+
+@triton.jit
+def add_keys_kernel(X, Y, A, B, C, N, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(X + offsets, offsets < N, 0)
+    tl.store(Y + offsets, x + A + B + C, offsets < N)
+
+
+wide_add = StableTuner(add_keys_kernel)
+wide_add.keys = ["A", "B", "C"]
+wide_add.strategy = [align32] * 3
+
+exact_add = StableTuner(add_keys_kernel, StableTuner._strategy_table["default"])
+exact_add.keys = ["A"]
+
+
+def wide_wrapper(x, a, b, c):
+    y = torch.empty_like(x)
+    wide_add[lambda meta: (triton.cdiv(meta["N"], meta["BLOCK"]),)](
+        x, y, a.numel(), b.numel(), c.numel(), x.numel()
+    )
+    return y
+
+
+def exact_add_wrapper(x, a):
+    y = torch.empty_like(x)
+    exact_add[lambda meta: (triton.cdiv(meta["N"], meta["BLOCK"]),)](
+        x, y, a.numel(), 96, 128, x.numel()
+    )
+    return y
+
+
+@triton.jit(do_not_specialize_on_alignment=["X"])
+def unguarded_copy_kernel(X, Y, N, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(Y + offsets, tl.load(X + offsets, offsets < N, 0), offsets < N)
+
+
+unguarded_copy = StableTuner(unguarded_copy_kernel, align32)
+
+
+def unguarded_copy_wrapper(x):
+    y = torch.empty_like(x)
+    unguarded_copy[lambda meta: (triton.cdiv(meta["N"], meta["BLOCK"]),)](
+        x, y, x.numel()
+    )
+    return y
+
+
 def three_body_wrapper(x):
     y = torch.empty_like(x)
     marker = torch.empty((), device=x.device, dtype=torch.int32)
@@ -279,7 +332,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
             self.assertTrue(version.engine.raw_lookup(f"__tvm_ffi_{symbol}"))
         self.assertIsNone(version.clearer())
         for key, record in version.routes.items():
-            self.assertIsNone(version.installer(key, record.fn))
+            self.assertIsNone(version.installer(*key, record.fn))
         self.check_copy(compiled, 1266)
         self.assertEqual(len(captured), 3)
         records = list(version.bodies.values())
@@ -315,13 +368,13 @@ class FunctionMapLaunchTest(unittest.TestCase):
                 self.assertEqual(site.fallback_call_count, fallbacks)
                 route = site.function_route_spec
                 self.assertEqual(
-                    compute_route_key(route, 48), compute_route_key(route, 64)
+                    compute_route_key(route, (x, 48)), compute_route_key(route, (x, 64))
                 )
                 self.assertEqual(
-                    compute_route_key(route, 49), compute_route_key(route, 50)
+                    compute_route_key(route, (x, 49)), compute_route_key(route, (x, 50))
                 )
                 self.assertNotEqual(
-                    compute_route_key(route, 48), compute_route_key(route, 49)
+                    compute_route_key(route, (x, 48)), compute_route_key(route, (x, 49))
                 )
                 self.assertEqual(compiled._host_jit_count, 1)
                 self.assertEqual(
@@ -343,10 +396,12 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.check_copy(compiled, 1248)
         site = self.routed_site(compiled)
         version = site.active_function_version
-        self.assertIn(90, version.routes)
-        self.assertIn(89, version.routes)
-        self.assertNotIn(91, version.routes)
-        self.assertNotEqual(version.routes[90].cubin, version.routes[89].cubin)
+        self.assertIn((90, 1, 1, 1), version.routes)
+        self.assertIn((89, 1, 1, 1), version.routes)
+        self.assertNotIn((91, 1, 1, 1), version.routes)
+        self.assertNotEqual(
+            version.routes[(90, 1, 1, 1)].cubin, version.routes[(89, 1, 1, 1)].cubin
+        )
         before = self.counts(compiled)
         module = compiled._sub_modules[0]
         executor = compiled.executor
@@ -376,7 +431,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
                 self.assertEqual(site.fallback_call_count, fallback + delta)
             for spy in (launcher, host, engine, rebuild):
                 spy.assert_not_called()
-        self.assertIs(version.routes[91], version.routes[89])
+        self.assertIs(version.routes[(91, 1, 1, 1)], version.routes[(89, 1, 1, 1)])
         self.assertEqual(self.counts(compiled), before)
         self.assertIs(compiled._sub_modules[0], module)
         self.assertIs(compiled.executor, executor)
@@ -395,32 +450,105 @@ class FunctionMapLaunchTest(unittest.TestCase):
             self.check_copy(compiled, n)
         self.assertEqual(site.fallback_call_count, fallback + 1)
 
-    def test_offset_residual_never_learns_and_dtype_creates_host(self):
-        import trident.triton_dispatch as dispatch
+    def test_wide_three_align32_and_four_fields_exceed_63bit_budget(self):
+        compiled = trident.jit(wide_wrapper)
+        x = torch.arange(48, device="cuda", dtype=torch.int32)
+        b, c = size_holder(96), size_holder(128)
+        for a, misses in ((64, 0), (33_554_241, 1), (33_554_241, 1)):
+            y = compiled(x, size_holder(a), b, c)
+            torch.testing.assert_close(y, x + a + 96 + 128, rtol=0, atol=0)
+            site = self.routed_site(compiled)
+            self.assertEqual(site.fallback_call_count, misses)
+            self.assertEqual(len(site.active_function_version.routes), 1 + misses)
+        fields_by_name = {
+            site.names[f.operand_index]: (f.strategy, f.jit_mode)
+            for f in site.function_route_spec.fields
+        }
+        for name in ("A", "B", "C"):
+            self.assertEqual(fields_by_name[name], ("align32", "align16"))
+        self.assertEqual(fields_by_name["N"][0], "jit_only")
+        self.assertEqual(fields_by_name["X"][0], "ptr_align16")
+        self.assertEqual(compiled._host_capture_count, 1)
+        self.assertEqual(compiled._host_jit_count, 1)
 
+    def test_dynamic_exact_learns_and_reuses_body(self):
+        compiled = trident.jit(exact_add_wrapper)
+        x = torch.arange(48, device="cuda", dtype=torch.int32)
+        for a, misses in ((16, 0), (32, 1), (16, 1), (32, 1)):
+            y = compiled(x, size_holder(a))
+            torch.testing.assert_close(y, x + a + 96 + 128, rtol=0, atol=0)
+            site = self.routed_site(compiled)
+            self.assertEqual(site.fallback_call_count, misses)
+            version = site.active_function_version
+            self.assertEqual(len(version.routes), 1 + misses)
+            self.assertEqual(len(version.bodies), 1)
+        self.assertIn(
+            ("A", "exact"),
+            [
+                (site.names[f.operand_index], f.strategy)
+                for f in site.function_route_spec.fields
+            ],
+        )
+        self.assertEqual(compiled._host_jit_count, 1)
+
+    def test_pointer_alignment_allocations_and_opt_out(self):
+        a1 = torch.arange(48, device="cuda", dtype=torch.float32)
+        a2 = a1 + 100
+        base = torch.arange(49, device="cuda", dtype=torch.float32)
+        unaligned = base[1:]
+        self.assertNotEqual(a1.data_ptr(), a2.data_ptr())
+        self.assertEqual(a1.data_ptr() % 16, 0)
+        self.assertEqual(a2.data_ptr() % 16, 0)
+        self.assertNotEqual(unaligned.data_ptr() % 16, 0)
+
+        compiled = trident.jit(stable_wrapper)
+        for x, misses in ((a1, 0), (a2, 0), (unaligned, 1), (unaligned, 1), (a1, 1)):
+            y, marker = compiled(x)
+            torch.testing.assert_close(y, x, rtol=0, atol=0)
+            self.assertEqual(marker.item(), 512)
+            site = self.routed_site(compiled)
+            self.assertEqual(site.fallback_call_count, misses)
+            self.assertEqual(len(site.active_function_version.routes), 1 + misses)
+        self.assertEqual(compiled._host_jit_count, 1)
+
+        opted_out = trident.jit(unguarded_copy_wrapper)
+        for x in (a1, unaligned):
+            torch.testing.assert_close(opted_out(x), x, rtol=0, atol=0)
+            site = self.routed_site(opted_out)
+            self.assertEqual(site.fallback_call_count, 0)
+            self.assertEqual(len(site.active_function_version.routes), 1)
+        self.assertNotIn(
+            site.names.index("X"),
+            [
+                f.operand_index
+                for f in site.function_route_spec.fields
+                if f.strategy == "ptr_align16"
+            ],
+        )
+        self.assertEqual(opted_out._host_jit_count, 1)
+
+    def test_offset_learns_once_and_dtype_creates_host(self):
         compiled = trident.jit(stable_wrapper)
         self.check_copy(compiled, 48)
         site = self.routed_site(compiled)
-        before = dict(site.active_function_version.routes)
-        fallbacks = site.fallback_call_count
-        counts = self.counts(compiled)
+        version = site.active_function_version
+        self.assertEqual(site.fallback_call_count, 0)
+        self.assertEqual(len(version.routes), 1)
         x = torch.arange(49, device="cuda", dtype=torch.float32)[1:]
         self.assertNotEqual(x.data_ptr() % 16, 0)
-        with patch.object(
-            dispatch, "execute_fallback", wraps=dispatch.execute_fallback
-        ) as fallback:
-            for _ in range(2):
-                y, marker = compiled(x)
-                torch.testing.assert_close(y, x)
-                self.assertEqual(marker.item(), 512)
-                self.assertFalse(fallback.call_args.args[-2])
-                self.assertIsNone(compiled._pending_dispatch_update)
-        self.assertEqual(fallback.call_count, 2)
-        self.assertEqual(site.fallback_call_count, fallbacks + 2)
+        for _ in range(2):
+            y, marker = compiled(x)
+            torch.testing.assert_close(y, x)
+            self.assertEqual(marker.item(), 512)
+            self.assertEqual(site.fallback_call_count, 1)
+            self.assertEqual(len(version.routes), 2)
+            self.assertIsNone(compiled._pending_dispatch_update)
         self.check_copy(compiled, 48)
-        self.assertEqual(site.fallback_call_count, fallbacks + 2)
-        self.assertEqual(site.active_function_version.routes, before)
-        self.assertEqual(self.counts(compiled), counts)
+        self.assertEqual(site.fallback_call_count, 1)
+        self.assertIs(site.active_function_version, version)
+        self.assertEqual(compiled._host_jit_count, 1)
+        self.assertEqual(set(version.routes), {(15, 1, 1, 1), (15, 0, 1, 1)})
+        before = dict(version.routes)
         self.check_copy(compiled, 48, dtype=torch.float16)
         self.assertEqual(len(compiled._sub_modules), 2)
         self.assertIn("main_1", str(compiled._sub_modules[1]))
@@ -530,7 +658,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
         old = site.active_function_version
         routes = dict(old.routes)
         self.assertGreaterEqual(len(routes), 20)
-        self.assertIs(routes[91], routes[89])
+        self.assertIs(routes[(91, 1, 1, 1)], routes[(89, 1, 1, 1)])
         self.check_copy(compiled, 48, dtype=torch.float16)
         self.assertEqual(len(compiled._sub_modules), 2)
         self.assertEqual(site.active_function_version.routes, routes)
@@ -645,7 +773,7 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
                 debug=real_copy.fn.debug or triton.knobs.runtime.debug,
                 instrumentation_mode=triton.knobs.compilation.instrumentation_mode,
             )
-            key = compute_route_key(site.function_route_spec, n)
+            key = compute_route_key(site.function_route_spec, (x, y, marker, n))
             if n not in values:
                 self.assertIsNone(key)
                 continue
@@ -653,8 +781,8 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
         for a in values:
             for b in values:
                 self.assertEqual(
-                    compute_route_key(site.function_route_spec, a)
-                    == compute_route_key(site.function_route_spec, b),
+                    compute_route_key(site.function_route_spec, (x, y, marker, a))
+                    == compute_route_key(site.function_route_spec, (x, y, marker, b)),
                     classifications[a] == classifications[b],
                     (a, b),
                 )
@@ -672,7 +800,8 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
         b = torch.randn(32, 32, device="cuda", dtype=torch.float16)
         for batch, seq in ((3, 16), (4, 16), (7, 7), (5, 10)):
             a = torch.randn(batch, seq, 32, device="cuda", dtype=torch.float16)
-            torch.testing.assert_close(compiled(a, b), a @ b, atol=0.03, rtol=0.01)
+            out = compiled(a, b)
+            torch.testing.assert_close(out, a @ b, atol=0.03, rtol=0.01)
             site = self.routed_site(compiled)
             self.assertIn(
                 "M",
@@ -684,9 +813,14 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
             self.assertIn(
                 compute_route_key(
                     site.function_route_spec,
-                    tuple(
-                        {"M": batch * seq, "N": 32, "K": 32}.get(name)
-                        for name in site.names
+                    (
+                        a,
+                        b,
+                        out,
+                        torch.empty((), dtype=torch.int32, device=a.device),
+                        batch * seq,
+                        32,
+                        32,
                     ),
                 ),
                 site.active_function_version.routes,

@@ -41,10 +41,18 @@ from trident.triton_dispatch import (
 from test.unit.test_triton_dispatch import align, exact, log, tuner
 
 
-def make_site():
-    schema = ArgSchema((0,), ("m",), ("!tvm_ffi_abi.int",), ())
+def make_site(names=("m",)):
+    indices = tuple(range(len(names)))
+    schema = ArgSchema(indices, names, ("!tvm_ffi_abi.int",) * len(names), ())
     site = SimpleNamespace(
         arg_schema=schema,
+        function_route_spec=FunctionRouteSpec(
+            "unit",
+            tuple(RouteFieldSpec(i, 0, 1024, "align32", "align16") for i in indices),
+            (),
+            (),
+            indices,
+        ),
         device=0,
         source_tuner=None,
         semantic_epoch=lambda: ("epoch",),
@@ -111,21 +119,28 @@ class FunctionMapUnitTest(unittest.TestCase):
                 ]
             ),
         )
-        schema = ArgSchema(
-            tuple(range(len(names))), names, ("!tvm_ffi_abi.int",) * len(names), ()
+        types = tuple(
+            "!tvm_ffi_abi.tensor"
+            if isinstance(value, torch.Tensor)
+            else "!tvm_ffi_abi.int"
+            for value in observed
         )
+        schema = ArgSchema(tuple(range(len(names))), names, types, ())
         spec = replace(
             make_spec(),
             tuner_guard=build_tuner_guard(source, names, observed),
             specializations=specializations
             or (("variable", (("kind", "i32"),)),) * len(names),
         )
-        dynamic = SimpleNamespace(owner=SimpleNamespace(name="test.tensor_size"))
+        dynamic = [
+            SimpleNamespace(owner=SimpleNamespace(name="test.operand"), type=ty)
+            for ty in types
+        ]
         with ir.Context() as ctx:
             register_all_dialects(ctx)
             with patch("trident.triton_dispatch.eligible", return_value=True):
                 info = build_function_route_spec(
-                    site, spec, [dynamic] * len(names), observed, schema, "unit"
+                    site, spec, dynamic, observed, schema, "unit"
                 )
         return site, spec, info
 
@@ -135,7 +150,7 @@ class FunctionMapUnitTest(unittest.TestCase):
         with ctx, ir.Location.unknown(ctx):
             route = FunctionRouteSpec(
                 "site-name",
-                (RouteFieldSpec(0, 0, 1024, "align32", "align16", 0, 28),),
+                (RouteFieldSpec(0, 0, 1024, "align32", "align16"),),
                 (),
                 (),
                 (0,),
@@ -176,23 +191,21 @@ class FunctionMapUnitTest(unittest.TestCase):
         site.function_route_spec = route
         self.assertEqual(route_key_for_capture(site, spec, (64, 1)), key)
 
-    def test_linear_three_keys_pack_all_63_bits_without_collisions(self):
+    def test_linear_three_keys_cover_full_domain_without_collisions(self):
         from itertools import product
 
         _, _, (route, initial) = self.build_route([align] * 3)
-        self.assertEqual([f.bit_width for f in route.fields], [21, 21, 21])
-        self.assertEqual([f.bit_offset for f in route.fields], [0, 21, 42])
-        self.assertEqual([f.max_value for f in route.fields], [33554240] * 3)
+        self.assertEqual([f.max_value for f in route.fields], [2147483647] * 3)
         self.assertEqual(initial, compute_route_key(route, (64, 64, 64)))
         classes = {}
-        for values in product((0, 1, 2, 16, 33, 48, 64, 65, 33554240), repeat=3):
+        for values in product((0, 1, 2, 16, 33, 48, 64, 65, 2147483647), repeat=3):
             key = compute_route_key(route, values)
             signature = tuple((align(v), v % 16 == 0) for v in values)
-            self.assertGreaterEqual(key, 0)
-            self.assertLess(key, 1 << 63)
+            self.assertEqual(len(key), 3)
+            self.assertTrue(all(word >= 0 for word in key))
             self.assertEqual(classes.setdefault(key, signature), signature)
         for idx in range(3):
-            for invalid in (-1, 33554241):
+            for invalid in (-1, 1 << 31):
                 values = [64] * 3
                 values[idx] = invalid
                 self.assertIsNone(compute_route_key(route, values))
@@ -204,7 +217,6 @@ class FunctionMapUnitTest(unittest.TestCase):
             [log] * 3 + [align] * 2, (1, 64, 64, 64, 64, 64, 1, 64, 1), extra=4
         )
         self.assertEqual(len(route.fields), 9)
-        self.assertEqual(sum(f.bit_width for f in route.fields), 63)
         self.assertEqual([f.strategy for f in route.fields[5:]], ["jit_only"] * 4)
         self.assertEqual(route.residual_guard_attrs, ())
         site.function_route_spec = route
@@ -229,10 +241,100 @@ class FunctionMapUnitTest(unittest.TestCase):
             self.assertNotIn(key, keys)
             keys.add(key)
 
-    def test_too_many_align32_keys_and_dynamic_exact_fall_back(self):
-        self.assertIsNone(self.build_route([align] * 7)[2])
-        self.assertIsNone(self.build_route([align, exact])[2])
-        self.assertIsNone(self.build_route([align] * 3, (33554241, 64, 64))[2])
+    def test_many_align32_keys_supported(self):
+        _, _, (route, key) = self.build_route([align] * 7)
+        self.assertEqual(len(key), 7)
+        self.assertIsNone(compute_route_key(route, 64))
+        self.assertIsNotNone(self.build_route([align] * 3, (33554241, 64, 64))[2])
+
+    def test_dynamic_default_exact_keys(self):
+        lo, hi = -(1 << 31), (1 << 31) - 1
+        site, spec, (route, key) = self.build_route([align, exact], (64, -16))
+        self.assertEqual(route.fields[1], RouteFieldSpec(1, lo, hi, "exact", "align16"))
+        self.assertEqual(key[1], 2 * (-16 - lo) + 1)
+        site.function_route_spec = route
+        for n in (lo, -15, 0, 1, hi):
+            values = (64, n)
+            guard = build_tuner_guard(site.source_tuner, site.names, values)
+            self.assertIn(("int_range", 1, n, n), guard)
+            self.assertEqual(
+                route_key_for_capture(site, replace(spec, tuner_guard=guard), values),
+                (key[0], 2 * (n - lo) + int(n % 16 == 0)),
+            )
+        for n in (lo - 1, hi + 1, True, 2.5, "3"):
+            self.assertIsNone(self.build_route([exact], (n,))[2])
+        _, _, (route, key) = self.build_route(
+            [exact],
+            (-128,),
+            param_overrides={0: {"do_not_specialize": True}},
+            specializations=(("variable", (("kind", "i8"),)),),
+        )
+        self.assertEqual(route.fields, (RouteFieldSpec(0, -128, 127, "exact", "none"),))
+        self.assertEqual(key, (0,))
+
+    def test_tensor_alignment_capture_preserves_dtype(self):
+        base = torch.empty(17, dtype=torch.float32)
+        aligned, offset = base[:-1], base[1:]
+        dtype = (
+            ("kind", "!llvm.ptr"),
+            ("dtype_code", 2),
+            ("dtype_bits", 32),
+            ("dtype_lanes", 1),
+        )
+        integer = ("variable", (("kind", "i32"),))
+
+        def specs(constraint):
+            return (integer, ("variable", (*dtype, (constraint, 16))), integer)
+
+        for x, constraint, bit in (
+            (aligned, "divisibility", 1),
+            (offset, "not_divisible", 0),
+        ):
+            site, spec, (route, key) = self.build_route(
+                [align], (64, x, 32), extra=2, specializations=specs(constraint)
+            )
+            self.assertEqual(
+                route.fields[-1], RouteFieldSpec(1, 0, 0, "ptr_align16", "align16")
+            )
+            self.assertEqual(key, (15, 2, bit))
+            self.assertIsNone(compute_field_code(route.fields[-1], x.data_ptr()))
+            self.assertEqual(
+                route.residual_key,
+                ((("dtype", 1, 2, 32, 1),), ((1, ("variable", dtype)),)),
+            )
+            self.assertEqual(len(route.residual_guard_attrs), 2)
+            for attr in route.residual_guard_attrs:
+                for name, value in dtype:
+                    self.assertIn(f"{name} = {value}", attr)
+                self.assertNotIn("divisibility = 16", attr)
+                self.assertNotIn("not_divisible = 16", attr)
+            site.function_route_spec = route
+            self.assertEqual(route_key_for_capture(site, spec, (64, x, 32)), key)
+            other = offset if bit else aligned
+            values = (64, other, 32)
+            self.assertIsNone(route_key_for_capture(site, spec, values))
+            captured = replace(
+                spec, specializations=specs("not_divisible" if bit else "divisibility")
+            )
+            self.assertEqual(
+                route_key_for_capture(site, captured, values), (15, 2, 1 - bit)
+            )
+            changed = replace(captured, tuner_guard=(("dtype", 1, 2, 16, 1),))
+            self.assertIsNone(route_key_for_capture(site, changed, values))
+
+    def test_tensor_alignment_opt_out_stays_residual(self):
+        x = torch.empty(16)
+        pointer = ("variable", (("kind", "!llvm.ptr"), ("divisibility", 16)))
+        for flag in ("do_not_specialize", "do_not_specialize_on_alignment"):
+            _, _, (route, _) = self.build_route(
+                [align],
+                (64, x),
+                extra=1,
+                param_overrides={1: {flag: True}},
+                specializations=(("variable", (("kind", "i32"),)), pointer),
+            )
+            self.assertEqual([f.operand_index for f in route.fields], [0])
+            self.assertEqual(route.residual_key[1], ((1, pointer),))
 
     def test_integer_jit_specialization_options_and_capture(self):
         _, _, (route, _) = self.build_route(
@@ -263,29 +365,25 @@ class FunctionMapUnitTest(unittest.TestCase):
         )
         self.assertIsNone(route_key_for_capture(site, excluded, (64, 64)))
 
-    def test_log_fixed_widths_and_fixed_budget_fallback(self):
+    def test_log_bounds_and_many_fields(self):
         _, _, (route, _) = self.build_route(
             [log, log], param_overrides={1: {"do_not_specialize_on_alignment": True}}
         )
-        self.assertEqual([f.bit_width for f in route.fields], [7, 6])
         self.assertEqual([f.jit_mode for f in route.fields], ["align16", "none"])
         self.assertEqual([f.min_value for f in route.fields], [1, 1])
         self.assertEqual([f.max_value for f in route.fields], [(1 << 31) - 1] * 2)
-        self.assertIsNone(self.build_route([log] * 10)[2])
+        self.assertEqual(len(self.build_route([log] * 10)[2][1]), 10)
 
     def test_jit_only_and_exact_field_boundaries(self):
-        field = RouteFieldSpec(
-            0, -(1 << 31), (1 << 31) - 1, "jit_only", "align16_one", 0, 2
-        )
+        field = RouteFieldSpec(0, -(1 << 31), (1 << 31) - 1, "jit_only", "align16_one")
         self.assertEqual(
             [compute_field_code(field, v) for v in (1, 17, 32, -16, 0)], [0, 1, 2, 2, 2]
         )
         self.assertIsNone(compute_field_code(field, 1 << 31))
-        exact_field = RouteFieldSpec(
-            0, -(1 << 63), -(1 << 63) + 7, "exact", "none", 0, 3
-        )
+        exact_field = RouteFieldSpec(0, -(1 << 63), -(1 << 63) + 7, "exact", "none")
         self.assertEqual(compute_field_code(exact_field, -(1 << 63) + 7), 7)
         one = FunctionRouteSpec("one", (field,), (), (), (0,))
+        self.assertEqual(compute_route_key(one, 1), (0,))
         self.assertEqual(compute_route_key(one, 32), compute_route_key(one, (32,)))
 
     def test_function_route_requires_symbolically_independent_residual_guards(self):
@@ -370,7 +468,7 @@ class FunctionMapUnitTest(unittest.TestCase):
         entry.__getitem__ = Mock(return_value=launch)
         site = SimpleNamespace(
             fallback_call_count=0,
-            function_route_spec=object(),
+            function_route_spec=make_site().function_route_spec,
             call_indices=(("x", 0),),
             call_constants={},
             source_tuner=None,
@@ -379,45 +477,65 @@ class FunctionMapUnitTest(unittest.TestCase):
             owner=weakref.ref(gm),
         )
         with patch("trident.triton_dispatch.snapshot") as capture:
-            execute_fallback(site, 42, False, -1)
-        launch.assert_called_once_with(x=42)
+            execute_fallback(site, 42, False, 0)
+            launch.assert_called_once_with(x=42)
+            launch.reset_mock()
+            execute_fallback(site, 42, True, False)
+            launch.assert_called_once_with(x=42)
+            with self.assertRaises(ValueError):
+                execute_fallback(site, 42)
         capture.assert_not_called()
         assert gm._pending_dispatch_update is None
-        assert site.fallback_call_count == 1
+        assert site.fallback_call_count == 3
 
     def test_old_body_new_key_and_idempotent_commit_do_not_compile(self):
         gm, site, spec = TridentGraphModule(lambda x: x), make_site(), make_spec()
         version = site.active_function_version
         record = record_for(site, spec)
-        version.routes[90] = record
+        version.routes[(90,)] = record
         version.bodies[record.body_key] = record
         with patch("trident.backend.compile_launcher") as compile_launcher:
             for _ in range(2):
-                gm._commit_function_route_update(site, spec, 91, 91, ("epoch",))
+                gm._commit_function_route_update(site, spec, (91,), (91,), ("epoch",))
         compile_launcher.assert_not_called()
         version.installer.assert_called_once_with(91, record.fn)
-        assert version.routes == {90: record, 91: record}
+        assert version.routes == {(90,): record, (91,): record}
 
     def test_conflict_clears_map_and_disables_future_installs(self):
         gm, site, spec = TridentGraphModule(lambda x: x), make_site(), make_spec()
         version = site.active_function_version
         record = record_for(site, spec)
-        version.routes[90] = record
+        version.routes[(90,)] = record
         version.bodies[record.body_key] = record
         with self.assertWarnsRegex(RuntimeWarning, "route conflict"):
             gm._commit_function_route_update(
-                site, replace(spec, cubin=b"different"), 90, 90, ("epoch",)
+                site, replace(spec, cubin=b"different"), (90,), (90,), ("epoch",)
             )
-        gm._commit_function_route_update(site, spec, 91, 91, ("epoch",))
+        gm._commit_function_route_update(site, spec, (91,), (91,), ("epoch",))
         version.clearer.assert_called_once()
         version.installer.assert_not_called()
         assert version.disabled
         assert version.routes == version.bodies == {}
 
+    def test_commit_discards_when_only_last_word_differs(self):
+        gm = TridentGraphModule(lambda x: x)
+        site, spec = make_site(("m", "n")), make_spec()
+        version = site.active_function_version
+        record = record_for(site, spec)
+        version.routes[(90, 0)] = record
+        version.bodies[record.body_key] = record
+        with self.assertWarnsRegex(RuntimeWarning, "classification mismatch"):
+            gm._commit_function_route_update(site, spec, (91, 1), (91, 0), ("epoch",))
+        version.installer.assert_not_called()
+        version.clearer.assert_called_once()
+        self.assertTrue(version.disabled)
+        self.assertEqual(version.routes, {})
+        self.assertEqual(version.bodies, {})
+
     def test_stale_pending_is_discarded(self):
         gm, site = TridentGraphModule(lambda x: x), make_site()
         with patch("trident.backend.compile_launcher") as compile_launcher:
-            gm._commit_function_route_update(site, make_spec(), 91, 91, ("old",))
+            gm._commit_function_route_update(site, make_spec(), (91,), (91,), ("old",))
         compile_launcher.assert_not_called()
         site.active_function_version.installer.assert_not_called()
 
@@ -437,7 +555,7 @@ class FunctionMapUnitTest(unittest.TestCase):
             ),
             self.assertWarnsRegex(RuntimeWarning, f"{failure} failure"),
         ):
-            gm._commit_function_route_update(site, spec, 91, 91, ("epoch",))
+            gm._commit_function_route_update(site, spec, (91,), (91,), ("epoch",))
         record.fn.assert_not_called()
         assert version.routes == version.bodies == {}
 
@@ -485,7 +603,7 @@ class FunctionMapUnitTest(unittest.TestCase):
             gm.stub_compile([modules[0], conflicting])
 
     @contextmanager
-    def compiled_host(self, device=-1):
+    def compiled_host(self, device=-1, expected_compiles=1):
         gm = TridentGraphModule(lambda x: x)
         source = tuner(["m"], [align])
         source.fn = Mock(spec=triton.JITFunction)
@@ -505,13 +623,13 @@ class FunctionMapUnitTest(unittest.TestCase):
             arg_schema=make_site().arg_schema,
             function_route_spec=FunctionRouteSpec(
                 "unit",
-                (RouteFieldSpec(0, 0, 1024, "align32", "align16", 0, 28),),
+                (RouteFieldSpec(0, 0, 1024, "align32", "align16"),),
                 (),
                 (),
                 (0,),
             ),
             seed_spec=make_spec(),
-            seed_key=90,
+            seed_key=(90,),
         )
         gm._dispatch_sites = [site]
         with gm.ctx, ir.Location.unknown():
@@ -538,7 +656,27 @@ class FunctionMapUnitTest(unittest.TestCase):
             old = site.active_function_version
             self.assertIn(site.seed_key, old.routes)
             yield gm, site, old, install
-        compile_launcher.assert_called_once()
+        self.assertEqual(compile_launcher.call_count, expected_compiles)
+
+    def test_rebuild_rejects_same_length_incompatible_routes(self):
+        for change in ("fields", "residual"):
+            with (
+                self.subTest(change=change),
+                self.compiled_host(expected_compiles=2) as (gm, site, old, install),
+            ):
+                old.routes[(91,)] = record_for(site, site.seed_spec)
+                route = site.function_route_spec
+                if change == "fields":
+                    site.function_route_spec = replace(
+                        route, fields=(replace(route.fields[0], max_value=2048),)
+                    )
+                else:
+                    site.function_route_spec = replace(route, residual_key=("changed",))
+                gm.stub_compile()
+                self.assertEqual(
+                    list(site.active_function_version.routes), [site.seed_key]
+                )
+                self.assertEqual(install.call_count, 2)
 
     def test_host_rebuild_disables_route_after_policy_change(self):
         with self.compiled_host() as (gm, site, old, install):
@@ -558,7 +696,7 @@ class FunctionMapUnitTest(unittest.TestCase):
             driver.active.get_current_device.return_value = 0
             with self.compiled_host(device=0) as (gm, site, old, install):
                 learned = record_for(site, replace(site.seed_spec, cubin=b"learned"))
-                old.routes[91] = learned
+                old.routes[(91,)] = learned
                 old.bodies[learned.body_key] = learned
                 driver.active.get_current_device.return_value = 1
                 self.assertTrue(eligible(site))
@@ -628,12 +766,12 @@ class FunctionMapUnitTest(unittest.TestCase):
         site.host_id = 0
         site.function_route_spec = FunctionRouteSpec(
             "unit",
-            (RouteFieldSpec(0, 0, 1024, "align32", "align16", 0, 28),),
+            (RouteFieldSpec(0, 0, 1024, "align32", "align16"),),
             (),
             (),
             (0,),
         )
-        site.seed_spec, site.seed_key = spec, 90
+        site.seed_spec, site.seed_key = spec, (90,)
         site.active_function_version = None
         gm._dispatch_sites = [site]
         engine = Mock()
@@ -680,12 +818,12 @@ class FunctionMapUnitTest(unittest.TestCase):
         site.host_id = 0
         site.function_route_spec = FunctionRouteSpec(
             "unit",
-            (RouteFieldSpec(0, 0, 1024, "align32", "align16", 0, 28),),
+            (RouteFieldSpec(0, 0, 1024, "align32", "align16"),),
             (),
             (),
             (0,),
         )
-        site.seed_spec, site.seed_key = spec, 90
+        site.seed_spec, site.seed_key = spec, (90,)
         site.active_function_version = None
         gm._dispatch_sites = [site]
         refs, clears = [], []

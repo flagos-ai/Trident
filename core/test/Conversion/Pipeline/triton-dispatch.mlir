@@ -1,4 +1,8 @@
-// RUN: trident-core-opt %s --trident-lowering-pipeline --verify-each | FileCheck %s --implicit-check-not="!tvm_ffi_" --implicit-check-not="dlpack." --implicit-check-not="unrealized_conversion_cast"
+// RUN: trident-core-opt %s --trident-lowering-pipeline --verify-each | FileCheck %s --implicit-check-not="!tvm_ffi_" --implicit-check-not="dlpack." --implicit-check-not="unrealized_conversion_cast" --implicit-check-not="trident_route_lookup" --implicit-check-not="trident_route_try_call("
+
+#exact = #tvm_ffi_api.route_field<operand_index = 1, min_value = -2147483648, max_value = 2147483647, strategy = "exact", jit_mode = "none">
+#ptr = #tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 0, strategy = "ptr_align16", jit_mode = "align16">
+#dtype = #tvm_ffi_api.operand_guard<index = 0, guard = #tvm_ffi_api.variable_specialization<kind = !llvm.ptr, dtype_code = 2, dtype_bits = 32, dtype_lanes = 1>>
 
 // CHECK-LABEL: llvm.func @two_cases(
 // CHECK: llvm.cond_br
@@ -37,6 +41,25 @@ module attributes {gpu.container_module} {
         scf.yield %fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
       }
       tvm_ffi_api.dispatch_yield %fallback : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    }
+    return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }
+
+  // CHECK-LABEL: llvm.func @exact_pointer(
+  // CHECK: llvm.cond_br
+  // CHECK: llvm.ptrtoint
+  // CHECK: llvm.and
+  // CHECK: llvm.icmp "eq"
+  // CHECK: llvm.zext
+  // CHECK: llvm.xor
+  // CHECK: llvm.mul
+  // CHECK: llvm.call @trident_route_try_call_v2
+  func.func @exact_pointer(%tensor: !tvm_ffi_abi.tensor, %m: !tvm_ffi_abi.int) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
+    %r = tvm_ffi_api.triton_dispatch (%tensor, %m) : (!tvm_ffi_abi.tensor, !tvm_ffi_abi.int)
+      cases = [] function_route = #tvm_ffi_api.function_route<site = "mixed", fields = [#exact, #ptr], residual_guards = [#dtype], schema_indices = [0, 1]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+    ^bb0(%learn: i1, %exact: i64, %alignment: i64):
+      %fail = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+      tvm_ffi_api.dispatch_yield %fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
     }
     return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }

@@ -1,4 +1,4 @@
-// RUN: trident-core-opt %s --split-input-file --lower-tvm-ffi-api-kernel-launch --verify-each | FileCheck %s --implicit-check-not="tvm_ffi_api.triton_dispatch" --implicit-check-not="tvm_ffi_api.dispatch_yield" --implicit-check-not="tvm_ffi_api.kernel_launch"
+// RUN: trident-core-opt %s --split-input-file --lower-tvm-ffi-api-kernel-launch --verify-each | FileCheck %s --implicit-check-not="tvm_ffi_api.triton_dispatch" --implicit-check-not="tvm_ffi_api.dispatch_yield" --implicit-check-not="tvm_ffi_api.kernel_launch" --implicit-check-not="tvm_ffi_api.route.try_call"
 
 // CHECK-LABEL: func.func @two_cases(
 // CHECK: arith.cmpi sge
