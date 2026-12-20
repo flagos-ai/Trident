@@ -113,17 +113,17 @@ static void testFullKeys() {
     check(trident_route_clear(state) == 0);
     noHit(state, hash, b, 1, 1);
   }
-  // Same hash and first 11 words. Only the last heap-stored word differs.
-  int64_t longKey[12] = {};
+  // Same hash and first 19 words. Only the last heap-stored word differs.
+  int64_t longKey[20] = {};
   callsA = callsB = 0;
-  check(trident_route_install_v2(state, 42, longKey, 12, &anyA) == 0);
-  hit(42, longKey, fnA, 12);
-  longKey[11] = 1;
-  noHit(state, 42, longKey, 12, 1);
-  check(trident_route_install_v2(state, 42, longKey, 12, &anyB) == 0);
-  hit(42, longKey, fnB, 12);
-  longKey[11] = 0;
-  hit(42, longKey, fnA, 12);
+  check(trident_route_install_v2(state, 42, longKey, 20, &anyA) == 0);
+  hit(42, longKey, fnA, 20);
+  longKey[19] = 1;
+  noHit(state, 42, longKey, 20, 1);
+  check(trident_route_install_v2(state, 42, longKey, 20, &anyB) == 0);
+  hit(42, longKey, fnB, 20);
+  longKey[19] = 0;
+  hit(42, longKey, fnA, 20);
   check(callsA == 2 && callsB == 1);
   check(trident_route_clear(state) == 0);
 
