@@ -4,10 +4,13 @@
 
 import ctypes
 import gc
+import random
 import re
 import unittest
+from string import Template
 from unittest.mock import patch
 
+import torch
 import tvm_ffi as runtime
 
 from trident.backend import TridentGraphModule
@@ -15,30 +18,47 @@ from trident.core import ir, register_all_dialects, register_all_passes
 from trident.core.execution_engine import ExecutionEngine
 from trident.core.passmanager import PassManager
 from trident.ffi import Exception as TridentException
+from trident.triton_dispatch import (
+    FunctionRouteSpec,
+    RouteFieldSpec,
+    compute_route_key,
+    function_route_attr,
+)
 from trident.utils.runtime import find_runtime_libraries
 
 
-def compile_host(
-    fallback, on_destroy=None, *, fail_without_payload=False, packed=False
-):
-    """Build a scalar Host through the same lowering used by CUDA Hosts."""
+def compile_host(fallback, on_destroy=None, *, fail_without_payload=False, route=None):
+    """Build a CPU Host through the same lowering used by CUDA Hosts."""
     name = f"test.function_map.{id(fallback)}"
     runtime.register_global_func(name, fallback, override=True)
     ctx = ir.Context()
     register_all_dialects(ctx)
     register_all_passes()
     with ctx, ir.Location.unknown(ctx):
+        if route is None:
+            route = FunctionRouteSpec(
+                "cpu_site",
+                (RouteFieldSpec(0, 0, 2147483647, "align32", "align16"),),
+                (),
+                (),
+                (0,),
+            )
+        indices = range(len(route.fields))
+        types = ["!tvm_ffi_abi.int"] * len(route.fields)
+        for field in route.fields:
+            if field.strategy == "ptr_align16":
+                types[field.operand_index] = "!tvm_ffi_abi.tensor"
         module = ir.Module.parse(
-            """
+            Template("""
         module {
-          tvm_ffi_api.func @host(%m: !tvm_ffi_abi.int) -> !tvm_ffi_api.any {
-            %r = tvm_ffi_api.triton_dispatch (%m) : (!tvm_ffi_abi.int)
-              cases = [] function_route = #tvm_ffi_api.function_route<site = "cpu_site", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 2147483647, strategy = "align32", jit_mode = "align16", bit_offset = 0, bit_width = 28>], residual_guards = [], schema_indices = [0]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
-            ^bb0(%learn: i1, %key: i64):
+          tvm_ffi_api.func @host($args) -> !tvm_ffi_api.any {
+            %r = tvm_ffi_api.triton_dispatch ($operands) : ($types)
+              cases = [] function_route = $attribute -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+            ^bb0(%learn: i1, $words):
               %l = tvm_ffi_abi.to %learn : i1 -> !tvm_ffi_abi.bool
-              %k = tvm_ffi_abi.to %key : i64 -> !tvm_ffi_abi.int
-              %v = tvm_ffi_api.global.call "FALLBACK"(%l, %k) : (!tvm_ffi_abi.bool, !tvm_ffi_abi.int) -> !tvm_ffi_abi.none
-              %p = FALLBACK_RESULT
+              $boxing
+              %v = tvm_ffi_api.global.call "$fallback"(%l, $boxed) : (!tvm_ffi_abi.bool, $word_types) -> !tvm_ffi_abi.none
+              %p = $result
               tvm_ffi_api.dispatch_yield %p : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
             }
             %ok, %value = tvm_ffi_monad.unpack %r : (!tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> (i1, !tvm_ffi_api.any)
@@ -70,30 +90,22 @@ def compile_host(
             tvm_ffi_api.return %status, %payload : !tvm_ffi_abi.bool, !tvm_ffi_api.any
           }
         }
-        """.replace(
-                "FALLBACK_RESULT",
-                "tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>"
+        """).substitute(
+                args=", ".join(f"%arg{i}: {types[i]}" for i in indices),
+                operands=", ".join(f"%arg{i}" for i in indices),
+                types=", ".join(types),
+                word_types=", ".join("!tvm_ffi_abi.int" for i in indices),
+                attribute=function_route_attr(route),
+                words=", ".join(f"%w{i}: i64" for i in indices),
+                boxing="\n".join(
+                    f"%k{i} = tvm_ffi_abi.to %w{i} : i64 -> !tvm_ffi_abi.int"
+                    for i in indices
+                ),
+                boxed=", ".join(f"%k{i}" for i in indices),
+                fallback=name,
+                result="tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>"
                 if fail_without_payload
                 else "tvm_ffi_monad.pure %v : (!tvm_ffi_abi.none) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none>",
-            )
-            .replace("FALLBACK", name)
-            .replace(
-                "%m: !tvm_ffi_abi.int",
-                "%m: !tvm_ffi_abi.int, %n: !tvm_ffi_abi.int"
-                if packed
-                else "%m: !tvm_ffi_abi.int",
-            )
-            .replace(
-                "triton_dispatch (%m) : (!tvm_ffi_abi.int)",
-                "triton_dispatch (%m, %n) : (!tvm_ffi_abi.int, !tvm_ffi_abi.int)"
-                if packed
-                else "triton_dispatch (%m) : (!tvm_ffi_abi.int)",
-            )
-            .replace(
-                "bit_width = 28>], residual_guards = [], schema_indices = [0]",
-                'bit_width = 28>, #tvm_ffi_api.route_field<operand_index = 1, min_value = -2147483648, max_value = 2147483647, strategy = "jit_only", jit_mode = "align16_one", bit_offset = 28, bit_width = 2>], residual_guards = [], schema_indices = [0, 1]'
-                if packed
-                else "bit_width = 28>], residual_guards = [], schema_indices = [0]",
             )
         )
         PassManager.parse("builtin.module(trident-lowering-pipeline)").run(
@@ -130,20 +142,102 @@ def compile_host(
 
 
 class FunctionMapRuntimeTest(unittest.TestCase):
-    def test_two_field_packed_route_executes_and_learns_independently(self):
-        from trident.triton_dispatch import (
-            FunctionRouteSpec,
-            RouteFieldSpec,
-            compute_route_key,
-        )
-
+    def test_python_native_word_parity_boundaries_and_random(self):
+        lo, hi = -(1 << 31), (1 << 31) - 1
         route = FunctionRouteSpec(
             "cpu_site",
             (
-                RouteFieldSpec(0, 0, 2147483647, "align32", "align16", 0, 28),
-                RouteFieldSpec(
-                    1, -2147483648, 2147483647, "jit_only", "align16_one", 28, 2
+                RouteFieldSpec(0, 0, hi, "align32", "align16"),
+                RouteFieldSpec(1, 1, hi, "log", "align16"),
+                RouteFieldSpec(2, lo, hi, "exact", "align16"),
+                RouteFieldSpec(3, lo, hi, "jit_only", "align16_one"),
+                RouteFieldSpec(4, 0, 0, "ptr_align16", "align16"),
+            ),
+            (),
+            (),
+            (0, 1, 2, 3, 4),
+        )
+        misses = []
+        (host, _, _), _ = compile_host(lambda *args: misses.append(args), route=route)
+        base = torch.empty(17, dtype=torch.float32, device="cpu")
+        aligned, unaligned = base[:-1], base[1:]
+        self.assertEqual(aligned.data_ptr() % 16, 0)
+        self.assertNotEqual(unaligned.data_ptr() % 16, 0)
+
+        def check(values, valid):
+            with self.subTest(integers=values[:4], offset=values[4].storage_offset()):
+                key = compute_route_key(route, values)
+                misses.clear()
+                self.assertIsNone(host(*values))
+                self.assertEqual(len(misses), 1)
+                if valid:
+                    self.assertIsNotNone(key)
+                    self.assertEqual(misses[0], (True, *key))
+                else:
+                    self.assertIsNone(key)
+                    self.assertFalse(misses[0][0])
+
+        boundaries = (0, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1264, 1266, lo, hi)
+        for i, minimum in enumerate((0, 1, lo, lo)):
+            for value in (*boundaries, -1, lo - 1, hi + 1):
+                integers = [33, 16, -17, 1]
+                integers[i] = value
+                for tensor in (aligned, unaligned):
+                    check((*integers, tensor), minimum <= value <= hi)
+
+        rng = random.Random(42)
+        for _ in range(20):
+            check(
+                (
+                    rng.randint(0, hi),
+                    rng.randint(1, hi),
+                    rng.randint(lo, hi),
+                    rng.randint(lo, hi),
+                    rng.choice((aligned, unaligned)),
                 ),
+                True,
+            )
+
+    def test_exact_and_tensor_alignment_share_host(self):
+        route = FunctionRouteSpec(
+            "cpu_site",
+            (
+                RouteFieldSpec(1, -(1 << 31), (1 << 31) - 1, "exact", "align16"),
+                RouteFieldSpec(0, 0, 0, "ptr_align16", "align16"),
+            ),
+            (),
+            (
+                "#tvm_ffi_api.operand_guard<index = 0, guard = "
+                "#tvm_ffi_api.variable_specialization<kind = !llvm.ptr, "
+                "dtype_code = 2, dtype_bits = 32, dtype_lanes = 1>>",
+            ),
+            (0, 1),
+        )
+        misses, hits = [], []
+        (host, install, _), _ = compile_host(
+            lambda *args: misses.append(args), route=route
+        )
+        base = torch.empty(17, dtype=torch.float32)
+        aligned, offset = base[:-1], base[1:]
+        for x in (aligned, offset):
+            key = compute_route_key(route, (x, -16))
+            self.assertIsNone(host(x, -16))
+            self.assertEqual(misses[-1], (True, *key))
+            launcher = runtime.convert(lambda tensor, n, k=key: hits.append(k))
+            self.assertIsNone(install(*key, launcher))
+        for x in (offset, aligned):
+            self.assertIsNone(host(x, -16))
+            self.assertEqual(hits[-1], compute_route_key(route, (x, -16)))
+        self.assertEqual(len(misses), 2)
+        self.assertIsNone(host(aligned.half(), -16))
+        self.assertEqual(misses[-1], (False, 0, 0))
+
+    def test_two_field_route_executes_and_learns_independently(self):
+        route = FunctionRouteSpec(
+            "cpu_site",
+            (
+                RouteFieldSpec(0, 0, 2147483647, "align32", "align16"),
+                RouteFieldSpec(1, -2147483648, 2147483647, "jit_only", "align16_one"),
             ),
             (),
             (),
@@ -151,14 +245,14 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         )
         misses, calls = [], []
         (host, install, clear), _ = compile_host(
-            lambda *args: misses.append(args), packed=True
+            lambda *args: misses.append(args), route=route
         )
         for values in ((1, 1), (64, 1), (64, 17), (64, 32), (129, 32)):
             key = compute_route_key(route, values)
             self.assertIsNone(host(*values))
-            self.assertEqual(misses[-1], (True, key))
+            self.assertEqual(misses[-1], (True, *key))
             self.assertIsNone(
-                install(key, runtime.convert(lambda m, n: calls.append((m, n))))
+                install(*key, runtime.convert(lambda m, n: calls.append((m, n))))
             )
             before = len(misses)
             self.assertIsNone(host(*values))
@@ -166,8 +260,60 @@ class FunctionMapRuntimeTest(unittest.TestCase):
             self.assertEqual(calls[-1], values)
         for values in ((-1, 1), (64, 1 << 31)):
             host(*values)
-            self.assertFalse(misses[-1][0])
+            self.assertEqual(misses[-1], (False, 0, 0))
         self.assertIsNone(clear())
+
+    def test_full_width_words_survive_fallback_and_install(self):
+        maximum = (1 << 63) - 1
+        route = FunctionRouteSpec(
+            "cpu_site",
+            tuple(RouteFieldSpec(i, 0, maximum, "exact", "none") for i in range(3)),
+            (),
+            (),
+            (0, 1, 2),
+        )
+        misses, hits = [], []
+        (host, install, _), _ = compile_host(
+            lambda *args: misses.append(args), route=route
+        )
+        key = (maximum, 0, 1 << 60)
+        self.assertIsNone(host(*key))
+        self.assertEqual(misses, [(True, *key)])
+        self.assertIsNone(
+            install(*key, runtime.convert(lambda *args: hits.append(args)))
+        )
+        self.assertIsNone(host(*key))
+        self.assertEqual(hits, [key])
+        self.assertEqual(len(misses), 1)
+
+    def test_colliding_hashes_select_distinct_launchers(self):
+        route = FunctionRouteSpec(
+            "cpu_site",
+            tuple(
+                RouteFieldSpec(i, 0, (1 << 63) - 1, "exact", "none") for i in range(2)
+            ),
+            (),
+            (),
+            (0, 1),
+        )
+        misses, hits = [], []
+        (host, install, _), _ = compile_host(
+            lambda *args: misses.append(args), route=route
+        )
+        # Cancel each first-word difference in the second XOR. All three
+        # tuples then have identical input to the final multiply and fold.
+        seed = 0xCBF29CE484222325 ^ 2
+
+        def mix(word):
+            return ((seed ^ word) * 0x100000001B3) & ((1 << 64) - 1)
+
+        a, b, c = [(i, mix(0) ^ mix(i)) for i in range(3)]
+        self.assertIsNone(install(*a, runtime.convert(lambda *_: hits.append("a"))))
+        self.assertIsNone(install(*b, runtime.convert(lambda *_: hits.append("b"))))
+        for key in (b, c, a):
+            self.assertIsNone(host(*key))
+        self.assertEqual(hits, ["b", "a"])
+        self.assertEqual(misses, [(True, *c)])
 
     def test_classification_domain_and_lowered_ir(self):
         misses = []
@@ -176,7 +322,12 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         )
         self.assertIn("@__tvm_ffi_install_cpu_site", lowered)
         self.assertIn("@__tvm_ffi_clear_cpu_site", lowered)
+        self.assertIn("llvm.call @trident_route_try_call_v2(", lowered)
+        self.assertIn("llvm.call @trident_route_install_v2(", lowered)
+        self.assertNotIn("@trident_route_lookup", lowered)
+        self.assertNotIn("@trident_route_hash", lowered)
         for forbidden in (
+            "@trident_route_try_call(",
             "gpu.binary",
             "gpu.launch_func",
             "__trident_get_routes",
@@ -239,6 +390,83 @@ class FunctionMapRuntimeTest(unittest.TestCase):
                     compile_.assert_not_called()
                 self.assertEqual(calls, [1264, 1264])
                 self.assertEqual(misses, [])
+
+    def test_native_launcher_failure_without_tls_error_is_terminal(self):
+        misses, calls = [], []
+        (host, install, _), _ = compile_host(lambda *args: misses.append(args))
+
+        @ctypes.CFUNCTYPE(
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        )
+        def fail(handle, args, nargs, out):
+            calls.append(nargs)
+            return -1
+
+        launcher = runtime.Function.__from_extern_c__(
+            ctypes.cast(fail, ctypes.c_void_p).value, keep_alive_object=fail
+        )
+        install(91, launcher)
+        set_error = ctypes.CDLL(
+            runtime.libinfo.find_libtvm_ffi()
+        ).TVMFFIErrorSetRaisedFromCStr
+        set_error.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        set_error.restype = None
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                if stale:
+                    set_error(b"ValueError", b"stale TLS error")
+                with self.assertRaisesRegex(
+                    RuntimeError, "trident launcher returned non-zero status"
+                ):
+                    host(1264)
+        self.assertEqual(calls, [1, 1])
+        self.assertEqual(misses, [])
+
+    def test_unexpected_launcher_return_is_terminal(self):
+        misses, calls = [], []
+        (host, install, _), _ = compile_host(lambda *args: misses.append(args))
+
+        def launch(m):
+            calls.append(m)
+            return 42
+
+        self.assertIsNone(install(91, runtime.convert(launch)))
+        with self.assertRaisesRegex(
+            TypeError, "trident launcher returned unexpected non-None value"
+        ):
+            host(1264)
+        self.assertEqual(calls, [1264])
+        self.assertEqual(misses, [])
+
+    def test_launcher_return_type_error_survives_result_destructor(self):
+        misses, destroyed = [], []
+        (host, install, _), _ = compile_host(lambda *args: misses.append(args))
+        set_error = ctypes.CDLL(
+            runtime.libinfo.find_libtvm_ffi()
+        ).TVMFFIErrorSetRaisedFromCStr
+        set_error.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        set_error.restype = None
+
+        class Result:
+            def __call__(self):
+                pass
+
+            def __del__(self):
+                set_error(b"ValueError", b"error in destructor")
+                destroyed.append(True)
+
+        def launch(m):
+            return runtime.convert(Result())
+
+        self.assertIsNone(install(91, runtime.convert(launch)))
+        with self.assertRaisesRegex(TypeError, "unexpected non-None"):
+            host(1264)
+        self.assertEqual(destroyed, [True])
+        self.assertEqual(misses, [])
 
     def test_fail_without_payload_returns_guard_match(self):
         (host, _, _), _ = compile_host(lambda *args: None, fail_without_payload=True)

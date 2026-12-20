@@ -611,7 +611,7 @@ class TridentFxImporter:
                     loc=loc,
                 )
                 emit_function_route_fallback(
-                    dispatch, dispatch_values, site.fallback_name
+                    dispatch, dispatch_values, site.fallback_name, len(route.fields)
                 )
                 return dispatch.result
             site.cases.append(spec)

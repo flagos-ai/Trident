@@ -71,6 +71,12 @@ def _map_containers(value: Any, convert: Callable[[Any], Any]) -> Any:
         return convert(value)
 
 
+def _install_function_route(installer, key, fn):
+    if not isinstance(key, tuple) or not key:
+        raise ValueError("Function route key must be a nonempty tuple")
+    return installer(*key, fn)
+
+
 class TridentGraphModule:
     """Imports a Torch FX graph into MLIR and executes through TVM FFI.
 
@@ -186,7 +192,7 @@ class TridentGraphModule:
                 raise RuntimeError("Triton dispatch launcher body collision")
             if record is None:
                 record = compile_launcher(site, spec)
-            result = version.installer(observed_key, record.fn)
+            result = _install_function_route(version.installer, observed_key, record.fn)
             if result is not None:
                 raise RuntimeError(f"Triton function installer failed: {result}")
             version.bodies[body_key] = record
@@ -518,6 +524,8 @@ class TridentGraphModule:
                     old is not None
                     and old.semantic_epoch == version.semantic_epoch
                     and old.schema == site.arg_schema
+                    and old.route_spec.fields == route.fields
+                    and old.route_spec.residual_key == route.residual_key
                 ):
                     version.disabled = old.disabled
                     records = () if old.disabled else old.routes.items()
@@ -525,7 +533,7 @@ class TridentGraphModule:
                     record = compile_launcher(site, site.seed_spec)
                     records = [(site.seed_key, record)]
                 for key, record in records:
-                    result = installer(key, record.fn)
+                    result = _install_function_route(installer, key, record.fn)
                     if result is not None:
                         raise RuntimeError(
                             f"Function route seed installer failed: {result}"

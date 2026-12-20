@@ -14,6 +14,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <dlpack/dlpack.h>
 #include <new>
 #include <optional>
@@ -30,11 +31,11 @@
 #include <tvm/ffi/base_details.h>
 #endif
 #include <tvm/ffi/c_api.h>
-#include <tvm/ffi/container/map.h>
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/error.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -65,13 +66,71 @@
   X(kDLCUDA, aoti_torch_device_type_cuda)
 
 namespace {
-struct FunctionRouteState {
-  tvm::ffi::Map<int64_t, tvm::ffi::Function> entries;
+struct RouteSlotHash {
+  size_t operator()(int64_t slot) const noexcept {
+    return static_cast<size_t>(static_cast<uint64_t>(slot));
+  }
 };
+
+struct RouteEntry {
+  static constexpr int32_t kInlineWords = 8;
+  int64_t inline_words[kInlineWords];
+  std::vector<int64_t> heap_words;
+  int32_t count = 0;
+  tvm::ffi::Function fn;
+
+  RouteEntry(const int64_t *words, int32_t count, tvm::ffi::Function fn)
+      : count(count), fn(std::move(fn)) {
+    if (count <= kInlineWords)
+      std::memcpy(inline_words, words, count * sizeof(*words));
+    else
+      heap_words.assign(words, words + count);
+  }
+
+  bool matches(const int64_t *words, int32_t length) const noexcept {
+    const auto *saved = count <= kInlineWords ? inline_words : heap_words.data();
+    return count == length &&
+           std::memcmp(saved, words, count * sizeof(*words)) == 0;
+  }
+};
+
+struct FunctionRouteState {
+  std::unordered_map<int64_t, RouteEntry, RouteSlotHash> entries;
+  int32_t expected_count = -1;
+};
+
+void clearRoutes(FunctionRouteState &state) {
+  // Final function destruction may reenter the map or change the raised error.
+  FunctionRouteState old;
+  std::swap(state.entries, old.entries);
+  state.expected_count = -1;
+}
+
+enum class ProbeResult { Empty, Found, Error };
+
+ProbeResult locateSlot(FunctionRouteState &state, int64_t hash,
+                       const int64_t *words, int32_t count, int64_t &outSlot,
+                       RouteEntry *&outEntry) {
+  uint64_t slot = static_cast<uint64_t>(hash);
+  for (size_t remaining = state.entries.size() + 1; remaining; --remaining) {
+    outSlot = static_cast<int64_t>(slot);
+    auto it = state.entries.find(outSlot);
+    if (it == state.entries.end())
+      return ProbeResult::Empty;
+    if (it->second.matches(words, count)) {
+      outEntry = &it->second;
+      return ProbeResult::Found;
+    }
+    slot += 1ULL;
+  }
+  return ProbeResult::Error;
+}
+
 int32_t routeError(const char *kind, const char *message) noexcept {
   TVMFFIErrorSetRaisedFromCStr(kind, message);
   return -1;
 }
+
 void releaseRouteValue(TVMFFIAny &value) noexcept {
   if (value.type_index >= kTVMFFIStaticObjectBegin && value.v_obj != nullptr)
     TVMFFIObjectDecRef(value.v_obj);
@@ -102,9 +161,7 @@ trident_route_clear(void *raw) noexcept {
   if (!raw)
     return routeError("RuntimeError", "trident route state is null");
   try {
-    auto *state = static_cast<FunctionRouteState *>(raw);
-    tvm::ffi::Map<int64_t, tvm::ffi::Function> oldEntries;
-    std::swap(state->entries, oldEntries);
+    clearRoutes(*static_cast<FunctionRouteState *>(raw));
     return 0;
   } catch (...) {
     return routeError("RuntimeError", "trident route clear failed");
@@ -112,10 +169,11 @@ trident_route_clear(void *raw) noexcept {
 }
 
 extern "C" __attribute__((visibility("default"))) int32_t
-trident_route_install(void *raw, int64_t key, const TVMFFIAny *fnAny) noexcept {
-  if (!raw || !fnAny)
+trident_route_install_v2(void *raw, int64_t hash, const int64_t *words,
+                         int32_t count, const TVMFFIAny *fnAny) noexcept {
+  if (!raw || !words || count <= 0 || !fnAny)
     return routeError("RuntimeError",
-                      "invalid arguments to trident_route_install");
+                      "invalid arguments to trident_route_install_v2");
   if (fnAny->type_index != kTVMFFIFunction || !fnAny->v_obj)
     return routeError("TypeError",
                       "trident route install requires a TVM-FFI Function");
@@ -127,64 +185,77 @@ trident_route_install(void *raw, int64_t key, const TVMFFIAny *fnAny) noexcept {
                         "trident route install requires a TVM-FFI Function");
     tvm::ffi::Function fn = *opt;
     auto *state = static_cast<FunctionRouteState *>(raw);
-    if (auto existing = state->entries.Get(key)) {
-      if (existing->same_as(fn))
+    if (state->expected_count >= 0 && count != state->expected_count)
+      return routeError("RuntimeError", "trident route key length mismatch");
+    int64_t slot;
+    RouteEntry *entry = nullptr;
+    auto result = locateSlot(*state, hash, words, count, slot, entry);
+    if (result == ProbeResult::Error)
+      return routeError("RuntimeError", "trident route probe failed");
+    if (result == ProbeResult::Found) {
+      if (entry->fn.same_as(fn))
         return 0;
-      // Release displaced functions before raising the diagnostic because
-      // their destructors may call into TVM-FFI and change the error state.
-      tvm::ffi::Map<int64_t, tvm::ffi::Function> next;
-      std::swap(state->entries, next);
-    } else {
-      state->entries.Set(key, fn);
-      return 0;
+      clearRoutes(*state);
+      return routeError("RuntimeError", "trident route map conflict for key");
     }
-    return routeError("RuntimeError", "trident route map conflict for key");
+
+    state->entries.try_emplace(slot, words, count, std::move(fn));
+    if (state->expected_count < 0)
+      state->expected_count = count;
+    return 0;
   } catch (...) {
     return routeError("RuntimeError", "trident route install failed");
   }
 }
 
 extern "C" __attribute__((visibility("default"))) int32_t
-trident_route_try_call(void *raw, int64_t key, const TVMFFIAny *args,
-                       int32_t nargs, TVMFFIAny *out) noexcept {
+trident_route_try_call_v2(void *raw, int64_t hash, const int64_t *words,
+                          int32_t count, const TVMFFIAny *args, int32_t nargs,
+                          TVMFFIAny *out) noexcept {
   if (out) {
+    *out = {};
     out->type_index = kTVMFFINone;
-    out->zero_padding = 0;
-    out->v_int64 = 0;
   }
-  if (!raw || !out || nargs < 0 || (nargs > 0 && !args))
+  if (!raw || !out || !words || count <= 0 || nargs < 0 ||
+      (nargs > 0 && !args))
     return routeError("RuntimeError",
-                      "invalid arguments to trident_route_try_call");
+                      "invalid arguments to trident_route_try_call_v2");
   try {
     auto *state = static_cast<FunctionRouteState *>(raw);
-    auto found = state->entries.Get(key);
-    if (!found)
+    if (state->expected_count >= 0 && count != state->expected_count)
+      return routeError("RuntimeError", "trident route key length mismatch");
+    int64_t slot;
+    RouteEntry *entry = nullptr;
+    auto result = locateSlot(*state, hash, words, count, slot, entry);
+    if (result == ProbeResult::Empty)
       return 1;
-    // Keep the function alive if its callback clears the map.
-    tvm::ffi::Function fn = *found;
-    if (!fn.defined())
-      return routeError("RuntimeError",
-                        "trident route map contains null function");
-    TVMFFIObjectHandle stale = nullptr;
-    TVMFFIErrorMoveFromRaised(&stale);
-    if (stale)
-      TVMFFIObjectDecRef(stale);
+    if (result == ProbeResult::Error)
+      return routeError("RuntimeError", "trident route probe failed");
     TVMFFIAny callOut{};
     callOut.type_index = kTVMFFINone;
-    int rc = TVMFFIFunctionCall(
-        const_cast<void *>(static_cast<const void *>(fn.get())),
-        const_cast<TVMFFIAny *>(args), nargs, &callOut);
+    TVMFFIObjectHandle err = nullptr;
+    int rc;
+    {
+      // Keep the launcher alive even if it clears its own map.
+      tvm::ffi::Function fn = entry->fn;
+      TVMFFIObjectHandle stale = nullptr;
+      TVMFFIErrorMoveFromRaised(&stale);
+      if (stale)
+        TVMFFIObjectDecRef(stale);
+      rc = TVMFFIFunctionCall(
+          const_cast<void *>(static_cast<const void *>(fn.get())),
+          const_cast<TVMFFIAny *>(args), nargs, &callOut);
+      // Destructors of the launcher and its result can overwrite TLS.
+      if (rc != 0)
+        TVMFFIErrorMoveFromRaised(&err);
+    }
     if (rc != 0) {
       releaseRouteValue(callOut);
-      TVMFFIObjectHandle err = nullptr;
-      TVMFFIErrorMoveFromRaised(&err);
-      if (err) {
-        TVMFFIErrorSetRaised(err);
-        TVMFFIObjectDecRef(err);
-      } else {
-        TVMFFIErrorSetRaisedFromCStr(
-            "RuntimeError", "trident launcher returned non-zero status");
-      }
+      if (!err)
+        return routeError("RuntimeError",
+                          "trident launcher returned non-zero status");
+      TVMFFIErrorSetRaised(err);
+      TVMFFIObjectDecRef(err);
       return -1;
     }
     if (callOut.type_index == kTVMFFINone)
@@ -212,6 +283,17 @@ trident_route_try_call(void *raw, int64_t key, const TVMFFIAny *args,
   } catch (...) {
     return routeError("RuntimeError", "trident route call failed");
   }
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_route_install(void *raw, int64_t key, const TVMFFIAny *fnAny) noexcept {
+  return trident_route_install_v2(raw, key, &key, 1, fnAny);
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_route_try_call(void *raw, int64_t key, const TVMFFIAny *args,
+                       int32_t nargs, TVMFFIAny *out) noexcept {
+  return trident_route_try_call_v2(raw, key, &key, 1, args, nargs, out);
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

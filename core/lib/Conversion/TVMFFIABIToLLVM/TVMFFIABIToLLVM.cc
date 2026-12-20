@@ -142,6 +142,23 @@ public:
   }
 };
 
+static std::pair<mlir::Value, mlir::Value>
+storeRouteWords(mlir::OpBuilder &builder, mlir::Location loc,
+                mlir::ValueRange words) {
+  auto ptrTy = mlir::LLVM::LLVMPointerType::get(builder.getContext());
+  auto i64 = builder.getI64Type();
+  auto count = mlir::LLVM::ConstantOp::create(
+      builder, loc, builder.getI32Type(), words.size());
+  auto data = mlir::LLVM::AllocaOp::create(builder, loc, ptrTy, i64, count);
+  for (auto [index, word] : llvm::enumerate(words)) {
+    auto slot = mlir::LLVM::GEPOp::create(
+        builder, loc, ptrTy, i64, data,
+        llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(index)});
+    mlir::LLVM::StoreOp::create(builder, loc, word, slot);
+  }
+  return {data, count};
+}
+
 class ConvertRouteInstallOp final
     : public mlir::OpConversionPattern<tvm_ffi::abi::RouteInstallOp> {
 public:
@@ -149,12 +166,13 @@ public:
   mlir::LogicalResult
   matchAndRewrite(tvm_ffi::abi::RouteInstallOp op, OpAdaptor adaptor,
                   mlir::ConversionPatternRewriter &rewriter) const override {
-    auto callee =
-        utils::getOrCreateCAPI<int32_t (*)(void *, int64_t, const TVMFFIAny *)>(
-            op->getParentOfType<mlir::ModuleOp>(), "trident_route_install");
+    auto callee = utils::getOrCreateCAPI<int32_t (*)(
+        void *, int64_t, const int64_t *, int32_t, const TVMFFIAny *)>(
+        op->getParentOfType<mlir::ModuleOp>(), "trident_route_install_v2");
     if (mlir::failed(callee))
       return mlir::failure();
     auto loc = op.getLoc();
+    auto [words, count] = storeRouteWords(rewriter, loc, adaptor.getWords());
     auto ptrTy = mlir::LLVM::LLVMPointerType::get(rewriter.getContext());
     auto anyTy = tvm_ffi::TVMFFICABIType::getLLVMType(rewriter.getContext());
     auto one =
@@ -166,7 +184,8 @@ public:
     mlir::LLVM::StoreOp::create(rewriter, loc, boxed, slot);
     rewriter.replaceOpWithNewOp<mlir::LLVM::CallOp>(
         op, *callee,
-        mlir::ValueRange{adaptor.getMap(), adaptor.getKey(), slot});
+        mlir::ValueRange{adaptor.getMap(), adaptor.getHash(), words, count,
+                         slot});
     return mlir::success();
   }
 };
@@ -179,11 +198,13 @@ public:
   matchAndRewrite(tvm_ffi::abi::RouteTryCallOp op, OpAdaptor adaptor,
                   mlir::ConversionPatternRewriter &rewriter) const override {
     auto callee = utils::getOrCreateCAPI<int32_t (*)(
-        void *, int64_t, const TVMFFIAny *, int32_t, TVMFFIAny *)>(
-        op->getParentOfType<mlir::ModuleOp>(), "trident_route_try_call");
+        void *, int64_t, const int64_t *, int32_t, const TVMFFIAny *, int32_t,
+        TVMFFIAny *)>(
+        op->getParentOfType<mlir::ModuleOp>(), "trident_route_try_call_v2");
     if (mlir::failed(callee))
       return mlir::failure();
     auto loc = op.getLoc();
+    auto [words, wordCount] = storeRouteWords(rewriter, loc, adaptor.getWords());
     auto ptrTy = mlir::LLVM::LLVMPointerType::get(rewriter.getContext());
     auto anyTy = tvm_ffi::TVMFFICABIType::getLLVMType(rewriter.getContext());
     auto count = mlir::LLVM::ConstantOp::create(
@@ -214,8 +235,8 @@ public:
         rewriter, loc, rewriter.getI32Type(), adaptor.getArgs().size());
     auto status = mlir::LLVM::CallOp::create(
         rewriter, loc, *callee,
-        mlir::ValueRange{adaptor.getMap(), adaptor.getKey(), slots, nargs,
-                         out});
+        mlir::ValueRange{adaptor.getMap(), adaptor.getHash(), words, wordCount,
+                         slots, nargs, out});
     auto payload = mlir::LLVM::LoadOp::create(rewriter, loc, anyTy, out);
     rewriter.replaceOp(op, mlir::ValueRange{status.getResult(), payload});
     return mlir::success();

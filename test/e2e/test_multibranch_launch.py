@@ -273,11 +273,16 @@ class DispatchCacheTest(unittest.TestCase):
             self.check_copy(compiled, n)
         site = compiled._dispatch_sites[0]
         self.assertEqual(site.fallback_call_count, 1)
-        self.assertEqual(len(site.cases), 1)
-        source = str(compiled._sub_modules[0])
-        self.assertEqual(source.count("gpu.binary @"), 1)
+        self.assertEqual(site.cases, [])
+        self.assertEqual(site.function_route_spec.fields[0].strategy, "exact")
+        version = site.active_function_version
+        self.assertEqual(len(version.routes), 2)
+        self.assertEqual(len(version.bodies), 1)
+        self.assertNotIn("gpu.binary @", str(compiled._sub_modules[0]))
         self.check_copy(compiled, 24)
         self.assertEqual(site.fallback_call_count, 2)
+        self.assertEqual(len(version.routes), 3)
+        self.assertEqual(compiled._host_jit_count, 1)
 
     def test_existing_caches(self):
         x = torch.arange(512, device="cuda", dtype=torch.float32)
@@ -293,7 +298,7 @@ class DispatchCacheTest(unittest.TestCase):
         self.assertEqual(set(cache), kernels)
         self.check_copy(compiled, 512)
         self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 1)
-        self.assertEqual(compiled._host_jit_count, 2)
+        self.assertEqual(compiled._host_jit_count, 1)
 
     def test_side_effects_and_alignment(self):
         compiled = trident.jit(increment_wrapper)

@@ -362,10 +362,17 @@ mlir::LogicalResult TritonDispatchOp::verify() {
   };
   if (functionRoute) {
     for (auto attr : functionRoute.getFields()) {
-      int64_t index = mlir::cast<RouteFieldAttr>(attr).getOperandIndex();
+      auto field = mlir::cast<RouteFieldAttr>(attr);
+      int64_t index = field.getOperandIndex();
       if (static_cast<uint64_t>(index) >= getDispatchOperands().size())
         return emitOpError("function_route operand_index is out of bounds");
       mlir::Type type = getDispatchOperands()[index].getType();
+      if (field.getStrategy().getValue() == "ptr_align16") {
+        if (!mlir::isa<TensorType, abi::TensorType,
+                       mlir::LLVM::LLVMPointerType>(type))
+          return emitOpError("ptr_align16 requires a tensor or LLVM pointer operand");
+        continue;
+      }
       if (!mlir::isa<mlir::IntegerType, abi::IntType, abi::BoolType>(type))
         return emitOpError(
             "function_route requires an integer or TVM FFI int/bool operand");
@@ -408,11 +415,13 @@ mlir::LogicalResult TritonDispatchOp::verify() {
       return emitOpError("each region must contain exactly one block");
     mlir::Block &block = region.front();
     if (functionRoute) {
-      if (block.getNumArguments() != 2 ||
+      if (block.getNumArguments() != functionRoute.getFields().size() + 1 ||
           !block.getArgument(0).getType().isInteger(1) ||
-          !block.getArgument(1).getType().isInteger(64))
-        return emitOpError("function_route fallback must have exactly (i1, "
-                           "i64) block arguments");
+          !llvm::all_of(block.getArguments().drop_front(), [](mlir::Value arg) {
+            return arg.getType().isInteger(64);
+          }))
+        return emitOpError(
+            "function_route fallback requires i1 followed by one i64 per field");
     } else if (block.getNumArguments() != 0)
       return emitOpError("dispatch region blocks must have no arguments");
     auto yield = block.empty() ? DispatchYieldOp{}
@@ -488,6 +497,18 @@ mlir::LogicalResult TensorLiteralOp::verify() {
     return emitOpError(
         "requires an integer, boolean, or floating-point element type");
   }
+  return mlir::success();
+}
+
+mlir::LogicalResult RouteTryCallOp::verify() {
+  if (getWords().empty())
+    return emitOpError("requires at least one route word");
+  return mlir::success();
+}
+
+mlir::LogicalResult RouteInstallOp::verify() {
+  if (getWords().empty())
+    return emitOpError("requires at least one route word");
   return mlir::success();
 }
 

@@ -574,7 +574,8 @@ def TVMFFIAPI_UpcastOp
 }
 
 def TVMFFIAPI_RouteInstallOp : TVMFFIAPI_Op<"route.install"> {
-  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$key, TVMFFIAPI_FunctionValue:$function);
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$hash, TVMFFIAPI_FunctionValue:$function, Variadic<I64>:$words);
+  let hasVerifier = 1;
   let results = (outs I32:$status);
   let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
 }
@@ -583,8 +584,11 @@ def TVMFFIAPI_RouteClearOp : TVMFFIAPI_Op<"route.clear"> {
   let results = (outs I32:$status);
   let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
 }
-def TVMFFIAPI_RouteTryCallOp : TVMFFIAPI_Op<"route.try_call"> {
-  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$key, Variadic<AnyTVMFFIAnyABIType>:$args);
+def TVMFFIAPI_RouteTryCallOp : TVMFFIAPI_Op<"route.try_call", [AttrSizedOperandSegments]> {
+  let summary = "Call a matching launcher and return status (0 hit, 1 miss, -1 error) and payload";
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$hash,
+                       Variadic<I64>:$words, Variadic<AnyTVMFFIAnyABIType>:$args);
   let results = (outs I32:$status, TVMFFIAPI_AnyType:$payload);
-  let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+  let assemblyFormat = "$map `,` $hash `,` `[` $words `]` `(` $args `)` attr-dict `:` functional-type(operands, results)";
 }

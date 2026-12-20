@@ -51,6 +51,37 @@ namespace trident::tvm_ffi::api {
 #define GEN_PASS_DEF_LOWERTVMFFIAPIKERNELLAUNCH
 #include "trident/core/Dialect/TVMFFI/API/Transforms/Passes.h.inc"
 
+// DLTensor::data already includes the view offset for kernel arguments.
+static mlir::Value getTensorData(mlir::OpBuilder &builder, mlir::Location loc,
+                                 mlir::Value input, mlir::Type resultType) {
+  auto objectType = abi::ObjectType::get(builder.getContext());
+  mlir::Value object =
+      mlir::isa<abi::TensorType>(input.getType())
+          ? abi::GetOp::create(builder, loc, objectType, input).getResult()
+          : GetOp::create(builder, loc, objectType, input).getResult();
+  mlir::Value tensor = abi::AsOp::create(
+      builder, loc, dlpack::DLTensorType::get(builder.getContext()), object);
+  return dlpack::TensorDataOp::create(builder, loc, resultType, tensor);
+}
+
+// Mix full words with FNV-1a using wrapping i64 arithmetic. The runtime
+// compares all words for equality even when the hashes match.
+static mlir::Value emitRouteHash(mlir::OpBuilder &builder, mlir::Location loc,
+                                 mlir::ValueRange words) {
+  uint64_t seed = 0xcbf29ce484222325ULL ^ words.size();
+  mlir::Value hash = mlir::arith::ConstantIntOp::create(
+      builder, loc, static_cast<int64_t>(seed), 64);
+  auto prime =
+      mlir::arith::ConstantIntOp::create(builder, loc, 0x100000001b3LL, 64);
+  for (auto word : words) {
+    hash = mlir::arith::XOrIOp::create(builder, loc, hash, word);
+    hash = mlir::arith::MulIOp::create(builder, loc, hash, prime);
+  }
+  auto shift = mlir::arith::ConstantIntOp::create(builder, loc, 32, 64);
+  auto high = mlir::arith::ShRUIOp::create(builder, loc, hash, shift);
+  return mlir::arith::XOrIOp::create(builder, loc, hash, high);
+}
+
 /// Preserve dispatch ordering: a selected case yields its result (including
 /// failure) directly; only a false dispatch predicate enters the next case.
 class LowerTVMFFIAPITritonDispatchOp final
@@ -103,8 +134,11 @@ public:
       for (bool install : {true, false}) {
         std::string name = (install ? "install_" : "clear_") + siteName;
         llvm::SmallVector<mlir::Type> inputs;
-        if (install)
-          inputs = {abi::IntType::get(getContext()), FunctionType::get(getContext())};
+        if (install) {
+          inputs.assign(route.getFields().size(),
+                        abi::IntType::get(getContext()));
+          inputs.push_back(FunctionType::get(getContext()));
+        }
         auto expectedType = rewriter.getFunctionType(
             inputs, {abi::NoneType::get(getContext())});
         if (auto existing = module.lookupSymbol(name)) {
@@ -112,24 +146,28 @@ public:
           if (!function || function.getFunctionType() != expectedType ||
               function->getAttrOfType<mlir::StringAttr>(
                   "trident.function_route.site") != route.getSite())
-            return op.emitOpError("function route cold entry symbol collision: ")
+            return op.emitOpError(
+                       "function route cold entry symbol collision: ")
                    << name;
           continue;
         }
         mlir::OpBuilder::InsertionGuard guard(rewriter);
         rewriter.setInsertionPointToEnd(module.getBody());
-        auto function = FuncOp::create(
-            rewriter, loc, name,
-            expectedType);
+        auto function = FuncOp::create(rewriter, loc, name, expectedType);
         function->setAttr("trident.function_route.site", route.getSite());
         rewriter.setInsertionPointToStart(function.addEntryBlock(rewriter));
         auto ref = abi::FunctionRouteGetOp::create(
-            rewriter, loc, abi::RouteMapRefType::get(getContext()), route.getSite());
+            rewriter, loc, abi::RouteMapRefType::get(getContext()),
+            route.getSite());
         mlir::Value status;
         if (install) {
-          auto key = abi::GetOp::create(rewriter, loc, function.getArgument(0));
-          status = RouteInstallOp::create(rewriter, loc, rewriter.getI32Type(),
-                                         ref, key, function.getArgument(1));
+          llvm::SmallVector<mlir::Value> words;
+          for (auto arg : function.getArguments().drop_back())
+            words.push_back(abi::GetOp::create(rewriter, loc, arg));
+          auto hash = emitRouteHash(rewriter, loc, words);
+          status = RouteInstallOp::create(
+              rewriter, loc, rewriter.getI32Type(), ref, hash,
+              function.getArguments().back(), words);
         } else {
           status = RouteClearOp::create(rewriter, loc, rewriter.getI32Type(), ref);
         }
@@ -151,10 +189,13 @@ public:
           rewriter, loc, op->getResultTypes(), rewriter.getUnitAttr());
       auto *entry = rewriter.createBlock(&execute.getRegion());
       auto *lookup = rewriter.createBlock(&execute.getRegion());
+      auto *classify = rewriter.createBlock(&execute.getRegion());
       auto *hit = rewriter.createBlock(&execute.getRegion());
       auto *error = rewriter.createBlock(&execute.getRegion());
-      auto *fallback = rewriter.createBlock(&execute.getRegion(), {},
-          {rewriter.getI1Type(), i64}, {loc, loc});
+      auto fallbackTypes = op.getRegions().front().getArgumentTypes();
+      auto *fallback = rewriter.createBlock(
+          &execute.getRegion(), {}, fallbackTypes,
+          llvm::SmallVector<mlir::Location>(fallbackTypes.size(), loc));
       rewriter.setInsertionPointToStart(entry);
       auto constant = [&](int64_t value) -> mlir::Value {
         return mlir::arith::ConstantIntOp::create(rewriter, loc, value, 64);
@@ -175,6 +216,10 @@ public:
       for (auto attr : route.getFields()) {
         auto field = mlir::cast<RouteFieldAttr>(attr);
         mlir::Value m = op.getDispatchOperands()[field.getOperandIndex()];
+        if (field.getStrategy().getValue() == "ptr_align16") {
+          fieldValues.push_back(m);
+          continue;
+        }
         if (mlir::isa<abi::IntType, abi::BoolType>(m.getType()))
           m = abi::GetOp::create(rewriter, loc, m);
         auto width = mlir::cast<mlir::IntegerType>(m.getType()).getWidth();
@@ -192,14 +237,27 @@ public:
             mlir::arith::AndIOp::create(rewriter, loc, encodable, bounds);
       }
       auto noLearn = mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 1);
-      auto invalidKey = constant(0);
+      llvm::SmallVector<mlir::Value> invalidArgs{noLearn};
+      invalidArgs.append(fieldValues.size(), constant(0));
       mlir::cf::CondBranchOp::create(rewriter, loc, encodable, lookup,
-                                     mlir::ValueRange{}, fallback,
-                                     mlir::ValueRange{noLearn, invalidKey});
+                                     mlir::ValueRange{}, fallback, invalidArgs);
       rewriter.setInsertionPointToStart(lookup);
-      mlir::Value index = constant(0);
+      llvm::SmallVector<mlir::Value> words;
       for (auto [attr, m] : llvm::zip(route.getFields(), fieldValues)) {
         auto field = mlir::cast<RouteFieldAttr>(attr);
+        if (field.getStrategy().getValue() == "ptr_align16") {
+          mlir::Value data = m;
+          if (!mlir::isa<mlir::LLVM::LLVMPointerType>(m.getType()))
+            data = getTensorData(rewriter, loc, m,
+                                 mlir::LLVM::LLVMPointerType::get(getContext()));
+          auto addr = mlir::LLVM::PtrToIntOp::create(rewriter, loc, i64, data);
+          auto low =
+              mlir::arith::AndIOp::create(rewriter, loc, addr, constant(15));
+          auto aligned = compare(low, mlir::arith::CmpIPredicate::eq, 0);
+          words.push_back(
+              mlir::arith::ExtUIOp::create(rewriter, loc, i64, aligned));
+          continue;
+        }
         mlir::Value row;
         if (field.getStrategy().getValue() == "jit_only") {
           auto low =
@@ -259,11 +317,9 @@ public:
               mlir::arith::ShLIOp::create(rewriter, loc, row, constant(1));
           code = mlir::arith::OrIOp::create(rewriter, loc, shifted, col);
         }
-        if (field.getBitOffset() > 0)
-          code = mlir::arith::ShLIOp::create(rewriter, loc, code,
-                                             constant(field.getBitOffset()));
-        index = mlir::arith::OrIOp::create(rewriter, loc, index, code);
+        words.push_back(code);
       }
+      auto hash = emitRouteHash(rewriter, loc, words);
       auto ref = abi::FunctionRouteGetOp::create(
           rewriter, loc, abi::RouteMapRefType::get(getContext()),
           route.getSite());
@@ -273,19 +329,19 @@ public:
       auto call = RouteTryCallOp::create(
           rewriter, loc,
           mlir::TypeRange{rewriter.getI32Type(), AnyType::get(getContext())},
-          ref, index, arguments);
+          ref, hash, words, arguments);
       auto missStatus = mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 32);
       auto miss = mlir::arith::CmpIOp::create(rewriter, loc,
-          mlir::arith::CmpIPredicate::eq, call.getResult(0), missStatus);
+          mlir::arith::CmpIPredicate::eq, call.getStatus(), missStatus);
       auto learn = mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 1);
-      auto *classify = rewriter.createBlock(&execute.getRegion());
-      rewriter.setInsertionPointToEnd(lookup);
-      mlir::cf::CondBranchOp::create(rewriter, loc, miss, fallback,
-          mlir::ValueRange{learn, index}, classify, mlir::ValueRange{});
+      llvm::SmallVector<mlir::Value> missArgs{learn};
+      llvm::append_range(missArgs, words);
+      mlir::cf::CondBranchOp::create(rewriter, loc, miss, fallback, missArgs,
+                                     classify, mlir::ValueRange{});
       rewriter.setInsertionPointToStart(classify);
       auto hitStatus = mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 32);
       auto success = mlir::arith::CmpIOp::create(rewriter, loc,
-          mlir::arith::CmpIPredicate::eq, call.getResult(0), hitStatus);
+          mlir::arith::CmpIPredicate::eq, call.getStatus(), hitStatus);
       mlir::cf::CondBranchOp::create(rewriter, loc, success, hit, error);
       rewriter.setInsertionPointToStart(hit);
       auto none = abi::ConstantNoneOp::create(rewriter, loc);
@@ -293,7 +349,7 @@ public:
           op.getResult().getType(), none);
       mlir::scf::YieldOp::create(rewriter, loc, pure.getResult());
       rewriter.setInsertionPointToStart(error);
-      mlir::Value payload = call.getResult(1);
+      mlir::Value payload = call.getPayload();
       auto isExc = IsaOp::create(rewriter, loc, payload,
                                  ExceptionType::get(getContext()));
       auto errBranch = mlir::scf::IfOp::create(
@@ -454,18 +510,7 @@ public:
         if (!mlir::isa<mlir::LLVM::LLVMPointerType>(resultType)) {
           return {};
         }
-        mlir::Type const objectType =
-            tvm_ffi::abi::ObjectType::get(builder.getContext());
-        mlir::Value const object =
-            mlir::isa<tvm_ffi::abi::TensorType>(input.getType())
-                ? tvm_ffi::abi::GetOp::create(builder, loc, objectType, input)
-                      .getResult()
-                : tvm_ffi::api::GetOp::create(builder, loc, objectType, input)
-                      .getResult();
-        mlir::Value const tensor = tvm_ffi::abi::AsOp::create(
-            builder, loc, dlpack::DLTensorType::get(builder.getContext()),
-            object);
-        return dlpack::TensorDataOp::create(builder, loc, resultType, tensor);
+        return getTensorData(builder, loc, input, resultType);
       }
       if (mlir::isa<tvm_ffi::TVMFFINumericType>(input.getType())) {
         input = tvm_ffi::abi::GetOp::create(builder, loc, input);

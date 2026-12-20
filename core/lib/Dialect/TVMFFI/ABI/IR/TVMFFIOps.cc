@@ -395,4 +395,16 @@ mlir::LogicalResult ToOp::verify() {
          << nativeType << " to " << resultType;
 }
 
+mlir::LogicalResult RouteTryCallOp::verify() {
+  if (getWords().empty())
+    return emitOpError("requires at least one route word");
+  return mlir::success();
+}
+
+mlir::LogicalResult RouteInstallOp::verify() {
+  if (getWords().empty())
+    return emitOpError("requires at least one route word");
+  return mlir::success();
+}
+
 } // namespace trident::tvm_ffi::abi
