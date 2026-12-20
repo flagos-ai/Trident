@@ -199,12 +199,13 @@ public:
                   mlir::ConversionPatternRewriter &rewriter) const override {
     auto callee = utils::getOrCreateCAPI<int32_t (*)(
         void *, int64_t, const int64_t *, int32_t, const TVMFFIAny *, int32_t,
-        TVMFFIAny *)>(
-        op->getParentOfType<mlir::ModuleOp>(), "trident_route_try_call_v2");
+        TVMFFIAny *)>(op->getParentOfType<mlir::ModuleOp>(),
+                      "trident_route_try_call_v2");
     if (mlir::failed(callee))
       return mlir::failure();
     auto loc = op.getLoc();
-    auto [words, wordCount] = storeRouteWords(rewriter, loc, adaptor.getWords());
+    auto [words, wordCount] =
+        storeRouteWords(rewriter, loc, adaptor.getWords());
     auto ptrTy = mlir::LLVM::LLVMPointerType::get(rewriter.getContext());
     auto anyTy = tvm_ffi::TVMFFICABIType::getLLVMType(rewriter.getContext());
     auto count = mlir::LLVM::ConstantOp::create(
@@ -1203,8 +1204,8 @@ void populateTVMFFIABIToLLVMConversionPatterns(
            ConvertConstantRawStrOp, ConvertEqOp, ConvertExceptionOp,
            ConvertFunctionCallOp, ConvertFunctionGetGlobalOp, ConvertGetOp,
            ConvertIsaOp, ConvertPackGetOp, ConvertPackSizeOp,
-           ConvertFunctionRouteGetOp, ConvertRouteClearOp, ConvertRouteInstallOp,
-           ConvertRouteTryCallOp,
+           ConvertFunctionRouteGetOp, ConvertRouteClearOp,
+           ConvertRouteInstallOp, ConvertRouteTryCallOp,
            ConvertRefOp<tvm_ffi::abi::ObjectDecRefOp,
                         &conversion::utils::getOrCreateTVMFFIObjectDecRef>,
            ConvertRefOp<tvm_ffi::abi::ObjectIncRefOp,

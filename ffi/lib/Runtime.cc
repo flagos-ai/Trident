@@ -88,7 +88,8 @@ struct RouteEntry {
   }
 
   bool matches(const int64_t *words, int32_t length) const noexcept {
-    const auto *saved = count <= kInlineWords ? inline_words : heap_words.data();
+    const auto *saved =
+        count <= kInlineWords ? inline_words : heap_words.data();
     return count == length &&
            std::memcmp(saved, words, count * sizeof(*words)) == 0;
   }
@@ -216,8 +217,7 @@ trident_route_try_call_v2(void *raw, int64_t hash, const int64_t *words,
     *out = {};
     out->type_index = kTVMFFINone;
   }
-  if (!raw || !out || !words || count <= 0 || nargs < 0 ||
-      (nargs > 0 && !args))
+  if (!raw || !out || !words || count <= 0 || nargs < 0 || (nargs > 0 && !args))
     return routeError("RuntimeError",
                       "invalid arguments to trident_route_try_call_v2");
   try {

@@ -492,8 +492,8 @@ RouteFieldAttr::verify(llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
         return emitError() << kind << " strategy requires min_value >= "
                            << (kind == "log" ? 1 : 0);
     } else {
-      return emitError()
-             << "strategy must be align32, log, exact, jit_only, or ptr_align16";
+      return emitError() << "strategy must be align32, log, exact, jit_only, "
+                            "or ptr_align16";
     }
   }
   return mlir::success();
