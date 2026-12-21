@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 import gc
 import inspect
 import operator
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Final
 
@@ -48,6 +50,25 @@ from .importer import TridentFxImporter
 if TYPE_CHECKING:
     from torch.export.dynamic_shapes import _DimHint
 
+_compilation_state = threading.local()
+
+
+def _compilation_depth() -> int:
+    return int(getattr(_compilation_state, "depth", 0))
+
+
+@contextlib.contextmanager
+def _compiling() -> Iterator[None]:
+    _compilation_state.depth = _compilation_depth() + 1
+    try:
+        yield
+    finally:
+        depth = _compilation_depth() - 1
+        if depth:
+            _compilation_state.depth = depth
+        else:
+            delattr(_compilation_state, "depth")
+
 
 def _map_containers(value: Any, convert: Callable[[Any], Any]) -> Any:
     """Convert leaves while preserving Python containers and unpacking FFI Arrays."""
@@ -74,6 +95,8 @@ class TridentGraphModule:
     """
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if _compilation_depth():
+            return self.fn(*args, **kwargs)
         result = self.executor(*args, **kwargs)
         if isinstance(result, Exception):
             kind = result.get_kind()
@@ -101,6 +124,12 @@ class TridentGraphModule:
 
     def compile(self, *args: Any, **kwargs: Any) -> Any:
         """Export and import one specialization, then rebuild its dispatcher."""
+        if _compilation_depth():
+            return self.fn(*args, **kwargs)
+        with _compiling():
+            return self._compile_specialization(*args, **kwargs)
+
+    def _compile_specialization(self, *args: Any, **kwargs: Any) -> Any:
         index = len(self._sub_modules)
 
         bound: inspect.BoundArguments = self._signature.bind(*args, **kwargs)

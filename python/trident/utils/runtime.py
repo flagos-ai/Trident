@@ -1,6 +1,8 @@
 # Part of the Trident project, under the MIT License.
 # SPDX-License-Identifier: MIT
 
+from __future__ import annotations
+
 import importlib.metadata as im
 
 import torch
@@ -10,6 +12,18 @@ try:
     from triton._flagtree_backend import FLAGTREE_BACKEND
 except ImportError:
     FLAGTREE_BACKEND = ""
+
+
+def dlpack_device_type_for_guard(device: torch.device) -> int:
+    """Map a PyTorch device tag from Dynamo guards to runtime DLPack device_type.
+
+    FlagTree HCU uses HIP tensors exposed as ``torch.device('cuda')`` in user
+    code and Dynamo, while TVM FFI preserves them as ``rocm`` in DLPack.
+    """
+    device_type = device.type
+    if FLAGTREE_BACKEND == "hcu" and device_type == "cuda":
+        device_type = "rocm"
+    return tvm_ffi.device(device_type).dlpack_device_type()
 
 
 def find_runtime_libraries() -> list[str]:

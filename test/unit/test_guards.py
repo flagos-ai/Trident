@@ -8,7 +8,9 @@ from __future__ import annotations
 import ast
 import unittest
 from dataclasses import dataclass
+from unittest import mock
 
+import torch
 from torch._guards import GuardSource
 from trident.core import ir
 from trident.core.dialects import func, tvm_ffi
@@ -700,6 +702,25 @@ class GuardParsingTest(unittest.TestCase):
         self.assertTrue(grad.expected)
         self.assertEqual(rank.expected, 4)
         self.assertEqual(attribute.attribute, "_dynamo_static_indices")
+
+
+class HcuDeviceGuardTest(unittest.TestCase):
+    def test_dlpack_device_type_for_guard_maps_cuda_to_rocm_on_hcu(self) -> None:
+        import tvm_ffi
+
+        from trident.utils import runtime as runtime_utils
+
+        device = torch.device("cuda", 0)
+        with mock.patch.object(runtime_utils, "FLAGTREE_BACKEND", "hcu"):
+            self.assertEqual(
+                runtime_utils.dlpack_device_type_for_guard(device),
+                tvm_ffi.device("rocm").dlpack_device_type(),
+            )
+        with mock.patch.object(runtime_utils, "FLAGTREE_BACKEND", ""):
+            self.assertEqual(
+                runtime_utils.dlpack_device_type_for_guard(device),
+                tvm_ffi.device("cuda").dlpack_device_type(),
+            )
 
 
 if __name__ == "__main__":
