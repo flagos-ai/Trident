@@ -39,6 +39,14 @@ from trident.core.dialects.transform import interpreter as transform_interpreter
 from trident.core.execution_engine import ExecutionEngine
 from trident.ffi import Exception
 from trident.utils.runtime import find_runtime_libraries, torch_device_for_abi
+from trident.utils.trace import (
+    CompileTimer,
+    dump_fx_graph,
+    dump_fx_graph_module,
+    dump_mlir,
+    emit,
+    trace_enabled,
+)
 from trident.utils.types import array_type, value_type
 
 from . import pytree as _pytree  # noqa: F401 - Register scalar nodes before export.
@@ -96,13 +104,41 @@ class TridentGraphModule:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if _compilation_depth():
+            if trace_enabled():
+                emit(
+                    "execute_eager_nested_compile",
+                    op=self.fn.__name__,
+                    reason="reentrant_compile",
+                )
             return self.fn(*args, **kwargs)
+        trace = trace_enabled()
+        if trace:
+            emit(
+                "execute_begin",
+                op=self.fn.__name__,
+                sub_modules=len(self._sub_modules),
+                executor="compile" if self.executor is self.compile else "jit",
+            )
         result = self.executor(*args, **kwargs)
         if isinstance(result, Exception):
             kind = result.get_kind()
             if kind == "GuardMiss":
+                if trace:
+                    emit(
+                        "execute_guard_miss",
+                        op=self.fn.__name__,
+                        sub_modules=len(self._sub_modules),
+                    )
                 return self.compile(*args, **kwargs)
+            if trace:
+                emit("execute_failed", op=self.fn.__name__, kind=kind)
             raise RuntimeError(f"Compiled execution failed: {kind}")
+        if trace:
+            emit(
+                "execute_ok",
+                op=self.fn.__name__,
+                sub_modules=len(self._sub_modules),
+            )
         return result
 
     def __init__(
@@ -131,14 +167,30 @@ class TridentGraphModule:
 
     def _compile_specialization(self, *args: Any, **kwargs: Any) -> Any:
         index = len(self._sub_modules)
+        op = self.fn.__name__
+        trace = trace_enabled()
+        if trace:
+            emit(
+                "compile_begin",
+                op=op,
+                spec_index=index,
+                dynamic=self.dynamic,
+            )
 
         bound: inspect.BoundArguments = self._signature.bind(*args, **kwargs)
         bound.apply_defaults()
-        exported_gm, gs = torch._dynamo.export(
-            self.fn,
-            aten_graph=True,
-            assume_static_by_default=not self.dynamic,
-        )(*args, **kwargs)
+        with CompileTimer(op, "dynamo_export", spec_index=index):
+            exported_gm, gs = torch._dynamo.export(
+                self.fn,
+                aten_graph=True,
+                assume_static_by_default=not self.dynamic,
+            )(*args, **kwargs)
+        if hasattr(exported_gm, "graph"):
+            dump_fx_graph_module(
+                op,
+                exported_gm.graph,
+                tag=f"spec_{index}_dynamo_aten",
+            )
         fake_args, fake_kwargs, fake_mode = _extract_fake_inputs(
             exported_gm, args, kwargs
         )
@@ -206,16 +258,19 @@ class TridentGraphModule:
                     dimension = dimension + operator.index(round(offset))
                 shape[dimension_index] = dimension
             dynamic_shapes[value] = shape
-        exported_program: torch.export.ExportedProgram = torch.export.export(
-            copy.deepcopy(exported_gm),
-            args,
-            kwargs,
-            dynamic_shapes=dynamic_shapes,
-            strict=False,
-        )
-        warmup_result = torch.fx.Interpreter(exported_program.module()).run(
-            *pytree.tree_leaves(exported_program.example_inputs)
-        )
+        with CompileTimer(op, "torch_export", spec_index=index):
+            exported_program: torch.export.ExportedProgram = torch.export.export(
+                copy.deepcopy(exported_gm),
+                args,
+                kwargs,
+                dynamic_shapes=dynamic_shapes,
+                strict=False,
+            )
+        dump_fx_graph(op, exported_program, tag=f"spec_{index}_exported")
+        with CompileTimer(op, "fx_warmup", spec_index=index):
+            warmup_result = torch.fx.Interpreter(exported_program.module()).run(
+                *pytree.tree_leaves(exported_program.example_inputs)
+            )
 
         self._output_spec: pytree.TreeSpec = pytree.tree_structure(warmup_result)
 
@@ -290,16 +345,39 @@ class TridentGraphModule:
                 name: input_types[name] if name in input_types else value_type(value)
                 for name, value in bound.arguments.items()
             }
-        importer.import_program(
-            exported_program,
-            func_name=main_func_name,
-            input_types=input_types,
-            input_paths=input_paths,
+        with CompileTimer(op, "fx_import", spec_index=index):
+            importer.import_program(
+                exported_program,
+                func_name=main_func_name,
+                input_types=input_types,
+                input_paths=input_paths,
+            )
+        dump_mlir(
+            op,
+            importer.module,
+            relative=f"mlir/spec_{index}_imported.mlir",
         )
         torch._dynamo.reset()
-        self._dispatcher.add(parse_guards(gs), input_types, main_func_name)
+        guard_tree = parse_guards(gs)
+        self._dispatcher.add(guard_tree, input_types, main_func_name)
+        if trace:
+            emit(
+                "guards_bound",
+                op=op,
+                spec_index=index,
+                main_func=main_func_name,
+                input_types=sorted(input_types),
+            )
         self._sub_modules.append(importer.module)
-        self.executor = self.stub_compile()
+        with CompileTimer(op, "stub_compile", spec_index=index):
+            self.executor = self.stub_compile()
+        if trace:
+            emit(
+                "compile_end",
+                op=op,
+                spec_index=index,
+                sub_modules=len(self._sub_modules),
+            )
         gc.collect()
         return warmup_result
 
@@ -338,12 +416,23 @@ class TridentGraphModule:
                 )
 
         self._build_dispatcher(combined)
+        op = self.fn.__name__
+        dump_mlir(
+            op,
+            combined,
+            relative="mlir/combined_pre_lower.mlir",
+        )
 
         # Lower all functions, including the dispatcher, together.
-        with self.ctx:
+        with self.ctx, CompileTimer(op, "mlir_lower", sub_modules=len(self._sub_modules)):
             passmanager.PassManager.parse(
                 "builtin.module(trident-lowering-pipeline)",
             ).run(combined.operation)
+        dump_mlir(
+            op,
+            combined,
+            relative="mlir/combined_post_lower.mlir",
+        )
 
         # Keep the execution engine alive through the FFI callable.
         engine: ExecutionEngine = ExecutionEngine(
