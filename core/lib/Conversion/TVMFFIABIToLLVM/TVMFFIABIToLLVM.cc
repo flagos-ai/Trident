@@ -125,19 +125,22 @@ public:
   }
 };
 
-class ConvertRouteClearOp final
-    : public mlir::OpConversionPattern<tvm_ffi::abi::RouteClearOp> {
+template <typename Op>
+class ConvertUnaryRouteOp final : public mlir::OpConversionPattern<Op> {
 public:
-  using OpConversionPattern::OpConversionPattern;
+  using mlir::OpConversionPattern<Op>::OpConversionPattern;
   mlir::LogicalResult
-  matchAndRewrite(tvm_ffi::abi::RouteClearOp op, OpAdaptor adaptor,
+  matchAndRewrite(Op op, typename Op::Adaptor adaptor,
                   mlir::ConversionPatternRewriter &rewriter) const override {
-    auto callee = utils::getOrCreateCAPI<int32_t (*)(void *)>(
-        op->getParentOfType<mlir::ModuleOp>(), "trident_route_clear");
+    constexpr bool clear = std::is_same_v<Op, tvm_ffi::abi::RouteClearOp>;
+    using Result = std::conditional_t<clear, int32_t, void>;
+    auto callee = utils::getOrCreateCAPI<Result (*)(void *)>(
+        op->template getParentOfType<mlir::ModuleOp>(),
+        clear ? "trident_route_clear" : "trident_route_release_v3");
     if (mlir::failed(callee))
       return mlir::failure();
-    rewriter.replaceOpWithNewOp<mlir::LLVM::CallOp>(
-        op, *callee, mlir::ValueRange{adaptor.getMap()});
+    rewriter.replaceOpWithNewOp<mlir::LLVM::CallOp>(op, *callee,
+                                                    adaptor.getOperands());
     return mlir::success();
   }
 };
@@ -158,37 +161,6 @@ storeRouteWords(mlir::OpBuilder &builder, mlir::Location loc,
   }
   return {data, count};
 }
-
-class ConvertRouteInstallOp final
-    : public mlir::OpConversionPattern<tvm_ffi::abi::RouteInstallOp> {
-public:
-  using OpConversionPattern::OpConversionPattern;
-  mlir::LogicalResult
-  matchAndRewrite(tvm_ffi::abi::RouteInstallOp op, OpAdaptor adaptor,
-                  mlir::ConversionPatternRewriter &rewriter) const override {
-    auto callee = utils::getOrCreateCAPI<int32_t (*)(
-        void *, int64_t, const int64_t *, int32_t, const TVMFFIAny *)>(
-        op->getParentOfType<mlir::ModuleOp>(), "trident_route_install_v2");
-    if (mlir::failed(callee))
-      return mlir::failure();
-    auto loc = op.getLoc();
-    auto [words, count] = storeRouteWords(rewriter, loc, adaptor.getWords());
-    auto ptrTy = mlir::LLVM::LLVMPointerType::get(rewriter.getContext());
-    auto anyTy = tvm_ffi::TVMFFICABIType::getLLVMType(rewriter.getContext());
-    auto one =
-        mlir::LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(), 1);
-    auto slot = mlir::LLVM::AllocaOp::create(rewriter, loc, ptrTy, anyTy, one);
-    auto payload = mlir::LLVM::PtrToIntOp::create(
-        rewriter, loc, rewriter.getI64Type(), adaptor.getFunction());
-    auto boxed = createConstantABI(rewriter, loc, kTVMFFIFunction, payload);
-    mlir::LLVM::StoreOp::create(rewriter, loc, boxed, slot);
-    rewriter.replaceOpWithNewOp<mlir::LLVM::CallOp>(
-        op, *callee,
-        mlir::ValueRange{adaptor.getMap(), adaptor.getHash(), words, count,
-                         slot});
-    return mlir::success();
-  }
-};
 
 // Both v3 calls have a stack-only payload. The lookup returns scalars and
 // a retained entry, never a pointer into the LaunchView itself.
@@ -239,23 +211,6 @@ public:
   }
 };
 
-class ConvertRouteReleaseOp final
-    : public mlir::OpConversionPattern<tvm_ffi::abi::RouteReleaseOp> {
-public:
-  using OpConversionPattern::OpConversionPattern;
-  mlir::LogicalResult
-  matchAndRewrite(tvm_ffi::abi::RouteReleaseOp op, OpAdaptor a,
-                  mlir::ConversionPatternRewriter &b) const override {
-    auto callee = utils::getOrCreateCAPI<void (*)(void *)>(
-        op->getParentOfType<mlir::ModuleOp>(), "trident_route_release_v3");
-    if (mlir::failed(callee))
-      return mlir::failure();
-    b.replaceOpWithNewOp<mlir::LLVM::CallOp>(op, *callee,
-                                             mlir::ValueRange{a.getLease()});
-    return mlir::success();
-  }
-};
-
 template <typename Op>
 class ConvertDynamicLaunchOp final : public mlir::OpConversionPattern<Op> {
 public:
@@ -292,18 +247,27 @@ public:
     Value stack = LLVM::StackSaveOp::create(b, loc, ptr);
     Block *entry = b.getInsertionBlock();
     Block *done = b.splitBlock(entry, op->getIterator());
-    auto block = [&]() {
-      return b.createBlock(done->getParent(), done->getIterator());
-    };
-    Block *pack = block(), *normal = block(), *cluster = block(),
-          *cleanup = block();
+    Block *pack = b.createBlock(done);
+    Block *normal = b.createBlock(done);
+    Block *cluster = b.createBlock(done);
+    Block *cleanup = b.createBlock(done);
     b.setInsertionPointToEnd(entry);
     Value ok = LLVM::ConstantOp::create(b, loc, i32, 0);
-    SmallVector<Value> successArgs;
-    if (op->getNumResults()) {
+    const bool hasStatus = indexed || op->getNumResults();
+    if (hasStatus)
       cleanup->addArgument(i32, loc);
-      successArgs.push_back(ok);
-    }
+    auto cleanupArgs = [&](const Value &status) {
+      return hasStatus ? ValueRange(status) : ValueRange{};
+    };
+    auto beforeLaunch = [&]() {
+      OpBuilder::InsertionGuard guard(b);
+      return b.createBlock(normal);
+    };
+    auto continueIf = [&](Value condition, Block *next, Value status) {
+      LLVM::CondBrOp::create(b, loc, condition, next, ValueRange{}, cleanup,
+                             cleanupArgs(status));
+      b.setInsertionPointToEnd(next);
+    };
     Value gx = a.getGridSizeX(), gy = a.getGridSizeY(), gz = a.getGridSizeZ();
     Value cx = a.getClusterSizeX(), cy = a.getClusterSizeY(),
           cz = a.getClusterSizeZ();
@@ -312,32 +276,20 @@ public:
     };
     Value active = LLVM::AndOp::create(b, loc, positive(gx), positive(gy));
     active = LLVM::AndOp::create(b, loc, active, positive(gz));
-    LLVM::CondBrOp::create(b, loc, active, pack, ValueRange{}, cleanup,
-                           successArgs);
-    b.setInsertionPointToEnd(pack);
+    continueIf(active, pack, ok);
     Value deviceSlot = LLVM::AllocaOp::create(b, loc, ptr, i32, one);
     Value deviceStatus =
         LLVM::CallOp::create(b, loc, *getDevice, ValueRange{deviceSlot})
             .getResult();
     Value ready =
         LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq, deviceStatus, ok);
-    Block *validate = b.createBlock(normal);
-    b.setInsertionPointToEnd(pack);
-    LLVM::CondBrOp::create(b, loc, ready, validate, ValueRange{}, cleanup,
-                           op->getNumResults() ? ValueRange{deviceStatus}
-                                               : ValueRange{});
-    b.setInsertionPointToEnd(validate);
+    continueIf(ready, beforeLaunch(), deviceStatus);
     Value device = LLVM::LoadOp::create(b, loc, i32, deviceSlot);
     Value current = LLVM::SExtOp::create(b, loc, i64, device);
     Value matches = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq,
                                          current, a.getExpectedDevice());
     Value mismatch = LLVM::ConstantOp::create(b, loc, i32, -1);
-    Block *prepare = b.createBlock(normal);
-    b.setInsertionPointToEnd(validate);
-    LLVM::CondBrOp::create(b, loc, matches, prepare, ValueRange{}, cleanup,
-                           op->getNumResults() ? ValueRange{mismatch}
-                                               : ValueRange{});
-    b.setInsertionPointToEnd(prepare);
+    continueIf(matches, beforeLaunch(), mismatch);
     LLVM::CallOp::create(b, loc, *setDevice, ValueRange{device});
     Value cuda = LLVM::ConstantOp::create(b, loc, i32, kDLCUDA);
     Value stream =
@@ -376,16 +328,13 @@ public:
               .getResult();
       Value valid =
           LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq, status, ok);
-      Block *init = b.createBlock(normal);
-      Block *loop = b.createBlock(normal);
+      Block *init = beforeLaunch();
+      Block *loop = beforeLaunch();
       Value index = loop->addArgument(i64, loc);
-      Block *check = b.createBlock(normal);
-      Block *copy = b.createBlock(normal);
-      Block *tail = b.createBlock(normal);
-      b.setInsertionPointToEnd(prepare);
-      LLVM::CondBrOp::create(b, loc, valid, init, ValueRange{}, cleanup,
-                             ValueRange{status});
-      b.setInsertionPointToEnd(init);
+      Block *check = beforeLaunch();
+      Block *copy = beforeLaunch();
+      Block *tail = beforeLaunch();
+      continueIf(valid, init, status);
       Value slots = LLVM::LoadOp::create(b, loc, ptr, slotsOut);
       Value size = LLVM::LoadOp::create(b, loc, i32, sizeOut);
       n = LLVM::ZExtOp::create(b, loc, i64, size);
@@ -404,9 +353,7 @@ public:
       Value inRange = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::ult,
                                            offset, capacity);
       Value invalid = LLVM::ConstantOp::create(b, loc, i32, -1);
-      LLVM::CondBrOp::create(b, loc, inRange, copy, ValueRange{}, cleanup,
-                             ValueRange{invalid});
-      b.setInsertionPointToEnd(copy);
+      continueIf(inRange, copy, invalid);
       Value address =
           LLVM::LoadOp::create(b, loc, ptr, element(base, offset, ptr));
       LLVM::StoreOp::create(b, loc, address, element(args, index, ptr));
@@ -426,7 +373,7 @@ public:
                        a.getDynamicSharedMemorySize(), stream, args, null,
                        count});
       LLVM::CallOp::create(b, loc, callee, operands);
-      LLVM::BrOp::create(b, loc, successArgs, cleanup);
+      LLVM::BrOp::create(b, loc, cleanupArgs(ok), cleanup);
     };
     b.setInsertionPointToEnd(normal);
     emit(*launch, {a.getFunction(), gx, gy, gz});
@@ -440,60 +387,6 @@ public:
     LLVM::BrOp::create(b, loc, done);
     b.replaceOp(op, cleanup->getArguments());
     return success();
-  }
-};
-
-class ConvertRouteTryCallOp final
-    : public mlir::OpConversionPattern<tvm_ffi::abi::RouteTryCallOp> {
-public:
-  using OpConversionPattern::OpConversionPattern;
-  mlir::LogicalResult
-  matchAndRewrite(tvm_ffi::abi::RouteTryCallOp op, OpAdaptor adaptor,
-                  mlir::ConversionPatternRewriter &rewriter) const override {
-    auto callee = utils::getOrCreateCAPI<int32_t (*)(
-        void *, int64_t, const int64_t *, int32_t, const TVMFFIAny *, int32_t,
-        TVMFFIAny *)>(op->getParentOfType<mlir::ModuleOp>(),
-                      "trident_route_try_call_v2");
-    if (mlir::failed(callee))
-      return mlir::failure();
-    auto loc = op.getLoc();
-    auto [words, wordCount] =
-        storeRouteWords(rewriter, loc, adaptor.getWords());
-    auto ptrTy = mlir::LLVM::LLVMPointerType::get(rewriter.getContext());
-    auto anyTy = tvm_ffi::TVMFFICABIType::getLLVMType(rewriter.getContext());
-    auto count = mlir::LLVM::ConstantOp::create(
-        rewriter, loc, rewriter.getI64Type(), adaptor.getArgs().size());
-    mlir::Value slots = mlir::LLVM::ZeroOp::create(rewriter, loc, ptrTy);
-    if (!adaptor.getArgs().empty()) {
-      slots = mlir::LLVM::AllocaOp::create(rewriter, loc, ptrTy, anyTy, count);
-      for (auto [index, argument] : llvm::enumerate(adaptor.getArgs())) {
-        mlir::Value boxed = argument;
-        if (mlir::isa<tvm_ffi::abi::FunctionType>(
-                op.getArgs()[index].getType())) {
-          auto payload = mlir::LLVM::PtrToIntOp::create(
-              rewriter, loc, rewriter.getI64Type(), argument);
-          boxed = createConstantABI(rewriter, loc, kTVMFFIFunction, payload);
-        }
-        auto slot = mlir::LLVM::GEPOp::create(
-            rewriter, loc, ptrTy, anyTy, slots,
-            llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(index)});
-        mlir::LLVM::StoreOp::create(rewriter, loc, boxed, slot);
-      }
-    }
-    auto one =
-        mlir::LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(), 1);
-    auto out = mlir::LLVM::AllocaOp::create(rewriter, loc, ptrTy, anyTy, one);
-    mlir::LLVM::StoreOp::create(
-        rewriter, loc, mlir::LLVM::ZeroOp::create(rewriter, loc, anyTy), out);
-    auto nargs = mlir::LLVM::ConstantOp::create(
-        rewriter, loc, rewriter.getI32Type(), adaptor.getArgs().size());
-    auto status = mlir::LLVM::CallOp::create(
-        rewriter, loc, *callee,
-        mlir::ValueRange{adaptor.getMap(), adaptor.getHash(), words, wordCount,
-                         slots, nargs, out});
-    auto payload = mlir::LLVM::LoadOp::create(rewriter, loc, anyTy, out);
-    rewriter.replaceOp(op, mlir::ValueRange{status.getResult(), payload});
-    return mlir::success();
   }
 };
 
@@ -1457,10 +1350,11 @@ void populateTVMFFIABIToLLVMConversionPatterns(
       ConvertConstantRawStrOp, ConvertEqOp, ConvertExceptionOp,
       ConvertFunctionCallOp, ConvertFunctionGetGlobalOp, ConvertGetOp,
       ConvertIsaOp, ConvertPackGetOp, ConvertPackSizeOp,
-      ConvertFunctionRouteGetOp, ConvertRouteClearOp, ConvertRouteInstallOp,
-      ConvertRouteTryCallOp,
+      ConvertFunctionRouteGetOp,
+      ConvertUnaryRouteOp<tvm_ffi::abi::RouteClearOp>,
       ConvertRecordRouteOp<tvm_ffi::abi::RouteInstallRecordOp>,
-      ConvertRecordRouteOp<tvm_ffi::abi::RouteLookupOp>, ConvertRouteReleaseOp,
+      ConvertRecordRouteOp<tvm_ffi::abi::RouteLookupOp>,
+      ConvertUnaryRouteOp<tvm_ffi::abi::RouteReleaseOp>,
       ConvertDynamicLaunchOp<tvm_ffi::abi::DynamicNativeKernelLaunchOp>,
       ConvertDynamicLaunchOp<tvm_ffi::abi::DynamicIndexedNativeKernelLaunchOp>,
       ConvertRefOp<tvm_ffi::abi::ObjectDecRefOp,

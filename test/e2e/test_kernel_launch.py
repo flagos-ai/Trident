@@ -32,7 +32,10 @@ class KernelLaunchTest(unittest.TestCase):
         @trident.jit
         def compiled(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             temporary = value.clone()
+            # Two independent launches exercise the static path. A single
+            # untuned launch would fall back to Python.
             increment_kernel[(1, 1, 1)](temporary, BLOCK=64)
+            increment_kernel[(1, 1, 1)](value, BLOCK=64)
             value.add_(1)
             return temporary, temporary
 
@@ -42,7 +45,7 @@ class KernelLaunchTest(unittest.TestCase):
             nonlocal reject_first
             value = torch.zeros(64, device="cuda")
             if reject_first:
-                # Build the first specialization, then make its launch reject every
+                # Build the specialization, then make its first launch reject every
                 # non-null user-space pointer. This exercises rejection after clone,
                 # independent of Dynamo's earlier argument guards.
                 compiled(value)
@@ -56,8 +59,8 @@ class KernelLaunchTest(unittest.TestCase):
                 with compiled.ctx:
                     module, *_ = compiled._sub_modules
                     module.operation.walk(collect)
-                    self.assertEqual(len(launches), 1)
-                    [launch] = launches
+                    self.assertEqual(len(launches), 2)
+                    launch = launches[0]
                     _, *remaining_attributes = launch.attributes["specializations"]
                     attribute = ir.Attribute.parse(
                         "#tvm_ffi_api.variable_specialization<kind = !llvm.ptr, "

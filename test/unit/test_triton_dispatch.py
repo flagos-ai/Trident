@@ -14,18 +14,15 @@ import triton
 import triton.language as tl
 import tvm_ffi as runtime
 from trident.core import ir, register_all_dialects
-from trident.core.dialects import tvm_ffi
 from trident.triton_dispatch import (
     DispatchSite,
-    PendingDispatchCase,
     build_grid_expr,
     build_jit_guard,
     build_tuner_guard,
     capture_triton_tuners,
-    clause_attr,
+    _guard_attrs,
     _SOURCE_TUNERS,
     eligible,
-    emit_case,
     emit_grid_expr,
     eval_grid_expr,
     policy_fingerprint,
@@ -132,42 +129,6 @@ class TritonDispatchUnitTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_tuner_guard(source, ["N"], [1 << 63])
 
-    def test_case_grid_scales_only_clustered_axes(self):
-        with ir.Context() as ctx:
-            register_all_dialects(ctx)
-            with ir.Location.unknown(), ir.InsertionPoint(ir.Module.create().body):
-                for cluster, ctas, scaled in [
-                    ((1, 1, 1), 1, (False, False, False)),
-                    ((1, 1, 1), 2, (True, False, False)),
-                    ((1, 2, 3), 6, (False, True, True)),
-                ]:
-                    spec = PendingDispatchCase(
-                        (),
-                        (),
-                        b"",
-                        90,
-                        "kernel",
-                        (),
-                        (),
-                        (("const", 7),) * 3,
-                        (32, 1, 1),
-                        0,
-                        cluster,
-                        num_ctas=ctas,
-                    )
-                    dispatch = tvm_ffi.api.TritonDispatchOp(
-                        tvm_ffi.monad.ResultType.get(tvm_ffi.abi.NoneType.get()),
-                        [],
-                        ir.ArrayAttr.get([]),
-                        1,
-                    )
-                    emit_case(dispatch, 0, [], spec)
-                    launch = list(dispatch.regions[0].blocks[0].operations)[-2]
-                    grid = (launch.gridSizeX, launch.gridSizeY, launch.gridSizeZ)
-                    self.assertEqual(
-                        tuple(v.owner.name == "arith.muli" for v in grid), scaled
-                    )
-
     def test_signed_grid_semantics_and_emission(self):
         for a in range(-25, 26):
             for b in (-7, -3, 2, 8):
@@ -240,19 +201,15 @@ class TritonDispatchUnitTest(unittest.TestCase):
                     )
                     attr = str(specialization_attr(specs[0]))
                     self.assertIn("variable_specialization<kind = i32", attr)
-                    clause = clause_attr(
-                        SimpleNamespace(
-                            tuner_guard=(), specializations=specs, config_indices=()
-                        )
-                    )
-                    self.assertIn(required, str(clause))
+                    guards = _guard_attrs((), ((0, specs[0]),))
+                    self.assertIn(required, str(guards))
                     if isinstance(descriptor, int):
                         self.assertEqual(specs[0][0], "variable_const")
-                        self.assertEqual(len(clause), 2)
+                        self.assertEqual(len(guards), 2)
                         self.assertNotIn("exclude_one", attr)
                         self.assertNotIn("not_divisible", attr)
                     else:
-                        self.assertEqual(len(clause), 1)
+                        self.assertEqual(len(guards), 1)
 
     def test_jit_guard_rejects_contradictory_integer_classes(self):
         for descriptor, value in (("", 1), ("", 16), ("D", 3)):
@@ -346,7 +303,7 @@ class TritonDispatchUnitTest(unittest.TestCase):
         from torch._dynamo.variables.functions import DynamoTritonHOPifier
         import triton
         from triton.runtime import autotuner
-        from test.e2e.test_multibranch_launch import copy_kernel
+        from test.e2e.test_triton_dispatch import copy_kernel
 
         original = copy_kernel.early_config_prune
         variable = SimpleNamespace(kernel=copy_kernel)
@@ -385,57 +342,3 @@ class TritonDispatchUnitTest(unittest.TestCase):
         )
         source._run_mode = "train"
         self.assertFalse(eligible(site))
-
-
-class DispatchPublicationTest(unittest.TestCase):
-    def test_trial_merges_only_at_matching_fallback(self):
-        from dataclasses import replace
-        from trident.triton_dispatch import (
-            apply_dispatch_update_to_trial,
-            clause_attr,
-        )
-
-        spec = PendingDispatchCase(
-            (("int_range", 0, 33, 64),),
-            (("variable", (("kind", "i32"),)),),
-            b"unit",
-            80,
-            "kernel",
-            (),
-            (),
-            (("const", 1),) * 3,
-            (32, 1, 1),
-            0,
-        )
-        site = SimpleNamespace(fallback_name="second", cases=[spec])
-        with ir.Context() as ctx, ir.Location.unknown():
-            register_all_dialects(ctx)
-            source = """
-              func.func @NAME(%m: i64, %v: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) {
-                %r = tvm_ffi_api.triton_dispatch (%m) : (i64) cases = [[CLAUSE]] -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
-                  tvm_ffi_api.dispatch_yield %v : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
-                }, {
-                  %u = tvm_ffi_api.global.call "NAME"() : () -> !tvm_ffi_abi.none
-                  tvm_ffi_api.dispatch_yield %v : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
-                }
-                return
-              }
-            """.replace("CLAUSE", str(clause_attr(spec)))
-            trial = ir.Module.parse(
-                source.replace("NAME", "first") + source.replace("NAME", "second")
-            )
-            other = replace(spec, tuner_guard=(("int_range", 0, 65, 96),))
-            self.assertEqual(apply_dispatch_update_to_trial(trial, site, other), [spec])
-            self.assertEqual(
-                [
-                    len(fn.body.blocks[0].operations[0].cases[0])
-                    for fn in trial.body.operations
-                ],
-                [1, 2],
-            )
-            before = str(trial)
-            self.assertIsNone(apply_dispatch_update_to_trial(trial, site, other))
-            self.assertEqual(str(trial), before)
-            site.fallback_name = "missing"
-            with self.assertRaisesRegex(RuntimeError, "uniquely identify"):
-                apply_dispatch_update_to_trial(trial, site, spec)

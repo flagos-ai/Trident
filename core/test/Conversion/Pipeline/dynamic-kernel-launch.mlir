@@ -40,7 +40,10 @@
 // CHECK-DAG: llvm.call @mgpuLaunchClusterKernel(%[[FUNCTION]],
 // CHECK-DAG: llvm.call @trident_route_release_v3(%[[ENTRY]]
 // CHECK-NOT: llvm.call @trident_route_release_v3
-// CHECK: llvm.call @trident_route_install_v3
+// CHECK-DAG: llvm.func @__tvm_ffi_install_dynamic(
+// CHECK-DAG: llvm.call @trident_route_install_v3
+// CHECK-DAG: llvm.func @__tvm_ffi_clear_dynamic(
+// CHECK-DAG: llvm.call @trident_route_clear
 
 #field = #tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 9223372036854775807, strategy = "exact", jit_mode = "none">
 #narrow = #tvm_ffi_api.variable_specialization<kind = i32>
@@ -49,7 +52,7 @@
 module {
   func.func @host(%m: !tvm_ffi_abi.int) -> !result {
     %r = tvm_ffi_api.triton_dispatch (%m) : (!tvm_ffi_abi.int)
-      cases = [] function_route = #tvm_ffi_api.function_route<site = "dynamic", fields = [#field], residual_guards = [], schema_indices = [0]> -> !result regions {
+      function_route = #tvm_ffi_api.function_route<site = "dynamic", fields = [#field], residual_guards = []> -> !result regions {
     ^bb0(%learn: i1, %word: i64):
       %learn_arg = tvm_ffi_abi.to %learn : i1 -> !tvm_ffi_abi.bool
       %arg = tvm_ffi_abi.to %word : i64 -> !tvm_ffi_abi.int

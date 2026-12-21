@@ -326,14 +326,13 @@ def TVMFFIAPI_DispatchYieldOp
 }
 
 def TVMFFIAPI_TritonDispatchOp : TVMFFIAPI_Op<"triton_dispatch"> {
-  let summary = "Dispatch cases with trailing fallback, or a routed fallback "
-                "with optional hit region";
+  let summary =
+      "Look up a launch record and execute the fallback or hit region";
   let arguments = (ins Variadic<AnyTypeOf<[TVMFFIAPI_KernelOperandType,
                                            AnyInteger]>>:$dispatchOperands,
-      ArrayAttr:$cases,
-      OptionalAttr<TVMFFIAPI_FunctionRouteAttr>:$functionRoute);
+      TVMFFIAPI_FunctionRouteAttr:$functionRoute);
   let results = (outs TVMFFI_ResultType:$result);
-  let regions = (region VariadicRegion<SizedRegion<1>>:$regions);
+  let regions = (region SizedRegion<1>:$fallback, SizedRegion<1>:$hit);
   let hasVerifier = 1;
   // clang-format off
   let extraClassDeclaration = [{
@@ -347,9 +346,8 @@ def TVMFFIAPI_TritonDispatchOp : TVMFFIAPI_Op<"triton_dispatch"> {
   // clang-format on
   let assemblyFormat = [{
     `(` $dispatchOperands `)` `:` custom<DispatchOperandTypes>(type($dispatchOperands))
-    `cases` `=` $cases
-    (`function_route` `=` $functionRoute^)?
-    `->` type($result) `regions` $regions attr-dict
+    `function_route` `=` qualified($functionRoute)
+    `->` type($result) `regions` $fallback `,` $hit attr-dict
   }];
 }
 
@@ -574,40 +572,23 @@ def TVMFFIAPI_UpcastOp
   let hasFolder = 1;
 }
 
-def TVMFFIAPI_RouteInstallOp : TVMFFIAPI_Op<"route.install"> {
-  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$hash,
-      TVMFFIAPI_FunctionValue:$function, Variadic<I64>:$words);
-  let hasVerifier = 1;
-  let results = (outs I32:$status);
-  let assemblyFormat =
-      "operands attr-dict `:` functional-type(operands, results)";
-}
 def TVMFFIAPI_RouteClearOp : TVMFFIAPI_Op<"route.clear"> {
   let arguments = (ins TVMFFIABI_RouteMapRefType:$map);
   let results = (outs I32:$status);
   let assemblyFormat =
       "operands attr-dict `:` functional-type(operands, results)";
 }
-def TVMFFIAPI_RouteTryCallOp
-    : TVMFFIAPI_Op<"route.try_call", [AttrSizedOperandSegments]> {
-  let summary = "Call a matching launcher and return status (0 hit, 1 miss, -1 "
-                "error) and payload";
-  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$hash,
-      Variadic<I64>:$words, Variadic<AnyTVMFFIAnyABIType>:$args);
-  let results = (outs I32:$status, TVMFFIAPI_AnyType:$payload);
-  let hasVerifier = 1;
-  let assemblyFormat = "$map `,` $hash `,` `[` $words `]` `(` $args `)` "
-                       "attr-dict `:` functional-type(operands, results)";
-}
+
+defvar TVMFFIAPI_DynamicLaunchArgs = (ins LLVM_AnyPointer:$function,
+    I64:$gridSizeX, I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX,
+    I64:$blockSizeY, I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY,
+    I64:$clusterSizeZ, I64:$dynamicSharedMemorySize, I64:$launchKind,
+    I64:$expectedDevice, Variadic<AnyType>:$kernelOperands,
+    TVMFFIAPI_KernelSpecializationArrayAttr:$specializations);
 
 def TVMFFIAPI_DynamicKernelLaunchOp : TVMFFIAPI_Op<"dynamic_kernel_launch"> {
   let summary = "Launch a borrowed kernel handle";
-  let arguments = (ins LLVM_AnyPointer:$function, I64:$gridSizeX,
-      I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX, I64:$blockSizeY,
-      I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY, I64:$clusterSizeZ,
-      I64:$dynamicSharedMemorySize, I64:$launchKind, I64:$expectedDevice,
-      Variadic<AnyType>:$kernelOperands,
-      TVMFFIAPI_KernelSpecializationArrayAttr:$specializations);
+  let arguments = TVMFFIAPI_DynamicLaunchArgs;
   let results = (outs TVMFFI_ResultType:$result);
   let hasVerifier = 1;
   let assemblyFormat =
@@ -618,12 +599,8 @@ def TVMFFIAPI_DynamicIndexedKernelLaunchOp
     : TVMFFIAPI_Op<"dynamic_indexed_kernel_launch"> {
   let summary =
       "Launch a borrowed kernel handle using the leased source-slot map";
-  let arguments = (ins LLVM_AnyPointer:$lease, LLVM_AnyPointer:$function,
-      I64:$gridSizeX, I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX,
-      I64:$blockSizeY, I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY,
-      I64:$clusterSizeZ, I64:$dynamicSharedMemorySize, I64:$launchKind,
-      I64:$expectedDevice, Variadic<AnyType>:$kernelOperands,
-      TVMFFIAPI_KernelSpecializationArrayAttr:$specializations);
+  let arguments =
+      !con((ins LLVM_AnyPointer:$lease), TVMFFIAPI_DynamicLaunchArgs);
   let results = (outs TVMFFI_ResultType:$result);
   let hasVerifier = 1;
   let assemblyFormat =
