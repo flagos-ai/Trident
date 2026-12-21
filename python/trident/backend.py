@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import sympy
 import torch
+import triton
 import tvm_ffi as runtime
 import tvm_ffi.utils as runtime_utils
 from torch.export._trace import _extract_fake_inputs
@@ -222,6 +223,17 @@ class TridentGraphModule:
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         self._pending_dispatch_update = None
         self._pending_fallback_error = None
+        if self._static_jit_fns:
+            # Static launches bypass Triton's Python hooks, which can change at runtime.
+            knobs = triton.knobs.runtime
+            enter = knobs.launch_enter_hook
+            exit_hook = knobs.launch_exit_hook
+            if (
+                getattr(enter, "calls", enter is not None)
+                or getattr(exit_hook, "calls", exit_hook is not None)
+                or any(fn.pre_run_hooks for fn in self._static_jit_fns)
+            ):
+                return self.fn(*args, **kwargs)
         # Keep this call's engine alive through any pending commit.
         executor = self.executor
         try:
@@ -287,6 +299,7 @@ class TridentGraphModule:
         self._dispatcher: Root = Root()
         self.executor: Callable[..., Any] = self.compile
         self._dispatch_sites = []
+        self._static_jit_fns = set()
         self._host_capture_count = 0
         self._host_jit_count = 0
         self._kernel_load_count = 0

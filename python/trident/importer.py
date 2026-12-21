@@ -134,7 +134,7 @@ def _triton_kernel(node):
     return table.get_kernel(node.kwargs["kernel_idx"])
 
 
-def _resolve_triton_kernel(node, arguments):
+def _resolve_triton_kernel(node, arguments, warmup=None):
     constant_args = _triton_constant_args(node)
     function = _triton_kernel(node)
     device = triton.runtime.driver.active.get_current_device()
@@ -143,18 +143,27 @@ def _resolve_triton_kernel(node, arguments):
     while not isinstance(function, triton.JITFunction):
         function = function.fn
     kernel_cache, key_cache, _, _, binder = function.device_caches[device]
-    binder_values = {**arguments, **constant_args}
-    binder_args = {
-        param.name: _resolve_triton_binder_value(param.name, binder_values[param.name])
-        for param in function.params
-        if param.name in binder_values
-    }
+    # MockTensor assumes alignment and can select a different cached cubin.
+    if warmup is not None:
+        binder_args = {**warmup, **constant_args}
+    else:
+        binder_values = {**arguments, **constant_args}
+        binder_args = {
+            param.name: _resolve_triton_binder_value(
+                param.name, binder_values[param.name]
+            )
+            for param in function.params
+            if param.name in binder_values
+        }
     config_kwargs = {} if best_config is None else best_config.all_kwargs()
     bound_arguments, specialization, options = binder(
-        **binder_args,
-        **config_kwargs,
-        debug=binder_args.get("debug", function.debug) or triton.knobs.runtime.debug,
-        instrumentation_mode=triton.knobs.compilation.instrumentation_mode,
+        **{
+            **binder_args,
+            **config_kwargs,
+            "debug": binder_args.get("debug", function.debug)
+            or triton.knobs.runtime.debug,
+            "instrumentation_mode": triton.knobs.compilation.instrumentation_mode,
+        }
     )
     key = triton.runtime.jit.compute_cache_key(key_cache, specialization, options)
     kernel = kernel_cache.get(key)
@@ -593,8 +602,8 @@ class TridentFxImporter:
             native(constant(kernel.metadata.num_warps * kernel.metadata.warp_size)),
             native(constant(1)),
             native(constant(1)),
-            [value for _, value in operands.values()],
-            ir.ArrayAttr.get([attribute for attribute, _ in operands.values()]),
+            [value for _, value in operands],
+            ir.ArrayAttr.get([attribute for attribute, _ in operands]),
             dynamic_shared_memory_size=arith.trunci(
                 ir.IntegerType.get_signless(32),
                 native(constant(kernel.metadata.shared)),
@@ -606,8 +615,20 @@ class TridentFxImporter:
     def _visit_triton_launch(self, node: torch.fx.Node) -> ImportedValue:
         loc = ir.Location.current
         arguments = node.kwargs["kwargs"]
+        plain = False
+        if self.dispatch_enabled:
+            from . import triton_dispatch as td
+
+            wrapped = _triton_kernel(node)
+            source = td._SOURCE_TUNERS.get(wrapped, wrapped)
+            plain = (
+                isinstance(source, triton.JITFunction)
+                and len(getattr(wrapped, "configs", ())) <= 1
+            )
         function, kernel, specialization, bound_arguments, grid = (
-            _resolve_triton_kernel(node, arguments)
+            _resolve_triton_kernel(
+                node, arguments, self.warmup_values[node.name] if plain else None
+            )
         )
         output_names = node.kwargs.get("tensors_to_clone", [])
         specifications = _triton_operand_specs(
@@ -644,6 +665,7 @@ class TridentFxImporter:
                         specifications,
                         bound_arguments,
                         function,
+                        kernel if plain else None,
                         loc,
                         stack,
                         result_types,
@@ -651,7 +673,7 @@ class TridentFxImporter:
                 else:
                     dimensions = stack.bind(result_types, self.build_arguments(grid))
                     launched = self._build_static_triton_launch(
-                        node, kernel, dimensions, operands, loc
+                        node, kernel, dimensions, operands.values(), loc
                     )
                 stack.bind(result_types, [launched])
                 outputs = [operands[name][1] for name in output_names]
@@ -672,6 +694,7 @@ class TridentFxImporter:
         specifications,
         bound_arguments,
         jit_fn,
+        static_kernel,
         loc,
         launch_stack,
         launch_result_types,
@@ -731,7 +754,7 @@ class TridentFxImporter:
             return publish(td.emit_fallback_call(dispatch_values, site.fallback_name))
 
         kinds = td.function_route_strategies(site)
-        if not kinds:
+        if not kinds and static_kernel is None:
             return fallback()
         runtime_values = self.warmup_values[node.name]
         values = [runtime_values.get(name, bound_arguments.get(name)) for name in names]
@@ -739,9 +762,41 @@ class TridentFxImporter:
             values.append(_resolve_triton_binder_value("grid", extra))
         best = getattr(wrapped, "best_config", None)
         config_idx = configs.index(best) if configs and best is not None else 0
-        spec = td.snapshot(site, values, config_idx)
+        spec = td.snapshot(site, values, config_idx, kernel=static_kernel)
         if spec is None or not td.supported_launch(spec):
             return fallback()
+
+        if static_kernel is not None:
+            if jit_fn.pre_run_hooks or td.launch_kind(spec):
+                return fallback()
+            guarded = []
+            for (_, value), guard in zip(
+                operands.values(), spec.specializations, strict=True
+            ):
+                if guard[0] != "constant":
+                    kind = dict(guard[1])["kind"]
+                    if kind not in td._native_kinds(str(value.type)):
+                        return fallback()
+                guarded.append((td.specialization_attr(guard), value))
+                if guard[0] == "variable_const":
+                    # Check equality without adding another kernel ABI argument.
+                    check = td.specialization_attr(("constant", guard[2]))
+                    guarded.append((check, value))
+            dimensions = launch_stack.bind(
+                launch_result_types, self.build_arguments(node.kwargs["grid"][0])
+            )
+            launched = self._build_static_triton_launch(
+                node, static_kernel, dimensions, guarded, loc
+            )
+            self.owner._static_jit_fns.add(jit_fn)
+            # Static launch failure means specialization rejected before launch.
+            success, _ = tvm_ffi.monad.unpack(launched)
+            branch = scf.IfOp(success, [launched.type], has_else=True)
+            with ir.InsertionPoint(branch.then_block):
+                scf.yield_([launched])
+            with ir.InsertionPoint(branch.else_block):
+                scf.yield_([fallback()])
+            return branch.results[0]
 
         config_indices = tuple(spec.config_indices)
         indices = tuple(

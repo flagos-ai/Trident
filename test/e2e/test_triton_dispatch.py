@@ -39,7 +39,7 @@ def copy_wrapper(x):
 
 
 class DispatchTestCase(unittest.TestCase):
-    def assert_direct_fallback(self, compiled, calls):
+    def assert_unrouted_fallback(self, compiled, calls):
         self.assertEqual(compiled._host_capture_count, 1)
         self.assertEqual(compiled._host_jit_count, 1)
         [module] = compiled._sub_modules
@@ -52,7 +52,16 @@ class DispatchTestCase(unittest.TestCase):
         source = str(module)
         self.assertIn(f'tvm_ffi_api.global.call "{site.fallback_name}"', source)
         self.assertNotIn("tvm_ffi_api.triton_dispatch", source)
+        return source
+
+    def assert_direct_fallback(self, compiled, calls):
+        source = self.assert_unrouted_fallback(compiled, calls)
         self.assertNotIn("gpu.binary", source)
+
+    def assert_static_launch(self, compiled, calls):
+        source = self.assert_unrouted_fallback(compiled, calls)
+        self.assertIn("gpu.binary", source)
+        self.assertIn("tvm_ffi_api.kernel_launch", source)
 
 
 class DirectFallbackTest(DispatchTestCase):
@@ -208,20 +217,21 @@ def annotated_tiles_kernel(X, Y, n_tiles: tl.int32, BLOCK: tl.constexpr):
 def annotated_tiles_wrapper(x):
     y = torch.empty_like(x)
     # Start with shape two: capture specializes tensor dimensions of size one.
-    annotated_tiles_kernel[(1,)](x, y, x.numel() - 1, BLOCK=16)
+    # Match FlagGems pointwise launches so Dynamo creates a single-config Autotuner.
+    annotated_tiles_kernel[(1,)](x, y, x.numel() - 1, BLOCK=16, num_warps=4)
     return y
 
 
 class DispatchCacheTest(DispatchTestCase):
     def test_annotated_equal_to_one(self):
         compiled = trident.jit(annotated_tiles_wrapper)
-        for fallback_count, n_tiles in enumerate((1, 1, 2, 3, 1)):
+        for n_tiles, fallback_count in ((1, 0), (1, 0), (2, 1), (3, 2), (1, 2)):
             with self.subTest(n_tiles=n_tiles, fallback_count=fallback_count):
                 x = torch.arange(n_tiles + 1, device="cuda", dtype=torch.float32)
                 expected = x + n_tiles
                 expected[-1] = n_tiles
                 torch.testing.assert_close(compiled(x), expected)
-                self.assert_direct_fallback(compiled, fallback_count)
+                self.assert_static_launch(compiled, fallback_count)
 
     def check_copy(self, compiled, n):
         x = torch.arange(n, device="cuda", dtype=torch.float32)
@@ -279,20 +289,20 @@ class DispatchCacheTest(DispatchTestCase):
 
     def test_side_effects_and_alignment(self):
         compiled = trident.jit(increment_wrapper)
-        for index, n in enumerate((16, 17, 16, 17)):
+        for n, calls in ((16, 0), (17, 1), (16, 1), (17, 2)):
             x = torch.zeros(n, device="cuda")
             compiled(x)
             torch.testing.assert_close(x, torch.ones_like(x))
-            self.assert_direct_fallback(compiled, index)
+            self.assert_static_launch(compiled, calls)
         aligned = torch.zeros(17, device="cuda")
         compiled(aligned[:16])
-        self.assert_direct_fallback(compiled, 4)
+        self.assert_static_launch(compiled, 2)
         compiled(aligned[1:17])
         torch.testing.assert_close(
             aligned,
             torch.tensor([1] + [2] * 15 + [1], device="cuda", dtype=aligned.dtype),
         )
-        self.assert_direct_fallback(compiled, 5)
+        self.assert_static_launch(compiled, 3)
 
 
 class DispatchCleanupTest(unittest.TestCase):
