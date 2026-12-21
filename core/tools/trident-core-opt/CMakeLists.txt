@@ -5,7 +5,7 @@ set_target_properties(trident-core-opt PROPERTIES RUNTIME_OUTPUT_DIRECTORY
 
 set(_trident_core_opt_cuda_libraries)
 if(NOT FLAGTREE_BACKEND)
-  list(APPEND _trident_core_opt_cuda_libraries CUDA::cudart CUDA::cupti)
+  list(APPEND _trident_core_opt_cuda_libraries CUDA::cudart)
 endif()
 
 target_link_libraries(
