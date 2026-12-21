@@ -523,20 +523,12 @@ def TVMFFIABI_UpcastOp
   let hasFolder = 1;
 }
 
-// Module-global Function maps are mutable and intentionally non-Pure.
+// Module-global launch record maps are mutable and intentionally non-Pure.
 def TVMFFIABI_FunctionRouteGetOp : TVMFFIABI_Op<"function_route.get"> {
   let arguments = (ins StrAttr:$site);
   let results = (outs TVMFFIABI_RouteMapRefType:$map);
   let hasVerifier = 1;
   let assemblyFormat = "$site attr-dict `:` type($map)";
-}
-def TVMFFIABI_RouteInstallOp : TVMFFIABI_Op<"route.install"> {
-  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$hash,
-      TVMFFIABI_FunctionType:$function, Variadic<I64>:$words);
-  let hasVerifier = 1;
-  let results = (outs I32:$status);
-  let assemblyFormat =
-      "operands attr-dict `:` functional-type(operands, results)";
 }
 def TVMFFIABI_RouteClearOp : TVMFFIABI_Op<"route.clear"> {
   let arguments = (ins TVMFFIABI_RouteMapRefType:$map);
@@ -544,26 +536,17 @@ def TVMFFIABI_RouteClearOp : TVMFFIABI_Op<"route.clear"> {
   let assemblyFormat =
       "operands attr-dict `:` functional-type(operands, results)";
 }
-def TVMFFIABI_RouteTryCallOp
-    : TVMFFIABI_Op<"route.try_call", [AttrSizedOperandSegments]> {
-  let summary = "Call a matching launcher and return status (0 hit, 1 miss, -1 "
-                "error) and payload";
-  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$hash,
-      Variadic<I64>:$words, Variadic<AnyTVMFFIABIValueType>:$args);
-  let results = (outs I32:$status, TVMFFIABI_AnyType:$payload);
-  let hasVerifier = 1;
-  let assemblyFormat = "$map `,` $hash `,` `[` $words `]` `(` $args `)` "
-                       "attr-dict `:` functional-type(operands, results)";
-}
+
+defvar TVMFFIABI_DynamicLaunchArgs = (ins LLVM_AnyPointer:$function,
+    I64:$gridSizeX, I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX,
+    I64:$blockSizeY, I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY,
+    I64:$clusterSizeZ, I32:$dynamicSharedMemorySize, I64:$launchKind,
+    I64:$expectedDevice, Variadic<AnyType>:$kernelOperands);
 
 def TVMFFIABI_DynamicNativeKernelLaunchOp
     : TVMFFIABI_Op<"dynamic_native_kernel_launch"> {
   let summary = "Launch a borrowed kernel handle";
-  let arguments = (ins LLVM_AnyPointer:$function, I64:$gridSizeX,
-      I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX, I64:$blockSizeY,
-      I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY, I64:$clusterSizeZ,
-      I32:$dynamicSharedMemorySize, I64:$launchKind, I64:$expectedDevice,
-      Variadic<AnyType>:$kernelOperands);
+  let arguments = TVMFFIABI_DynamicLaunchArgs;
   // Reports host preparation errors only. The mgpu launch itself returns void.
   let results = (outs Optional<I32>:$status);
   let hasVerifier = 1;
@@ -575,11 +558,8 @@ def TVMFFIABI_DynamicIndexedNativeKernelLaunchOp
     : TVMFFIABI_Op<"dynamic_indexed_native_kernel_launch"> {
   let summary =
       "Launch a borrowed kernel handle using the leased source-slot map";
-  let arguments = (ins LLVM_AnyPointer:$lease, LLVM_AnyPointer:$function,
-      I64:$gridSizeX, I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX,
-      I64:$blockSizeY, I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY,
-      I64:$clusterSizeZ, I32:$dynamicSharedMemorySize, I64:$launchKind,
-      I64:$expectedDevice, Variadic<AnyType>:$kernelOperands);
+  let arguments =
+      !con((ins LLVM_AnyPointer:$lease), TVMFFIABI_DynamicLaunchArgs);
   let results = (outs I32:$status);
   let hasVerifier = 1;
   let assemblyFormat =

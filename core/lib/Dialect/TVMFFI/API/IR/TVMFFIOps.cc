@@ -324,12 +324,8 @@ mlir::ParseResult TritonDispatchOp::parseDispatchOperandTypes(
     return mlir::failure();
   if (mlir::succeeded(parser.parseOptionalRParen()))
     return mlir::success();
-  do {
-    mlir::Type type;
-    if (parser.parseType(type))
-      return mlir::failure();
-    types.push_back(type);
-  } while (mlir::succeeded(parser.parseOptionalComma()));
+  if (parser.parseTypeList(types))
+    return mlir::failure();
   return parser.parseRParen();
 }
 
@@ -337,8 +333,7 @@ void TritonDispatchOp::printDispatchOperandTypes(mlir::OpAsmPrinter &printer,
                                                  mlir::Operation *,
                                                  mlir::TypeRange types) {
   printer << "(";
-  llvm::interleaveComma(types, printer,
-                        [&](mlir::Type type) { printer.printType(type); });
+  llvm::interleaveComma(types, printer);
   printer << ")";
 }
 
@@ -347,17 +342,30 @@ mlir::LogicalResult TritonDispatchOp::verify() {
       mlir::dyn_cast<TVMFFIResultTypeInterface>(getResult().getType());
   if (!resultType || !mlir::isa<abi::NoneType>(resultType.getPayloadType()))
     return emitOpError("must return Result<None>");
-  if (getRegions().empty())
-    return emitOpError(
-        "requires at least one region for the trailing fallback");
   auto functionRoute = getFunctionRouteAttr();
-  if (!functionRoute && getRegions().size() != getCases().size() + 1)
-    return emitOpError(
-        "region count must equal cases count plus one trailing fallback");
-  if (functionRoute && (!getCases().empty() || getNumRegions() > 2))
-    return emitOpError("function_route requires empty cases and one fallback "
-                       "region, optionally followed by a hit region");
-  auto verifyGuard = [&](OperandGuardAttr operandGuard) -> mlir::LogicalResult {
+  for (auto attr : functionRoute.getFields()) {
+    auto field = mlir::cast<RouteFieldAttr>(attr);
+    int64_t index = field.getOperandIndex();
+    if (static_cast<uint64_t>(index) >= getDispatchOperands().size())
+      return emitOpError("function_route operand_index is out of bounds");
+    mlir::Type type = getDispatchOperands()[index].getType();
+    if (field.getStrategy().getValue() == "ptr_align16") {
+      if (!mlir::isa<TensorType, abi::TensorType, mlir::LLVM::LLVMPointerType>(
+              type))
+        return emitOpError(
+            "ptr_align16 requires a tensor or LLVM pointer operand");
+      continue;
+    }
+    if (!mlir::isa<mlir::IntegerType, abi::IntType, abi::BoolType>(type))
+      return emitOpError(
+          "function_route requires an integer or TVM FFI int/bool operand");
+    if (auto integer = mlir::dyn_cast<mlir::IntegerType>(type);
+        integer && integer.getWidth() > 64)
+      return emitOpError(
+          "function_route operand integer width must not exceed 64 bits");
+  }
+  for (auto attr : functionRoute.getResidualGuards()) {
+    auto operandGuard = mlir::cast<OperandGuardAttr>(attr);
     int64_t index = operandGuard.getIndex();
     if (index < 0 ||
         static_cast<uint64_t>(index) >= getDispatchOperands().size())
@@ -372,64 +380,12 @@ mlir::LogicalResult TritonDispatchOp::verify() {
         variable && variable.getDtypeBits() > 0 &&
         !mlir::isa<TensorType, abi::TensorType>(type))
       return emitOpError("dtype specialization requires a tensor operand");
-    return mlir::success();
-  };
-  if (functionRoute) {
-    for (auto attr : functionRoute.getFields()) {
-      auto field = mlir::cast<RouteFieldAttr>(attr);
-      int64_t index = field.getOperandIndex();
-      if (static_cast<uint64_t>(index) >= getDispatchOperands().size())
-        return emitOpError("function_route operand_index is out of bounds");
-      mlir::Type type = getDispatchOperands()[index].getType();
-      if (field.getStrategy().getValue() == "ptr_align16") {
-        if (!mlir::isa<TensorType, abi::TensorType,
-                       mlir::LLVM::LLVMPointerType>(type))
-          return emitOpError(
-              "ptr_align16 requires a tensor or LLVM pointer operand");
-        continue;
-      }
-      if (!mlir::isa<mlir::IntegerType, abi::IntType, abi::BoolType>(type))
-        return emitOpError(
-            "function_route requires an integer or TVM FFI int/bool operand");
-      if (auto integer = mlir::dyn_cast<mlir::IntegerType>(type);
-          integer && integer.getWidth() > 64)
-        return emitOpError(
-            "function_route operand integer width must not exceed 64 bits");
-    }
-    for (int32_t schemaIndex : functionRoute.getSchemaIndices().asArrayRef()) {
-      if (static_cast<uint64_t>(schemaIndex) >= getDispatchOperands().size())
-        return emitOpError("function_route schema_index is out of bounds");
-      if (!mlir::isa<TVMFFICABIType>(
-              getDispatchOperands()[schemaIndex].getType()))
-        return emitOpError(
-            "function_route schema operands must be TVM FFI C ABI types");
-    }
-    for (mlir::Attribute guard : functionRoute.getResidualGuards())
-      if (mlir::failed(verifyGuard(mlir::cast<OperandGuardAttr>(guard))))
-        return mlir::failure();
   }
-  for (mlir::Attribute entry : getCases()) {
-    auto clauses = mlir::dyn_cast<mlir::ArrayAttr>(entry);
-    if (!clauses || clauses.empty())
-      return emitOpError("each case must be a non-empty array of clauses");
-    for (mlir::Attribute clauseAttr : clauses) {
-      auto clause = mlir::dyn_cast<mlir::ArrayAttr>(clauseAttr);
-      if (!clause)
-        return emitOpError("each clause must be an array of operand guards");
-      for (mlir::Attribute guardAttr : clause) {
-        auto operandGuard = mlir::dyn_cast<OperandGuardAttr>(guardAttr);
-        if (!operandGuard)
-          return emitOpError("each clause element must be an operand_guard");
-        if (mlir::failed(verifyGuard(operandGuard)))
-          return mlir::failure();
-      }
-    }
-  }
-  for (mlir::Region &region : getRegions()) {
-    if (!region.hasOneBlock())
+  for (auto *region : {&getFallback(), &getHit()}) {
+    if (!region->hasOneBlock())
       return emitOpError("each region must contain exactly one block");
-    mlir::Block &block = region.front();
-    if (functionRoute && &region != &getRegions().front()) {
+    mlir::Block &block = region->front();
+    if (region == &getHit()) {
       auto ptr = mlir::LLVM::LLVMPointerType::get(getContext());
       auto args = block.getArguments();
       if (args.size() != 13 || args.front().getType() != ptr ||
@@ -440,7 +396,7 @@ mlir::LogicalResult TritonDispatchOp::verify() {
           }))
         return emitOpError("function_route hit requires !llvm.ptr, ten i64 "
                            "values, a !llvm.ptr lease and an i64 device");
-    } else if (functionRoute) {
+    } else {
       if (block.getNumArguments() != functionRoute.getFields().size() + 1 ||
           !block.getArgument(0).getType().isInteger(1) ||
           !llvm::all_of(block.getArguments().drop_front(), [](mlir::Value arg) {
@@ -448,8 +404,7 @@ mlir::LogicalResult TritonDispatchOp::verify() {
           }))
         return emitOpError("function_route fallback requires i1 followed by "
                            "one i64 per field");
-    } else if (block.getNumArguments() != 0)
-      return emitOpError("dispatch region blocks must have no arguments");
+    }
     auto yield = block.empty() ? DispatchYieldOp{}
                                : mlir::dyn_cast<DispatchYieldOp>(block.back());
     if (!yield)
@@ -526,19 +481,7 @@ mlir::LogicalResult TensorLiteralOp::verify() {
   return mlir::success();
 }
 
-mlir::LogicalResult RouteTryCallOp::verify() {
-  if (getWords().empty())
-    return emitOpError("requires at least one route word");
-  return mlir::success();
-}
-
 mlir::LogicalResult RouteInstallRecordOp::verify() {
-  if (getWords().empty())
-    return emitOpError("requires at least one route word");
-  return mlir::success();
-}
-
-mlir::LogicalResult RouteInstallOp::verify() {
   if (getWords().empty())
     return emitOpError("requires at least one route word");
   return mlir::success();

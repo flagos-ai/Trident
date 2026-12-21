@@ -1,11 +1,11 @@
 # Part of the Trident project, under the MIT License.
 # SPDX-License-Identifier: MIT
 
-"""Acceptance tests for dynamic kernel launch through the Host Function Map.
+"""Acceptance tests for dynamic kernel launch routes on the host.
 
 CUDA tests exercise Host launches and GPU resource ownership. CPU native packed
 error, concurrency, destruction, and partial-init coverage lives alongside these
-in test.unit.test_function_map_runtime; unavailable CUDA is explicitly skipped.
+in test.unit.test_launch_routes_runtime; unavailable CUDA is explicitly skipped.
 """
 
 import gc
@@ -29,7 +29,7 @@ from trident.triton_dispatch import (
     compute_route_key,
 )
 
-from test.e2e.test_multibranch_launch import (
+from test.e2e.test_triton_dispatch import (
     StableTuner,
     align32,
     copy_kernel,
@@ -225,7 +225,7 @@ def gems_bmm_wrapper(a, b):
     return out
 
 
-class FunctionMapIdentityTest(unittest.TestCase):
+class LaunchRouteIdentityTest(unittest.TestCase):
     def test_equal_binary_requires_equal_grid_and_argument_binding(self):
         spec = PendingDispatchCase(
             (),
@@ -269,7 +269,7 @@ class FunctionMapIdentityTest(unittest.TestCase):
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for real launches")
-class FunctionMapLaunchTest(unittest.TestCase):
+class LaunchRouteTest(unittest.TestCase):
     def check_copy(self, compiled, n, block=512, dtype=torch.float32):
         x = torch.arange(n, device="cuda", dtype=dtype)
         y, marker = compiled(x)
@@ -282,16 +282,8 @@ class FunctionMapLaunchTest(unittest.TestCase):
         site = compiled._dispatch_sites[index]
         self.assertIsNotNone(site.function_route_spec)
         self.assertIsNotNone(site.active_function_version)
-        self.assertEqual(site.cases, [])
         self.assertEqual(site.active_function_version.schema, site.arg_schema)
         return site
-
-    @staticmethod
-    def counts(compiled):
-        return (
-            compiled._host_jit_count,
-            compiled._launcher_compile_count,
-        )
 
     def test_host_ir_and_callable_exports(self):
         import trident.backend as backend
@@ -311,7 +303,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
         site = self.routed_site(compiled)
         source = str(compiled._sub_modules[0])
         self.assertIn("function_route", source)
-        self.assertIn("cases = []", source)
+        self.assertNotIn("cases =", source)
         self.assertNotIn("gpu.binary", source)
         self.assertIn("dynamic_kernel_launch", source)
         self.assertIn("dynamic_indexed_kernel_launch", source)
@@ -435,7 +427,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
                 self.assertEqual(len(version.routes), routes)
                 self.assertEqual(len(version.bodies), bodies)
                 self.assertEqual(site.fallback_call_count, misses)
-                self.assertEqual(self.counts(compiled), (1, 0))
+                self.assertEqual(compiled._host_jit_count, 1)
                 self.assertEqual(len(creations), 1)
                 for key, record in previous.items():
                     self.assertIs(version.routes[key], record)
@@ -596,6 +588,35 @@ class FunctionMapLaunchTest(unittest.TestCase):
         compiled(x)
         torch.testing.assert_close(x, torch.full_like(x, 2))
 
+    def test_snapshot_failure_leaves_no_site_before_retry(self):
+        import trident.triton_dispatch as dispatch
+
+        compiled = trident.jit(stable_wrapper)
+        try:
+            with (
+                patch.object(
+                    dispatch, "register_fallback", wraps=dispatch.register_fallback
+                ) as register,
+                patch.object(
+                    dispatch,
+                    "snapshot",
+                    side_effect=RuntimeError("injected snapshot failure"),
+                ),
+                self.assertRaisesRegex(RuntimeError, "injected snapshot failure"),
+            ):
+                self.check_copy(compiled, 48)
+            self.assertEqual(compiled._dispatch_sites, [])
+            register.assert_not_called()
+        finally:
+            torch._dynamo.reset()
+
+        self.check_copy(compiled, 48)
+        self.check_copy(compiled, 48)
+        self.assertEqual(len(compiled._dispatch_sites), 1)
+        site = self.routed_site(compiled)
+        self.assertEqual(len(site.active_function_version.routes), 1)
+        self.assertEqual(site.fallback_call_count, 0)
+
     def test_callback_failure_does_not_launch_or_retry(self):
         compiled = trident.jit(routed_increment_wrapper)
         compiled(torch.zeros(48, device="cuda"))
@@ -697,11 +718,11 @@ class FunctionMapLaunchTest(unittest.TestCase):
 @unittest.skipUnless(
     torch.cuda.is_available(), "real FlagGems and Triton binder require CUDA"
 )
-class RealFlagGemsFunctionMapTest(unittest.TestCase):
+class RealFlagGemsLaunchRouteTest(unittest.TestCase):
     """Real dependency checks, explicitly separate from deterministic tuner tests."""
 
-    check_copy = FunctionMapLaunchTest.check_copy
-    routed_site = FunctionMapLaunchTest.routed_site
+    check_copy = LaunchRouteTest.check_copy
+    routed_site = LaunchRouteTest.routed_site
 
     @classmethod
     def setUpClass(cls):

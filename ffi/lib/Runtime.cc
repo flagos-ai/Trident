@@ -5,7 +5,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "trident/ffi/Exception.h"
 #include "trident/ffi/LaunchView.h"
 #include <ATen/DLConvertor.h>
 #include <ATen/core/TensorBody.h>
@@ -25,6 +24,7 @@
 #include <optional>
 #include <pystate.h>
 #include <stdexcept>
+#include <string>
 #include <torch/csrc/Layout.h>
 #include <torch/csrc/MemoryFormat.h>
 #include <torch/csrc/inductor/aoti_torch/c/macros.h>
@@ -293,18 +293,10 @@ public:
   int64_t inline_words[kInlineWords];
   std::vector<int64_t> heap_words;
   int32_t count = 0;
-  tvm::ffi::Function fn;
   LaunchRecord record;
-  bool is_launch_record = false;
 
   RouteEntryObj(const int64_t *words, int32_t count, LaunchRecord value)
-      : RouteEntryObj(words, count, tvm::ffi::Function()) {
-    record = std::move(value);
-    is_launch_record = true;
-  }
-
-  RouteEntryObj(const int64_t *words, int32_t count, tvm::ffi::Function fn)
-      : count(count), fn(std::move(fn)) {
+      : count(count), record(std::move(value)) {
     if (count <= kInlineWords)
       std::memcpy(inline_words, words, count * sizeof(*words));
     else
@@ -324,66 +316,56 @@ public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(RouteEntry, tvm::ffi::ObjectRef,
                                                 RouteEntryObj);
 
-  template <typename T>
-  RouteEntry(const int64_t *words, int32_t count, T fn)
+  RouteEntry(const int64_t *words, int32_t count, LaunchRecord record)
       : ObjectRef(tvm::ffi::make_object<RouteEntryObj>(words, count,
-                                                       std::move(fn))) {}
+                                                       std::move(record))) {}
 };
 
 } // namespace trident::runtime
 
 namespace {
-struct FunctionRouteState {
+struct RouteState {
   tvm::ffi::Map<int64_t, trident::runtime::RouteEntry> entries;
   int32_t expected_count = -1;
-  bool is_launch_record = false;
 };
 
-void clearRoutes(FunctionRouteState &state) {
-  // Final function destruction may reenter the map or change the raised error.
-  FunctionRouteState old;
-  std::swap(state.entries, old.entries);
-  state.expected_count = -1;
-  state.is_launch_record = false;
-}
-
-enum class ProbeResult { Empty, Found, Error };
-
-ProbeResult locateSlot(const FunctionRouteState &state, int64_t hash,
-                       const int64_t *words, int32_t count, int64_t &outSlot,
-                       std::optional<trident::runtime::RouteEntry> &outEntry) {
-  uint64_t slot = static_cast<uint64_t>(hash);
-  for (size_t remaining = state.entries.size() + 1; remaining; --remaining) {
-    outSlot = static_cast<int64_t>(slot);
-    auto existing = state.entries.Get(outSlot);
-    if (!existing) {
-      outEntry.reset();
-      return ProbeResult::Empty;
-    }
-    if ((*existing)->matches(words, count)) {
-      outEntry = std::move(existing);
-      return ProbeResult::Found;
-    }
-    slot += 1ULL;
-  }
-  return ProbeResult::Error;
-}
+void clearRoutes(RouteState &state) { state = RouteState{}; }
 
 int32_t routeError(const char *kind, const char *message) noexcept {
   TVMFFIErrorSetRaisedFromCStr(kind, message);
   return -1;
 }
 
-void releaseRouteValue(TVMFFIAny &value) noexcept {
-  if (value.type_index >= kTVMFFIStaticObjectBegin && value.v_obj != nullptr)
-    TVMFFIObjectDecRef(value.v_obj);
+// Use the lookup ABI status codes: 0 for a match, 1 for an empty slot,
+// and -1 for an error with the FFI exception set.
+int32_t probeRoute(const RouteState &state, int64_t hash, const int64_t *words,
+                   int32_t count, int64_t &outSlot,
+                   std::optional<trident::runtime::RouteEntry> &outEntry) {
+  if (state.expected_count >= 0 && state.expected_count != count)
+    return routeError("RuntimeError", "trident route key length mismatch");
+
+  uint64_t slot = static_cast<uint64_t>(hash);
+  for (size_t remaining = state.entries.size() + 1; remaining; --remaining) {
+    outSlot = static_cast<int64_t>(slot);
+    auto existing = state.entries.Get(outSlot);
+    if (!existing) {
+      outEntry.reset();
+      return 1;
+    }
+    if ((*existing)->matches(words, count)) {
+      outEntry = std::move(existing);
+      return 0;
+    }
+    slot += 1ULL;
+  }
+  return routeError("RuntimeError", "trident route probe failed");
 }
 } // namespace
 
 extern "C" __attribute__((visibility("default"))) void *
 trident_route_create() noexcept {
   try {
-    return new (std::nothrow) FunctionRouteState();
+    return new (std::nothrow) RouteState();
   } catch (...) {
     return nullptr;
   }
@@ -394,7 +376,7 @@ trident_route_destroy(void *raw) noexcept {
   if (!raw)
     return;
   try {
-    delete static_cast<FunctionRouteState *>(raw);
+    delete static_cast<RouteState *>(raw);
   } catch (...) {
   }
 }
@@ -404,143 +386,11 @@ trident_route_clear(void *raw) noexcept {
   if (!raw)
     return routeError("RuntimeError", "trident route state is null");
   try {
-    clearRoutes(*static_cast<FunctionRouteState *>(raw));
+    clearRoutes(*static_cast<RouteState *>(raw));
     return 0;
   } catch (...) {
     return routeError("RuntimeError", "trident route clear failed");
   }
-}
-
-extern "C" __attribute__((visibility("default"))) int32_t
-trident_route_install_v2(void *raw, int64_t hash, const int64_t *words,
-                         int32_t count, const TVMFFIAny *fnAny) noexcept {
-  if (!raw || !words || count <= 0 || !fnAny)
-    return routeError("RuntimeError",
-                      "invalid arguments to trident_route_install_v2");
-  if (fnAny->type_index != kTVMFFIFunction || !fnAny->v_obj)
-    return routeError("TypeError",
-                      "trident route install requires a TVM-FFI Function");
-  try {
-    auto opt = tvm::ffi::AnyView::CopyFromTVMFFIAny(*fnAny)
-                   .try_cast<tvm::ffi::Function>();
-    if (!opt || !opt->defined())
-      return routeError("TypeError",
-                        "trident route install requires a TVM-FFI Function");
-    tvm::ffi::Function fn = *opt;
-    auto *state = static_cast<FunctionRouteState *>(raw);
-    if (state->is_launch_record)
-      return routeError("TypeError", "cannot mix function and launch routes");
-    if (state->expected_count >= 0 && count != state->expected_count)
-      return routeError("RuntimeError", "trident route key length mismatch");
-    int64_t slot;
-    std::optional<trident::runtime::RouteEntry> entry;
-    auto result = locateSlot(*state, hash, words, count, slot, entry);
-    if (result == ProbeResult::Error)
-      return routeError("RuntimeError", "trident route probe failed");
-    if (result == ProbeResult::Found) {
-      if ((*entry)->fn.same_as(fn))
-        return 0;
-      entry.reset();
-      clearRoutes(*state);
-      return routeError("RuntimeError", "trident route map conflict for key");
-    }
-
-    state->entries.Set(
-        slot, trident::runtime::RouteEntry(words, count, std::move(fn)));
-    if (state->expected_count < 0)
-      state->expected_count = count;
-    return 0;
-  } catch (...) {
-    return routeError("RuntimeError", "trident route install failed");
-  }
-}
-
-extern "C" __attribute__((visibility("default"))) int32_t
-trident_route_try_call_v2(void *raw, int64_t hash, const int64_t *words,
-                          int32_t count, const TVMFFIAny *args, int32_t nargs,
-                          TVMFFIAny *out) noexcept {
-  if (out) {
-    *out = {};
-    out->type_index = kTVMFFINone;
-  }
-  if (!raw || !out || !words || count <= 0 || nargs < 0 || (nargs > 0 && !args))
-    return routeError("RuntimeError",
-                      "invalid arguments to trident_route_try_call_v2");
-  try {
-    auto *state = static_cast<FunctionRouteState *>(raw);
-    if (state->is_launch_record)
-      return routeError("TypeError", "cannot mix function and launch routes");
-    if (state->expected_count >= 0 && count != state->expected_count)
-      return routeError("RuntimeError", "trident route key length mismatch");
-    TVMFFIAny callOut{};
-    callOut.type_index = kTVMFFINone;
-    TVMFFIObjectHandle err = nullptr;
-    int rc;
-    {
-      // Keep the launcher alive even if it clears its own map.
-      int64_t slot;
-      std::optional<trident::runtime::RouteEntry> entry;
-      auto result = locateSlot(*state, hash, words, count, slot, entry);
-      if (result == ProbeResult::Empty)
-        return 1;
-      if (result == ProbeResult::Error)
-        return routeError("RuntimeError", "trident route probe failed");
-      TVMFFIObjectHandle stale = nullptr;
-      TVMFFIErrorMoveFromRaised(&stale);
-      if (stale)
-        TVMFFIObjectDecRef(stale);
-      rc = TVMFFIFunctionCall(
-          const_cast<void *>(static_cast<const void *>((*entry)->fn.get())),
-          const_cast<TVMFFIAny *>(args), nargs, &callOut);
-      // Destructors of the launcher and its result can overwrite TLS.
-      if (rc != 0)
-        TVMFFIErrorMoveFromRaised(&err);
-    }
-    if (rc != 0) {
-      releaseRouteValue(callOut);
-      if (!err)
-        return routeError("RuntimeError",
-                          "trident launcher returned non-zero status");
-      TVMFFIErrorSetRaised(err);
-      TVMFFIObjectDecRef(err);
-      return -1;
-    }
-    if (callOut.type_index == kTVMFFINone)
-      return 0;
-    if (callOut.type_index ==
-            trident::runtime::ExceptionObj::RuntimeTypeIndex() &&
-        callOut.v_obj) {
-      auto *exc = reinterpret_cast<const trident::runtime::ExceptionObj *>(
-          callOut.v_obj);
-      if (exc->GetKind() == "GuardMiss") {
-        releaseRouteValue(callOut);
-        trident::runtime::Exception wrapped("LauncherGuardMiss");
-        out->type_index = trident::runtime::ExceptionObj::RuntimeTypeIndex();
-        out->v_obj = reinterpret_cast<TVMFFIObject *>(
-            const_cast<trident::runtime::ExceptionObj *>(wrapped.get()));
-        TVMFFIObjectIncRef(out->v_obj);
-      } else {
-        *out = callOut;
-      }
-      return -1;
-    }
-    releaseRouteValue(callOut);
-    return routeError("TypeError",
-                      "trident launcher returned unexpected non-None value");
-  } catch (...) {
-    return routeError("RuntimeError", "trident route call failed");
-  }
-}
-
-extern "C" __attribute__((visibility("default"))) int32_t
-trident_route_install(void *raw, int64_t key, const TVMFFIAny *fnAny) noexcept {
-  return trident_route_install_v2(raw, key, &key, 1, fnAny);
-}
-
-extern "C" __attribute__((visibility("default"))) int32_t
-trident_route_try_call(void *raw, int64_t key, const TVMFFIAny *args,
-                       int32_t nargs, TVMFFIAny *out) noexcept {
-  return trident_route_try_call_v2(raw, key, &key, 1, args, nargs, out);
 }
 
 extern "C" __attribute__((visibility("default"))) int32_t
@@ -557,26 +407,22 @@ trident_route_install_v3(void *raw, int64_t hash, const int64_t *words,
   try {
     auto record =
         tvm::ffi::AnyView::CopyFromTVMFFIAny(*recordAny).cast<LaunchRecord>();
-    auto *state = static_cast<FunctionRouteState *>(raw);
-    if (state->expected_count >= 0 && !state->is_launch_record)
-      return routeError("TypeError", "cannot mix function and launch routes");
-    if (state->expected_count >= 0 && state->expected_count != count)
-      return routeError("RuntimeError", "trident route key length mismatch");
+    auto &state = *static_cast<RouteState *>(raw);
     int64_t slot;
     std::optional<RouteEntry> entry;
-    auto result = locateSlot(*state, hash, words, count, slot, entry);
-    if (result == ProbeResult::Error)
-      return routeError("RuntimeError", "trident route probe failed");
-    if (result == ProbeResult::Found) {
+    const auto status = probeRoute(state, hash, words, count, slot, entry);
+    if (status < 0)
+      return status;
+    if (status == 0) {
       if ((*entry)->record->sameSemanticsAs(*record.get()))
         return 0;
       entry.reset();
-      clearRoutes(*state);
+      clearRoutes(state);
       return routeError("RuntimeError", "trident route map conflict for key");
     }
-    state->entries.Set(slot, RouteEntry(words, count, std::move(record)));
-    state->expected_count = count;
-    state->is_launch_record = true;
+
+    state.entries.Set(slot, RouteEntry(words, count, std::move(record)));
+    state.expected_count = count;
     return 0;
   } catch (...) {
     return routeError("RuntimeError", "trident route install failed");
@@ -593,18 +439,12 @@ trident_route_lookup_v3(void *raw, int64_t hash, const int64_t *words,
     return routeError("RuntimeError",
                       "invalid arguments to trident_route_lookup_v3");
   try {
-    auto *state = static_cast<FunctionRouteState *>(raw);
-    if (state->expected_count >= 0 && !state->is_launch_record)
-      return routeError("TypeError", "cannot mix function and launch routes");
-    if (state->expected_count >= 0 && state->expected_count != count)
-      return routeError("RuntimeError", "trident route key length mismatch");
+    const auto &state = *static_cast<RouteState *>(raw);
     int64_t slot;
     std::optional<RouteEntry> entry;
-    auto result = locateSlot(*state, hash, words, count, slot, entry);
-    if (result == ProbeResult::Empty)
-      return 1;
-    if (result == ProbeResult::Error)
-      return routeError("RuntimeError", "trident route probe failed");
+    const auto status = probeRoute(state, hash, words, count, slot, entry);
+    if (status != 0)
+      return status;
     const auto &r = (*entry)->record;
     auto *owned = const_cast<RouteEntryObj *>(entry->get());
     TVMFFIObjectIncRef(owned);
@@ -640,7 +480,7 @@ trident_route_slot_map_v3(void *owned, const uint16_t **slots,
     return routeError("RuntimeError",
                       "invalid arguments to trident_route_slot_map_v3");
   auto *entry = static_cast<trident::runtime::RouteEntryObj *>(owned);
-  if (!entry->is_launch_record || entry->record->abi_id != -1)
+  if (entry->record->abi_id != -1)
     return routeError("TypeError", "expected indexed launch record");
   const auto &map = entry->record->slot_map;
   *slots = map.data();

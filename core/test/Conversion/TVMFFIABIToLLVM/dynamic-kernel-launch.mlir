@@ -1,7 +1,7 @@
 // Part of the Trident project, under the MIT License.
 // SPDX-License-Identifier: MIT
 
-// RUN: trident-core-opt %s --convert-tvm-ffi-abi-to-llvm --verify-each | FileCheck %s --implicit-check-not=trident_route_try_call_v2 --implicit-check-not=gpu.launch_func
+// RUN: trident-core-opt %s --convert-tvm-ffi-abi-to-llvm --verify-each | FileCheck %s --implicit-check-not=trident_route_try_call --implicit-check-not=gpu.launch_func
 
 // CHECK-DAG: llvm.func @mgpuLaunchKernel(!llvm.ptr, i64, i64, i64, i64, i64, i64, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64)
 // CHECK-DAG: llvm.func @mgpuLaunchClusterKernel(!llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64)

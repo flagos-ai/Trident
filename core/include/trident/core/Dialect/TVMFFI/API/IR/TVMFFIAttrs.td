@@ -78,10 +78,9 @@ def TVMFFIAPI_RouteFieldAttr : AttrDef<TVMFFIAPI_Dialect, "RouteField"> {
 
 def TVMFFIAPI_FunctionRouteAttr : AttrDef<TVMFFIAPI_Dialect, "FunctionRoute"> {
   let mnemonic = "function_route";
-  let summary = "Ordered route fields for module-global function dispatch";
+  let summary = "Ordered route fields for dynamic launch record lookup";
   let parameters = (ins "mlir::StringAttr":$site, "mlir::ArrayAttr":$fields,
-      "mlir::ArrayAttr":$residual_guards,
-      "mlir::DenseI32ArrayAttr":$schema_indices);
+      "mlir::ArrayAttr":$residual_guards);
   let assemblyFormat = "`<` struct(params) `>`";
   let genVerifyDecl = 1;
 }

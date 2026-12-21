@@ -407,12 +407,6 @@ mlir::LogicalResult ToOp::verify() {
          << nativeType << " to " << resultType;
 }
 
-mlir::LogicalResult RouteTryCallOp::verify() {
-  if (getWords().empty())
-    return emitOpError("requires at least one route word");
-  return mlir::success();
-}
-
 mlir::LogicalResult RouteInstallRecordOp::verify() {
   if (getWords().empty())
     return emitOpError("requires at least one route word");
@@ -420,12 +414,6 @@ mlir::LogicalResult RouteInstallRecordOp::verify() {
 }
 
 mlir::LogicalResult RouteLookupOp::verify() {
-  if (getWords().empty())
-    return emitOpError("requires at least one route word");
-  return mlir::success();
-}
-
-mlir::LogicalResult RouteInstallOp::verify() {
   if (getWords().empty())
     return emitOpError("requires at least one route word");
   return mlir::success();
