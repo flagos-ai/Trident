@@ -722,6 +722,18 @@ class HcuDeviceGuardTest(unittest.TestCase):
                 tvm_ffi.device("cuda").dlpack_device_type(),
             )
 
+    def test_device_string_for_c10_omits_default_index(self) -> None:
+        from trident.utils import runtime as runtime_utils
+
+        self.assertEqual(
+            runtime_utils.device_string_for_c10(torch.device("cuda")),
+            "cuda",
+        )
+        self.assertEqual(
+            runtime_utils.device_string_for_c10(torch.device("cuda", 1)),
+            "cuda:1",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

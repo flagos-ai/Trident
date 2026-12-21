@@ -38,7 +38,7 @@ from trident.core.dialects import transform, tvm_ffi
 from trident.core.dialects.transform import interpreter as transform_interpreter
 from trident.core.execution_engine import ExecutionEngine
 from trident.ffi import Exception
-from trident.utils.runtime import find_runtime_libraries
+from trident.utils.runtime import find_runtime_libraries, torch_device_for_abi
 from trident.utils.types import array_type, value_type
 
 from . import pytree as _pytree  # noqa: F401 - Register scalar nodes before export.
@@ -372,7 +372,7 @@ class TridentGraphModule:
                         _map_containers(
                             value,
                             lambda leaf: (
-                                runtime.device(f"{leaf}")
+                                torch_device_for_abi(leaf)
                                 if isinstance(leaf, torch.device)
                                 else runtime.convert(leaf)
                                 if isinstance(leaf, torch.dtype)

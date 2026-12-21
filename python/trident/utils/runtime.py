@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.metadata as im
+from typing import Any
 
 import torch
 import tvm_ffi
@@ -12,6 +13,13 @@ try:
     from triton._flagtree_backend import FLAGTREE_BACKEND
 except ImportError:
     FLAGTREE_BACKEND = ""
+
+
+def device_string_for_c10(device: torch.device) -> str:
+    """Build a ``c10::Device`` parse string aligned with Dynamo guard literals."""
+    if device.index is None and device.type in {"cuda", "hip", "rocm"}:
+        return device.type
+    return f"{device}"
 
 
 def dlpack_device_type_for_guard(device: torch.device) -> int:
@@ -23,7 +31,23 @@ def dlpack_device_type_for_guard(device: torch.device) -> int:
     device_type = device.type
     if FLAGTREE_BACKEND == "hcu" and device_type == "cuda":
         device_type = "rocm"
-    return tvm_ffi.device(device_type).dlpack_device_type()
+    index = 0 if device.index is None else device.index
+    return tvm_ffi.device(f"{device_type}:{index}").dlpack_device_type()
+
+
+_torch_device_for_abi = None
+
+
+def torch_device_for_abi(device: torch.device) -> Any:
+    """Pack ``torch.device`` the same way guard constant_device lowering does."""
+    global _torch_device_for_abi
+    if _torch_device_for_abi is None:
+        _torch_device_for_abi = tvm_ffi.get_global_func(
+            "trident.runtime.torch_device_for_abi", allow_missing=True
+        )
+    if _torch_device_for_abi is None:
+        return tvm_ffi.device(device_string_for_c10(device))
+    return _torch_device_for_abi(device_string_for_c10(device))
 
 
 def find_runtime_libraries() -> list[str]:
