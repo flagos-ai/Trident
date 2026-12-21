@@ -1,6 +1,7 @@
 // Part of the Trident project, under the MIT License.
 // SPDX-License-Identifier: MIT
 
+include "mlir/Dialect/LLVMIR/LLVMOpBase.td"
 include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFIOpBase.td"
 
 class TVMFFIABI_TensorIndexedMetadataOp<string mnemonic>
@@ -553,4 +554,62 @@ def TVMFFIABI_RouteTryCallOp
   let hasVerifier = 1;
   let assemblyFormat = "$map `,` $hash `,` `[` $words `]` `(` $args `)` "
                        "attr-dict `:` functional-type(operands, results)";
+}
+
+def TVMFFIABI_DynamicNativeKernelLaunchOp
+    : TVMFFIABI_Op<"dynamic_native_kernel_launch"> {
+  let summary = "Launch a borrowed kernel handle";
+  let arguments = (ins LLVM_AnyPointer:$function, I64:$gridSizeX,
+      I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX, I64:$blockSizeY,
+      I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY, I64:$clusterSizeZ,
+      I32:$dynamicSharedMemorySize, I64:$launchKind, I64:$expectedDevice,
+      Variadic<AnyType>:$kernelOperands);
+  // Reports host preparation errors only. The mgpu launch itself returns void.
+  let results = (outs Optional<I32>:$status);
+  let hasVerifier = 1;
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+}
+
+def TVMFFIABI_DynamicIndexedNativeKernelLaunchOp
+    : TVMFFIABI_Op<"dynamic_indexed_native_kernel_launch"> {
+  let summary =
+      "Launch a borrowed kernel handle using the leased source-slot map";
+  let arguments = (ins LLVM_AnyPointer:$lease, LLVM_AnyPointer:$function,
+      I64:$gridSizeX, I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX,
+      I64:$blockSizeY, I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY,
+      I64:$clusterSizeZ, I32:$dynamicSharedMemorySize, I64:$launchKind,
+      I64:$expectedDevice, Variadic<AnyType>:$kernelOperands);
+  let results = (outs I32:$status);
+  let hasVerifier = 1;
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+}
+
+def TVMFFIABI_RouteInstallRecordOp : TVMFFIABI_Op<"route.install_record"> {
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$hash,
+      TVMFFIABI_AnyType:$record, Variadic<I64>:$words);
+  let results = (outs I32:$status);
+  let hasVerifier = 1;
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+}
+
+def TVMFFIABI_RouteLookupOp : TVMFFIABI_Op<"route.lookup"> {
+  let summary = "Acquire one route entry lease on hit (status zero)";
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$hash,
+      Variadic<I64>:$words);
+  let results = (outs I32:$status, LLVM_AnyPointer:$lease,
+      LLVM_AnyPointer:$function, I64:$gridId, I64:$abiId, I64:$bx, I64:$by,
+      I64:$bz, I64:$cx, I64:$cy, I64:$cz, I64:$shared, I64:$kind, I64:$device);
+  let hasVerifier = 1;
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+}
+
+def TVMFFIABI_RouteReleaseOp : TVMFFIABI_Op<"route.release"> {
+  let summary = "Release the reference acquired by route.lookup";
+  let arguments = (ins LLVM_AnyPointer:$lease);
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
 }

@@ -291,17 +291,31 @@ void KernelLaunchOp::printKernelArguments(mlir::OpAsmPrinter &printer,
                         });
 }
 
-mlir::LogicalResult KernelLaunchOp::verify() {
+template <typename Op> static mlir::LogicalResult verifyLaunch(Op op) {
   if (!mlir::isa<abi::NoneType>(
-          mlir::cast<TVMFFIResultTypeInterface>(getResult().getType())
+          mlir::cast<TVMFFIResultTypeInterface>(op.getResult().getType())
               .getPayloadType())) {
-    return emitOpError("must return Result<None>");
+    return op.emitOpError("must return Result<None>");
   }
-  if (getSpecializations().size() != getKernelOperands().size()) {
-    return emitOpError(
+  if (op.getSpecializations().size() != op.getKernelOperands().size()) {
+    return op.emitOpError(
         "specializations and kernel operands must have the same size");
   }
   return mlir::success();
+}
+
+mlir::LogicalResult KernelLaunchOp::verify() { return verifyLaunch(*this); }
+
+mlir::LogicalResult DynamicKernelLaunchOp::verify() {
+  return verifyLaunch(*this);
+}
+
+mlir::LogicalResult DynamicIndexedKernelLaunchOp::verify() {
+  // A guard-only operand would shift every subsequent source index.
+  for (auto attr : getSpecializations())
+    if (!mlir::isa<VariableSpecializationAttr>(attr))
+      return emitOpError("indexed slots require variable specializations");
+  return verifyLaunch(*this);
 }
 
 mlir::ParseResult TritonDispatchOp::parseDispatchOperandTypes(
@@ -336,13 +350,13 @@ mlir::LogicalResult TritonDispatchOp::verify() {
   if (getRegions().empty())
     return emitOpError(
         "requires at least one region for the trailing fallback");
-  if (getRegions().size() != getCases().size() + 1)
+  auto functionRoute = getFunctionRouteAttr();
+  if (!functionRoute && getRegions().size() != getCases().size() + 1)
     return emitOpError(
         "region count must equal cases count plus one trailing fallback");
-  auto functionRoute = getFunctionRouteAttr();
-  if (functionRoute && (!getCases().empty() || getNumRegions() != 1))
-    return emitOpError(
-        "function_route requires empty cases and one fallback region");
+  if (functionRoute && (!getCases().empty() || getNumRegions() > 2))
+    return emitOpError("function_route requires empty cases and one fallback "
+                       "region, optionally followed by a hit region");
   auto verifyGuard = [&](OperandGuardAttr operandGuard) -> mlir::LogicalResult {
     int64_t index = operandGuard.getIndex();
     if (index < 0 ||
@@ -415,7 +429,18 @@ mlir::LogicalResult TritonDispatchOp::verify() {
     if (!region.hasOneBlock())
       return emitOpError("each region must contain exactly one block");
     mlir::Block &block = region.front();
-    if (functionRoute) {
+    if (functionRoute && &region != &getRegions().front()) {
+      auto ptr = mlir::LLVM::LLVMPointerType::get(getContext());
+      auto args = block.getArguments();
+      if (args.size() != 13 || args.front().getType() != ptr ||
+          args[11].getType() != ptr ||
+          !args[12].getType().isSignlessInteger(64) ||
+          !llvm::all_of(args.slice(1, 10), [](mlir::Value arg) {
+            return arg.getType().isSignlessInteger(64);
+          }))
+        return emitOpError("function_route hit requires !llvm.ptr, ten i64 "
+                           "values, a !llvm.ptr lease and an i64 device");
+    } else if (functionRoute) {
       if (block.getNumArguments() != functionRoute.getFields().size() + 1 ||
           !block.getArgument(0).getType().isInteger(1) ||
           !llvm::all_of(block.getArguments().drop_front(), [](mlir::Value arg) {
@@ -502,6 +527,12 @@ mlir::LogicalResult TensorLiteralOp::verify() {
 }
 
 mlir::LogicalResult RouteTryCallOp::verify() {
+  if (getWords().empty())
+    return emitOpError("requires at least one route word");
+  return mlir::success();
+}
+
+mlir::LogicalResult RouteInstallRecordOp::verify() {
   if (getWords().empty())
     return emitOpError("requires at least one route word");
   return mlir::success();

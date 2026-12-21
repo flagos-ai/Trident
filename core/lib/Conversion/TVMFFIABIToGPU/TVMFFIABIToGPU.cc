@@ -116,6 +116,9 @@ public:
     typeConverter.addConversion(
         [](mlir::Type type) -> mlir::Type { return type; });
     target.addIllegalOp<tvm_ffi::abi::NativeKernelLaunchOp>();
+    // Dynamic handles are packed and launched directly by ABIToLLVM.
+    target.addLegalOp<tvm_ffi::abi::DynamicNativeKernelLaunchOp,
+                      tvm_ffi::abi::DynamicIndexedNativeKernelLaunchOp>();
     target.markUnknownOpDynamicallyLegal(
         [](mlir::Operation *) -> bool { return true; });
     target.addLegalDialect<

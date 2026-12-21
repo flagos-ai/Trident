@@ -8,8 +8,10 @@ import gc
 import inspect
 import operator
 import time
+import traceback
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Final
 
@@ -48,7 +50,10 @@ from .triton_dispatch import (
     apply_dispatch_update_to_trial,
     capture_triton_tuners,
     canonical_body_key,
-    compile_launcher,
+    KernelRecord,
+    launch_kind,
+    make_launch_layout,
+    supported_launch,
     eligible,
     FunctionRouteVersion,
 )
@@ -71,10 +76,138 @@ def _map_containers(value: Any, convert: Callable[[Any], Any]) -> Any:
         return convert(value)
 
 
-def _install_function_route(installer, key, fn):
+def _install_function_route(installer, key, payload):
     if not isinstance(key, tuple) or not key:
         raise ValueError("Function route key must be a nonempty tuple")
-    return installer(*key, fn)
+    return installer(*key, payload)
+
+
+def _resource_key(key):
+    return key.device, key.arch, key.kernel_name, key.cubin_sha256, key.cubin_len
+
+
+def _launch_payload(version, key, entry, grid_id, resolved):
+    abi_id, slots = resolved
+    extra = (slots, len(version.layout_catalog.candidate_specs)) if abi_id == -1 else ()
+    return runtime.get_global_func("trident.runtime.make_launch_record")(
+        entry,
+        grid_id,
+        abi_id,
+        key.block,
+        key.cluster,
+        key.shared,
+        launch_kind(key),
+        *extra,
+    )
+
+
+def prepare_record(version, spec):
+    """Prepare a launch without publishing any ownership in the route version."""
+    site = version.site
+    if site.arg_schema != version.schema or site.device != version.device:
+        raise ValueError("Triton dispatch schema or device changed")
+    if (
+        not supported_launch(spec)
+        or len(spec.specializations) != version.layout_catalog.arity
+    ):
+        raise ValueError("Unsupported Triton launch metadata")
+    grid_id = version.grid_catalog.resolve(spec.grid, spec)
+    if grid_id is None:
+        raise ValueError("Unknown Triton dispatch grid")
+    grid = version.grid_catalog.entries[grid_id]
+    layout = make_launch_layout(site, spec)
+    resolved = version.layout_catalog.resolve(layout)
+    if resolved is None:
+        raise ValueError("Unsupported Triton launch layout")
+
+    key = canonical_body_key(site, spec)
+    record = version.bodies.get(key)
+    if record is not None:
+        if record.cubin != spec.cubin or record.layout != layout or record.grid != grid:
+            raise RuntimeError("Triton dispatch body collision")
+        return record
+
+    resource = _resource_key(key)
+    entry = version.resources.get(resource)
+    if entry is None:
+        entry = runtime.get_global_func("trident.runtime.load_kernel_entry")(
+            spec.cubin, key.kernel_name, key.device, key.arch
+        )
+        site.kernel_load_count += 1
+        owner = site.owner()
+        if owner is not None:
+            owner._kernel_load_count += 1
+    elif version.resource_cubins[resource] != spec.cubin:
+        raise RuntimeError("Triton dispatch cubin collision")
+    payload = _launch_payload(version, key, entry, grid_id, resolved)
+    return KernelRecord(key, spec.cubin, version.schema, payload, layout, grid, entry)
+
+
+def _publish_record(version, words, record):
+    try:
+        result = _install_function_route(version.installer, words, record.payload)
+        if result is not None:
+            raise RuntimeError(f"Triton function installer failed: {result}")
+    except BaseException as exc:
+        # A v3 conflict clears the native table, unlike other install errors.
+        if "trident route map conflict for key" in str(exc):
+            version.invalidate()
+        raise
+    try:
+        resource = _resource_key(record.body_key)
+        version.resources[resource] = record.kernel_entry
+        version.resource_cubins[resource] = record.cubin
+        version.bodies[record.body_key] = record
+        version.routes[words] = record
+    except BaseException:
+        version.invalidate()
+        raise
+
+
+def install_observation(version, words, spec):
+    existing = version.routes.get(words)
+    if existing is not None:
+        if (
+            not supported_launch(spec)
+            or existing.body_key != canonical_body_key(version.site, spec)
+            or existing.cubin != spec.cubin
+        ):
+            version.invalidate()
+            raise RuntimeError(
+                "Triton dispatch route conflict detected, function routes cleared"
+            )
+        return
+    _publish_record(version, words, prepare_record(version, spec))
+
+
+def _replay_routes(version, old):
+    """Resolve local IDs for the whole table before publishing its first route."""
+    remapped = {}
+    for record in old.routes.values():
+        key = record.body_key
+        if key in remapped:
+            continue
+        grid_id = version.grid_catalog.resolve_normalized(record.grid)
+        resolved = version.layout_catalog.resolve(record.layout)
+        if grid_id is None or resolved is None:
+            return False
+        if (
+            grid_id != old.grid_catalog.resolve_normalized(record.grid)
+            or resolved != old.layout_catalog.resolve(record.layout)
+            or (
+                resolved[0] == -1
+                and version.layout_catalog.candidate_specs
+                != old.layout_catalog.candidate_specs
+            )
+        ):
+            payload = _launch_payload(
+                version, key, record.kernel_entry, grid_id, resolved
+            )
+            record = replace(record, payload=payload)
+        remapped[key] = record
+    for words, record in old.routes.items():
+        _publish_record(version, words, remapped[record.body_key])
+    return True
 
 
 class TridentGraphModule:
@@ -177,26 +310,7 @@ class TridentGraphModule:
                     RuntimeWarning,
                 )
                 return
-            body_key = canonical_body_key(site, spec)
-            existing = version.routes.get(observed_key)
-            if existing is not None:
-                if existing.body_key != body_key or existing.cubin != spec.cubin:
-                    version.invalidate()
-                    warnings.warn(
-                        "Triton dispatch route conflict detected; function routes cleared",
-                        RuntimeWarning,
-                    )
-                return
-            record = version.bodies.get(body_key)
-            if record is not None and record.cubin != spec.cubin:
-                raise RuntimeError("Triton dispatch launcher body collision")
-            if record is None:
-                record = compile_launcher(site, spec)
-            result = _install_function_route(version.installer, observed_key, record.fn)
-            if result is not None:
-                raise RuntimeError(f"Triton function installer failed: {result}")
-            version.bodies[body_key] = record
-            version.routes[observed_key] = record
+            install_observation(version, observed_key, spec)
         except BaseException as exc:
             warnings.warn(f"Triton dispatch update discarded: {exc}", RuntimeWarning)
 
@@ -219,6 +333,7 @@ class TridentGraphModule:
         self._host_capture_count = 0
         self._host_jit_count = 0
         self._launcher_compile_count = 0
+        self._kernel_load_count = 0
         self._pending_dispatch_update = None
         self._pending_fallback_error = None
 
@@ -519,27 +634,20 @@ class TridentGraphModule:
                 old = site.active_function_version
                 if not eligible(site):
                     version.disabled = True
-                    records = ()
-                elif (
+                    continue
+                if (
                     old is not None
                     and old.semantic_epoch == version.semantic_epoch
-                    and old.schema == site.arg_schema
+                    and old.schema == version.schema
+                    and old.device == version.device
+                    and old.layout_catalog.arity == version.layout_catalog.arity
                     and old.route_spec.fields == route.fields
                     and old.route_spec.residual_key == route.residual_key
                 ):
                     version.disabled = old.disabled
-                    records = () if old.disabled else old.routes.items()
-                else:
-                    record = compile_launcher(site, site.seed_spec)
-                    records = [(site.seed_key, record)]
-                for key, record in records:
-                    result = _install_function_route(installer, key, record.fn)
-                    if result is not None:
-                        raise RuntimeError(
-                            f"Function route seed installer failed: {result}"
-                        )
-                    version.routes[key] = record
-                    version.bodies[record.body_key] = record
+                    if old.disabled or _replay_routes(version, old):
+                        continue
+                install_observation(version, site.seed_key, site.seed_spec)
 
             symbol = f"__tvm_ffi_{self.fn.__name__}"
             ptr = engine.raw_lookup(symbol)
@@ -589,8 +697,9 @@ class TridentGraphModule:
                 invoke, self._signature
             )
             return executor, function_versions, time.perf_counter() - started
-        except BaseException:
+        except BaseException as exc:
             # Release native and Python references even if the traceback survives.
+            traceback.clear_frames(exc.__traceback__)
             for clearer in clearers:
                 try:
                     clearer()
@@ -599,11 +708,12 @@ class TridentGraphModule:
             for version in function_versions:
                 version.routes.clear()
                 version.bodies.clear()
+                version.resources.clear()
+                version.resource_cubins.clear()
             function_versions.clear()
             clearers.clear()
             functions.clear()
-            fn = version = record = installer = clearer = engine = None
-            records = ()
+            fn = version = installer = clearer = engine = None
             raise
 
     def stub_compile(self, modules=None) -> Callable[..., Any]:

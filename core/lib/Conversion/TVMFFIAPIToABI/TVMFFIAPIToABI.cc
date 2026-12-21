@@ -563,6 +563,7 @@ void populateConvertTVMFFIAPIToABIConversionPatterns(
       ConvertExportOp<mlir::func::ReturnOp>,
       ConvertGenericOp<CallOp, abi::CallOp, true>,
       ConvertGenericOp<RouteInstallOp, abi::RouteInstallOp>,
+      ConvertGenericOp<RouteInstallRecordOp, abi::RouteInstallRecordOp>,
       ConvertGenericOp<RouteClearOp, abi::RouteClearOp>,
       ConvertGenericOp<RouteTryCallOp, abi::RouteTryCallOp, true>,
       ConvertGenericOp<EqOp, abi::EqOp>,

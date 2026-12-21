@@ -44,6 +44,7 @@
 #include <mlir/Support/LLVM.h>
 #include <mlir/Support/LogicalResult.h>
 #include <mlir/Transforms/DialectConversion.h>
+#include <type_traits>
 #include <utility>
 
 namespace trident::tvm_ffi::api {
@@ -126,6 +127,7 @@ public:
       return caseCondition;
     };
     if (auto route = op.getFunctionRouteAttr()) {
+      bool dynamic = op.getRegions().size() == 2;
       auto module = op->getParentOfType<mlir::ModuleOp>();
       std::string siteName =
           trident::conversion::utils::sanitizeFunctionRouteSite(
@@ -138,7 +140,10 @@ public:
         if (install) {
           inputs.assign(route.getFields().size(),
                         abi::IntType::get(getContext()));
-          inputs.push_back(FunctionType::get(getContext()));
+          if (dynamic)
+            inputs.push_back(AnyType::get(getContext()));
+          else
+            inputs.push_back(FunctionType::get(getContext()));
         }
         auto expectedType = rewriter.getFunctionType(
             inputs, {abi::NoneType::get(getContext())});
@@ -166,9 +171,14 @@ public:
           for (auto arg : function.getArguments().drop_back())
             words.push_back(abi::GetOp::create(rewriter, loc, arg));
           auto hash = emitRouteHash(rewriter, loc, words);
-          status = RouteInstallOp::create(
-              rewriter, loc, rewriter.getI32Type(), ref, hash,
-              function.getArguments().back(), words);
+          if (dynamic)
+            status = RouteInstallRecordOp::create(
+                rewriter, loc, rewriter.getI32Type(), ref, hash,
+                function.getArguments().back(), words);
+          else
+            status = RouteInstallOp::create(
+                rewriter, loc, rewriter.getI32Type(), ref, hash,
+                function.getArguments().back(), words);
         } else {
           status =
               RouteClearOp::create(rewriter, loc, rewriter.getI32Type(), ref);
@@ -331,18 +341,30 @@ public:
       auto ref = abi::FunctionRouteGetOp::create(
           rewriter, loc, abi::RouteMapRefType::get(getContext()),
           route.getSite());
-      llvm::SmallVector<mlir::Value> arguments;
-      for (int32_t slot : route.getSchemaIndices().asArrayRef())
-        arguments.push_back(op.getDispatchOperands()[slot]);
-      auto call = RouteTryCallOp::create(
-          rewriter, loc,
-          mlir::TypeRange{rewriter.getI32Type(), AnyType::get(getContext())},
-          ref, hash, words, arguments);
+      mlir::Value status, payload;
+      abi::RouteLookupOp record;
+      if (dynamic) {
+        auto ptr = mlir::LLVM::LLVMPointerType::get(getContext());
+        llvm::SmallVector<mlir::Type> types{rewriter.getI32Type(), ptr, ptr};
+        types.append(11, i64);
+        record =
+            abi::RouteLookupOp::create(rewriter, loc, types, ref, hash, words);
+        status = record.getStatus();
+      } else {
+        llvm::SmallVector<mlir::Value> arguments;
+        for (int32_t slot : route.getSchemaIndices().asArrayRef())
+          arguments.push_back(op.getDispatchOperands()[slot]);
+        auto call = RouteTryCallOp::create(
+            rewriter, loc,
+            mlir::TypeRange{rewriter.getI32Type(), AnyType::get(getContext())},
+            ref, hash, words, arguments);
+        status = call.getStatus();
+        payload = call.getPayload();
+      }
       auto missStatus =
           mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 32);
-      auto miss = mlir::arith::CmpIOp::create(rewriter, loc,
-                                              mlir::arith::CmpIPredicate::eq,
-                                              call.getStatus(), missStatus);
+      auto miss = mlir::arith::CmpIOp::create(
+          rewriter, loc, mlir::arith::CmpIPredicate::eq, status, missStatus);
       auto learn = mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 1);
       llvm::SmallVector<mlir::Value> missArgs{learn};
       llvm::append_range(missArgs, words);
@@ -350,35 +372,58 @@ public:
                                      classify, mlir::ValueRange{});
       rewriter.setInsertionPointToStart(classify);
       auto hitStatus = mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 32);
-      auto success = mlir::arith::CmpIOp::create(rewriter, loc,
-                                                 mlir::arith::CmpIPredicate::eq,
-                                                 call.getStatus(), hitStatus);
+      auto success = mlir::arith::CmpIOp::create(
+          rewriter, loc, mlir::arith::CmpIPredicate::eq, status, hitStatus);
       mlir::cf::CondBranchOp::create(rewriter, loc, success, hit, error);
       rewriter.setInsertionPointToStart(hit);
-      auto none = abi::ConstantNoneOp::create(rewriter, loc);
-      auto pure = tvm_ffi::monad::PureOp::create(
-          rewriter, loc, op.getResult().getType(), none);
-      mlir::scf::YieldOp::create(rewriter, loc, pure.getResult());
-      rewriter.setInsertionPointToStart(error);
-      mlir::Value payload = call.getPayload();
-      auto isExc = IsaOp::create(rewriter, loc, payload,
-                                 ExceptionType::get(getContext()));
-      auto errBranch = mlir::scf::IfOp::create(
-          rewriter, loc, mlir::TypeRange{AnyType::get(getContext())}, isExc,
-          true);
-      {
-        mlir::OpBuilder::InsertionGuard guard(rewriter);
-        rewriter.setInsertionPointToStart(errBranch.thenBlock());
-        mlir::scf::YieldOp::create(rewriter, loc, payload);
-        rewriter.setInsertionPointToStart(errBranch.elseBlock());
+      if (dynamic) {
+        auto &body = op.getRegions()[1].front();
+        auto yield = mlir::cast<DispatchYieldOp>(body.getTerminator());
+        auto result = yield.getValue();
+        rewriter.eraseOp(yield);
+        // Lookup returns the lease first after status; the hit region
+        // borrows it just before the device for indexed launches.
+        llvm::SmallVector<mlir::Value> args(
+            record->getResults().drop_front(2).drop_back());
+        args.push_back(record.getLease());
+        args.push_back(record.getDevice());
+        rewriter.inlineBlockBefore(&body, hit, hit->end(), args);
+        // The region computes a Result, so Pure and Fail both flow through
+        // this cleanup before transferring ownership of the result.
+        abi::RouteReleaseOp::create(rewriter, loc, record.getLease());
+        mlir::scf::YieldOp::create(rewriter, loc, result);
+        rewriter.setInsertionPointToStart(error);
         auto tlsMarker = abi::ConstantBoolOp::create(rewriter, loc, true);
         auto boxed = UpcastOp::create(rewriter, loc, AnyType::get(getContext()),
                                       tlsMarker);
-        mlir::scf::YieldOp::create(rewriter, loc, boxed.getResult());
+        auto fail = tvm_ffi::monad::FailOp::create(
+            rewriter, loc, op->getResultTypes(), boxed.getResult());
+        mlir::scf::YieldOp::create(rewriter, loc, fail.getResults());
+      } else {
+        auto none = abi::ConstantNoneOp::create(rewriter, loc);
+        auto pure = tvm_ffi::monad::PureOp::create(
+            rewriter, loc, op.getResult().getType(), none);
+        mlir::scf::YieldOp::create(rewriter, loc, pure.getResult());
+        rewriter.setInsertionPointToStart(error);
+        auto isExc = IsaOp::create(rewriter, loc, payload,
+                                   ExceptionType::get(getContext()));
+        auto errBranch = mlir::scf::IfOp::create(
+            rewriter, loc, mlir::TypeRange{AnyType::get(getContext())}, isExc,
+            true);
+        {
+          mlir::OpBuilder::InsertionGuard guard(rewriter);
+          rewriter.setInsertionPointToStart(errBranch.thenBlock());
+          mlir::scf::YieldOp::create(rewriter, loc, payload);
+          rewriter.setInsertionPointToStart(errBranch.elseBlock());
+          auto tlsMarker = abi::ConstantBoolOp::create(rewriter, loc, true);
+          auto boxed = UpcastOp::create(rewriter, loc,
+                                        AnyType::get(getContext()), tlsMarker);
+          mlir::scf::YieldOp::create(rewriter, loc, boxed.getResult());
+        }
+        auto fail = tvm_ffi::monad::FailOp::create(
+            rewriter, loc, op->getResultTypes(), errBranch.getResult(0));
+        mlir::scf::YieldOp::create(rewriter, loc, fail.getResults());
       }
-      auto fail = tvm_ffi::monad::FailOp::create(
-          rewriter, loc, op->getResultTypes(), errBranch.getResult(0));
-      mlir::scf::YieldOp::create(rewriter, loc, fail.getResults());
       rewriter.setInsertionPointToStart(fallback);
       auto &body = op.getRegions().front();
       auto yield = mlir::cast<DispatchYieldOp>(body.front().getTerminator());
@@ -417,16 +462,18 @@ public:
 };
 
 /// Expand specialization contracts into checks and explicit Monad Results.
+template <typename LaunchOp>
 class LowerTVMFFIAPIKernelLaunchOp final
-    : public mlir::OpConversionPattern<tvm_ffi::api::KernelLaunchOp> {
+    : public mlir::OpConversionPattern<LaunchOp> {
 public:
-  using OpConversionPattern::OpConversionPattern;
+  using Base = mlir::OpConversionPattern<LaunchOp>;
+  using Base::Base;
 
   mlir::LogicalResult
-  matchAndRewrite(tvm_ffi::api::KernelLaunchOp op, OpAdaptor adaptor,
+  matchAndRewrite(LaunchOp op, typename Base::OpAdaptor adaptor,
                   mlir::ConversionPatternRewriter &rewriter) const override {
     // The dispatch must move this launch into its selected branch first.
-    if (op->getParentOfType<TritonDispatchOp>())
+    if (op->template getParentOfType<TritonDispatchOp>())
       return rewriter.notifyMatchFailure(op,
                                          "enclosing dispatch must lower first");
     mlir::Location const loc = op.getLoc();
@@ -437,7 +484,7 @@ public:
       mlir::Type const kind = specialization.getTargetType();
       return source.getType() == kind
                  ? source
-                 : getTypeConverter()->materializeTargetConversion(
+                 : this->getTypeConverter()->materializeTargetConversion(
                        rewriter, loc, kind, source);
     };
     mlir::Value allChecks =
@@ -481,13 +528,53 @@ public:
       }
       operands.push_back(operand);
     }
-    tvm_ffi::abi::NativeKernelLaunchOp::create(
-        rewriter, loc, op.getKernelAttr(), adaptor.getGridSizeX(),
-        adaptor.getGridSizeY(), adaptor.getGridSizeZ(), adaptor.getBlockSizeX(),
-        adaptor.getBlockSizeY(), adaptor.getBlockSizeZ(),
-        adaptor.getClusterSizeX(), adaptor.getClusterSizeY(),
-        adaptor.getClusterSizeZ(), adaptor.getDynamicSharedMemorySize(),
-        operands);
+    if constexpr (std::is_same_v<LaunchOp, KernelLaunchOp>) {
+      tvm_ffi::abi::NativeKernelLaunchOp::create(
+          rewriter, loc, op.getKernelAttr(), adaptor.getGridSizeX(),
+          adaptor.getGridSizeY(), adaptor.getGridSizeZ(),
+          adaptor.getBlockSizeX(), adaptor.getBlockSizeY(),
+          adaptor.getBlockSizeZ(), adaptor.getClusterSizeX(),
+          adaptor.getClusterSizeY(), adaptor.getClusterSizeZ(),
+          adaptor.getDynamicSharedMemorySize(), operands);
+    } else {
+      auto shared =
+          mlir::arith::TruncIOp::create(rewriter, loc, rewriter.getI32Type(),
+                                        adaptor.getDynamicSharedMemorySize());
+      mlir::Value status;
+      if constexpr (std::is_same_v<LaunchOp, DynamicIndexedKernelLaunchOp>) {
+        status =
+            abi::DynamicIndexedNativeKernelLaunchOp::create(
+                rewriter, loc, rewriter.getI32Type(), adaptor.getLease(),
+                adaptor.getFunction(), adaptor.getGridSizeX(),
+                adaptor.getGridSizeY(), adaptor.getGridSizeZ(),
+                adaptor.getBlockSizeX(), adaptor.getBlockSizeY(),
+                adaptor.getBlockSizeZ(), adaptor.getClusterSizeX(),
+                adaptor.getClusterSizeY(), adaptor.getClusterSizeZ(), shared,
+                adaptor.getLaunchKind(), adaptor.getExpectedDevice(), operands)
+                .getStatus();
+      } else {
+        status =
+            abi::DynamicNativeKernelLaunchOp::create(
+                rewriter, loc, rewriter.getI32Type(), adaptor.getFunction(),
+                adaptor.getGridSizeX(), adaptor.getGridSizeY(),
+                adaptor.getGridSizeZ(), adaptor.getBlockSizeX(),
+                adaptor.getBlockSizeY(), adaptor.getBlockSizeZ(),
+                adaptor.getClusterSizeX(), adaptor.getClusterSizeY(),
+                adaptor.getClusterSizeZ(), shared, adaptor.getLaunchKind(),
+                adaptor.getExpectedDevice(), operands)
+                .getStatus();
+      }
+      auto zero = mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 32);
+      auto ok = mlir::arith::CmpIOp::create(
+          rewriter, loc, mlir::arith::CmpIPredicate::eq, status, zero);
+      auto checked = mlir::scf::IfOp::create(rewriter, loc,
+                                             op->getResultTypes(), ok, true);
+      mlir::scf::YieldOp::create(rewriter, loc, checked.getResults());
+      rewriter.setInsertionPointToStart(checked.elseBlock());
+      auto fail = monad::FailOp::create(rewriter, loc, op->getResultTypes());
+      mlir::scf::YieldOp::create(rewriter, loc, fail.getResults());
+      rewriter.setInsertionPointToStart(checked.thenBlock());
+    }
     mlir::Value const none =
         tvm_ffi::abi::ConstantNoneOp::create(rewriter, loc);
     tvm_ffi::monad::PureOp result = tvm_ffi::monad::PureOp::create(
@@ -551,7 +638,8 @@ public:
       return {};
     });
 
-    target.addIllegalOp<tvm_ffi::api::KernelLaunchOp, TritonDispatchOp,
+    target.addIllegalOp<KernelLaunchOp, DynamicKernelLaunchOp,
+                        DynamicIndexedKernelLaunchOp, TritonDispatchOp,
                         DispatchYieldOp>();
     target.addLegalDialect<
         dlpack::DLPackDialect, mlir::BuiltinDialect, mlir::LLVM::LLVMDialect,
@@ -573,7 +661,10 @@ public:
 
 void populateLowerTVMFFIAPIKernelLaunchConversionPatterns(
     mlir::RewritePatternSet &patterns, mlir::TypeConverter &typeConverter) {
-  patterns.add<LowerTVMFFIAPITritonDispatchOp, LowerTVMFFIAPIKernelLaunchOp>(
+  patterns.add<LowerTVMFFIAPITritonDispatchOp,
+               LowerTVMFFIAPIKernelLaunchOp<KernelLaunchOp>,
+               LowerTVMFFIAPIKernelLaunchOp<DynamicKernelLaunchOp>,
+               LowerTVMFFIAPIKernelLaunchOp<DynamicIndexedKernelLaunchOp>>(
       typeConverter, patterns.getContext());
 }
 

@@ -278,6 +278,10 @@ class DispatchCacheTest(unittest.TestCase):
         version = site.active_function_version
         self.assertEqual(len(version.routes), 2)
         self.assertEqual(len(version.bodies), 1)
+        self.assertEqual(len(version.resources), 1)
+        first, second = version.routes.values()
+        self.assertIs(first, second)
+        self.assertEqual(compiled._launcher_compile_count, 0)
         self.assertNotIn("gpu.binary @", str(compiled._sub_modules[0]))
         self.check_copy(compiled, 24)
         self.assertEqual(site.fallback_call_count, 2)
