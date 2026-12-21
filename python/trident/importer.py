@@ -9,6 +9,7 @@ ATen call order, tensor aliases, and mutations are preserved.
 
 from __future__ import annotations
 
+import logging
 import operator
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -501,6 +502,10 @@ class TridentFxImporter:
             _SOURCE_TUNERS,
             DispatchSite,
             ArgSchema,
+            GridCatalog,
+            LayoutCatalog,
+            supported_launch,
+            emit_dynamic_hit_region,
             build_function_route_spec,
             function_route_attr,
             emit_function_route_fallback,
@@ -524,7 +529,7 @@ class TridentFxImporter:
             source if isinstance(source, triton.runtime.autotuner.Autotuner) else None
         )
         configs = tuple(getattr(wrapped, "configs", ()))
-        if len(node.kwargs["grid"]) != (len(configs) or 1):
+        if len(node.kwargs["grid"]) not in (1, len(configs) or 1):
             raise RuntimeError("unpruned configs and symbolic grids do not correspond")
         names = tuple(operands)
         fx_operands = [v for _, v in specifications.values()]
@@ -532,6 +537,8 @@ class TridentFxImporter:
             tuple(build_grid_expr(v, fx_operands) for v in grid)
             for grid in node.kwargs["grid"]
         )
+        if len(grids) == 1 and configs:
+            grids *= len(configs)
         extras = fx_operands[len(operands) :]
         runtime_values = self.warmup_values[node.name]
         dispatch_values = [v for _, v in operands.values()]
@@ -570,6 +577,13 @@ class TridentFxImporter:
         best = getattr(wrapped, "best_config", None)
         config_idx = configs.index(best) if configs and best is not None else 0
         spec = snapshot(site, values, config_idx)
+        if spec is not None and not supported_launch(spec):
+            # Neither Host launch op supplies scratch or cooperative/PDL flags.
+            # Leave the ordinary dispatch with only its Python fallback.
+            logging.getLogger(__name__).debug(
+                "Unsupported launch metadata for %s", node.name
+            )
+            spec = None
         site.device = triton.runtime.driver.active.get_current_device()
         register_fallback(site, self.owner)
         self.owner._dispatch_sites.append(site)
@@ -597,21 +611,36 @@ class TridentFxImporter:
                 fx_operands=fx_operands,
             )
             if route_info is not None:
-                route, key = route_info
-                site.function_route_spec = route
                 site.arg_schema = schema
                 site.seed_spec = spec
+                try:
+                    grid_catalog = GridCatalog(site)
+                    layout_catalog = LayoutCatalog(site)
+                except ValueError as exc:
+                    logging.getLogger(__name__).debug(
+                        "Cannot route %s: %s", node.name, exc
+                    )
+                    site.arg_schema = site.seed_spec = None
+                    route_info = None
+            if route_info is not None:
+                route, key = route_info
+                site.function_route_spec = route
+                site.grid_catalog = grid_catalog
+                site.layout_catalog = layout_catalog
                 site.seed_key = key
                 dispatch = tvm_ffi.api.TritonDispatchOp(
                     tvm_ffi.monad.ResultType.get(tvm_ffi.abi.NoneType.get()),
                     dispatch_values,
                     ir.ArrayAttr.get([]),
-                    1,
+                    2,
                     functionRoute=function_route_attr(route),
                     loc=loc,
                 )
                 emit_function_route_fallback(
                     dispatch, dispatch_values, site.fallback_name, len(route.fields)
+                )
+                emit_dynamic_hit_region(
+                    dispatch, dispatch_values, site, grid_catalog, layout_catalog
                 )
                 return dispatch.result
             site.cases.append(spec)
@@ -957,7 +986,7 @@ class TridentFxImporter:
                                 f"failed to get compiled Triton kernel for {node.name}"
                             )
                             grids = node.kwargs["grid"]
-                            if configs and best_config is not None:
+                            if len(grids) > 1 and configs and best_config is not None:
                                 grid = grids[configs.index(best_config)]
                             else:
                                 [grid] = grids

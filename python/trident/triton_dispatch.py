@@ -20,9 +20,7 @@ import torch
 import triton
 import tvm_ffi as runtime
 
-from trident.core import ir, passmanager, register_all_dialects, register_all_passes
-from trident.core.execution_engine import ExecutionEngine
-from trident.utils.runtime import find_runtime_libraries
+from trident.core import ir
 from trident.core.dialects import arith, gpu, scf, tvm_ffi
 from trident.utils.monad import pure
 from trident.utils.values import constant, native
@@ -152,7 +150,12 @@ def emit_grid_expr(expr, dispatch_operands, loc=None):
     if expr[0] == "const":
         return native(constant(expr[1]))
     if expr[0] == "operand":
-        return native(dispatch_operands[expr[1]])
+        value = dispatch_operands[expr[1]]
+        if isinstance(value.type, ir.IntegerType):
+            if value.type.width == 64:
+                return value
+            return arith.extsi(ir.IntegerType.get_signless(64), value, loc=loc)
+        return native(value)
     name = expr[1]
     # ceil(a / b) must avoid floating-point rounding and signed truncation.
     if name == "ceil" and expr[2][:2] == ("op", "truediv"):
@@ -415,6 +418,11 @@ class PendingDispatchCase:
     shared: int
     cluster: tuple = (1, 1, 1)
     config_indices: tuple = ()
+    num_ctas: int = 1
+    requires_scratch: bool = False
+    launch_cooperative_grid: bool = False
+    launch_pdl: bool = False
+    config_values: tuple = ()
 
     @property
     def binary_name(self):
@@ -440,7 +448,8 @@ class PendingDispatchCase:
             self.grid,
             self.block,
             self.shared,
-            self.cluster,
+            _effective_cluster(self),
+            self.config_values,
         )
 
 
@@ -454,6 +463,252 @@ class ArgSchema:
     @property
     def schema_version(self):
         return (self.dispatch_indices, self.mlir_types, self.config_only_indices)
+
+
+def _effective_cluster(spec):
+    if spec.cluster == (1, 1, 1) and getattr(spec, "num_ctas", 1) > 1:
+        return (spec.num_ctas, 1, 1)
+    return spec.cluster
+
+
+def launch_kind(spec):
+    return int(_effective_cluster(spec) != (1, 1, 1))
+
+
+def supported_launch(spec):
+    cluster = _effective_cluster(spec)
+    return (
+        not (spec.requires_scratch or spec.launch_cooperative_grid or spec.launch_pdl)
+        and len(spec.block) == len(cluster) == 3
+        and all(type(v) is int and 0 < v < 2**31 for v in (*spec.block, *cluster))
+        and (spec.num_ctas == 1 or spec.num_ctas == math.prod(cluster))
+        and 0 <= spec.shared < 2**31
+    )
+
+
+def _config_values(spec):
+    values = dict(spec.config_values)
+    for i in spec.config_indices:
+        if not 0 <= i < len(spec.specializations):
+            raise ValueError("invalid config-only index")
+        s = spec.specializations[i]
+        if s[0] in ("constant", "variable_const"):
+            values[i] = s[-1]
+    return values
+
+
+def _candidate_bindings(site):
+    grids = site.grids
+    if not site.configs:
+        for grid in grids:
+            yield grid, _config_values(site.seed_spec)
+        return
+    if len(grids) == 1:
+        grids = grids * len(site.configs)
+    for grid, config in zip(grids, site.configs, strict=True):
+        yield (
+            grid,
+            {
+                i: config.kwargs[site.names[i]]
+                for i in site.arg_schema.config_only_indices
+                if site.names[i] in config.kwargs
+            },
+        )
+
+
+class GridCatalog:
+    """Host-local IDs for structural grid recipes in original dispatch slots."""
+
+    def __init__(self, site):
+        self.schema = site.arg_schema
+        self.types = dict(
+            zip(self.schema.dispatch_indices, self.schema.mlir_types, strict=True)
+        )
+        ids = {}
+        for grid, values in _candidate_bindings(site):
+            try:
+                normalized = self._normalize(grid, values)
+            except ValueError:
+                continue
+            ids.setdefault(normalized, len(ids))
+        self.entries = tuple(ids)
+        self._ids = ids
+        self.fingerprint = (self.schema.schema_version, self.entries)
+        if self.resolve(site.seed_spec.grid, site.seed_spec) is None:
+            raise ValueError("seed grid cannot be bound to a Host recipe")
+
+    def _normalize(self, grid, values):
+        def visit(expr, division=False):
+            match expr:
+                case ("operand", i) if i in self.schema.config_only_indices:
+                    return visit(("const", values.get(i)))
+                case ("operand", i) if self.types.get(i) in (
+                    "!tvm_ffi_abi.int",
+                    "i64",
+                    "i32",
+                ):
+                    return ("operand", i)
+                case ("const", v) if type(v) is int and -(2**63) <= v < 2**63:
+                    return ("const", v)
+                case ("op", op, *args) if op in _GRID_OPS.values():
+                    if op == "truediv" and not division:
+                        raise ValueError("unconverted grid division")
+                    arity = 1 if op in ("ceil", "int", "neg") else 2
+                    if len(args) == arity or (op in ("min", "max") and len(args) > 2):
+                        return (
+                            "op",
+                            op,
+                            *(visit(arg, op in ("ceil", "int")) for arg in args),
+                        )
+            raise ValueError("unsupported grid expression")
+
+        if len(grid) != 3:
+            raise ValueError("expected a 3D grid")
+        return tuple(map(visit, grid))
+
+    def resolve(self, grid, spec):
+        try:
+            return self.resolve_normalized(self._normalize(grid, _config_values(spec)))
+        except ValueError:
+            return None
+
+    def resolve_normalized(self, grid):
+        return self._ids.get(grid)
+
+
+@dataclass(frozen=True)
+class LaunchLayout:
+    # A source is either the original dispatch index or ("config", index, value).
+    params: tuple
+    guards: tuple
+
+    @property
+    def specs(self):
+        return self.params + self.guards
+
+
+def _native_kinds(source_type):
+    if source_type in ("!tvm_ffi_api.tensor", "!tvm_ffi_abi.tensor", "!llvm.ptr"):
+        return ("!llvm.ptr",)
+    if source_type in ("!tvm_ffi_abi.bool", "i1"):
+        return ("i1",)
+    if source_type in ("!tvm_ffi_abi.int", "i32", "i64"):
+        return ("i32", "i64", "i8", "i16")
+    if source_type in ("!tvm_ffi_abi.float", "f64"):
+        return ("f32", "f64")
+    if source_type == "f32":
+        return ("f32",)
+    return ()
+
+
+def make_launch_layout(site, spec):
+    schema = site.arg_schema
+    if spec.config_indices != schema.config_only_indices:
+        raise ValueError("inconsistent config-only slots")
+    types = dict(zip(schema.dispatch_indices, schema.mlir_types, strict=True))
+    config = _config_values(spec)
+    params, guards = [], []
+    if set(types).intersection(spec.config_indices) or len(types) != len(
+        schema.dispatch_indices
+    ):
+        raise ValueError("ambiguous dispatch schema")
+    for i, raw in enumerate(spec.specializations):
+        s = _abi_specialization(raw)
+        source = i
+        if i in spec.config_indices:
+            if s[0] == "constant":
+                continue
+            value = config.get(i)
+            source = ("config", i, value)
+            source_type = {int: "i64", bool: "i1", float: "f64"}.get(type(value))
+        elif i in types:
+            if s[0] == "constant":
+                guards.append((i, s))
+                continue
+            source_type = types[i]
+        else:
+            raise ValueError("kernel parameter missing from dispatch schema")
+        if s[0] != "variable" or dict(s[1]).get("kind") not in _native_kinds(
+            source_type
+        ):
+            raise ValueError("unsupported kernel parameter type")
+        fields = dict(s[1])
+        if fields.get("is_unsigned") and not fields["kind"].startswith("i"):
+            raise ValueError("unsigned flag on non-integer parameter")
+        dtype = tuple(
+            fields.get(k) for k in ("dtype_code", "dtype_bits", "dtype_lanes")
+        )
+        if any(v is not None for v in dtype) and not (
+            fields["kind"] == "!llvm.ptr"
+            and all(type(v) is int for v in dtype)
+            and 0 <= dtype[0] < 256
+            and 0 < dtype[1] < 256
+            and 0 < dtype[2] < 65536
+        ):
+            raise ValueError("invalid tensor dtype")
+        params.append((source, s))
+    return LaunchLayout(tuple(params), tuple(guards))
+
+
+class LayoutCatalog:
+    """One direct ABI plus a deterministic pool of native slots for indexed launches."""
+
+    def __init__(self, site):
+        seed = make_launch_layout(site, site.seed_spec)
+        self.entries = (seed,)
+        self.arity = len(site.seed_spec.specializations)
+        self._dispatch = {i for i in site.arg_schema.dispatch_indices if i < self.arity}
+        candidates = []
+        params = dict(seed.params)
+        for i, typ in zip(
+            site.arg_schema.dispatch_indices, site.arg_schema.mlir_types, strict=True
+        ):
+            if i >= self.arity:
+                continue
+            for kind in _native_kinds(typ):
+                if kind == "!llvm.ptr" and i in params:
+                    candidates.append((i, params[i]))
+                else:
+                    candidates.append((i, ("variable", (("kind", kind),))))
+        for source, s in seed.params:
+            if isinstance(source, tuple):
+                _, i, _ = source
+                for _, bindings in _candidate_bindings(site):
+                    if i in bindings and type(bindings[i]) is type(source[2]):
+                        candidates.append((("config", i, bindings[i]), s))
+        self.candidate_specs = tuple(dict.fromkeys(candidates))
+        if len(self.candidate_specs) > 65536:
+            raise ValueError("too many native slots")
+        self._slots = {item: i for i, item in enumerate(self.candidate_specs)}
+        self.fingerprint = (self.entries, self.candidate_specs)
+
+    def resolve(self, layout):
+        if layout == self.entries[0]:
+            return 0, ()
+        sources = [i for i, _ in layout.specs if isinstance(i, int)]
+        if len(sources) != len(self._dispatch) or set(sources) != self._dispatch:
+            return None
+        order = [i if isinstance(i, int) else i[1] for i, _ in layout.params]
+        if order != sorted(set(order)):
+            return None
+        # Indexed hits rely on the route classifier/residual guards for
+        # omitted constants. Only equal-to-one can vary across routed keys.
+        for guard in layout.guards:
+            if guard not in self.entries[0].guards and (
+                guard[1] != ("constant", 1) or type(guard[1][1]) is not int
+            ):
+                return None
+        slots = []
+        for source, s in layout.params:
+            if isinstance(source, int):
+                # Unsigned and signed integer storage has the same native iN
+                # type. Range checks belong to the route/residual guards.
+                s = ("variable", tuple((k, v) for k, v in s[1] if k != "is_unsigned"))
+            idx = self._slots.get((source, s))
+            if idx is None:
+                return None
+            slots.append(idx)
+        return -1, tuple(slots)
 
 
 @dataclass(frozen=True)
@@ -484,23 +739,24 @@ def canonical_body_key(site, spec):
         site.arg_schema.schema_version,
         spec.signature,
         spec.constexprs,
-        tuple((i, spec.specializations[i]) for i in spec.config_indices),
+        tuple(sorted(_config_values(spec).items())),
         tuple(_abi_specialization(s) for s in spec.specializations),
         spec.grid,
         spec.block,
         spec.shared,
-        spec.cluster,
+        _effective_cluster(spec),
     )
 
 
 @dataclass
-class LauncherRecord:
+class KernelRecord:
     body_key: BodyKey
     cubin: bytes
     schema: ArgSchema
-    engine: Any
-    fn: runtime.Function
-    export_name: str
+    payload: Any
+    layout: LaunchLayout
+    grid: tuple
+    kernel_entry: Any
 
 
 RouteKey = tuple[int, ...]
@@ -513,21 +769,33 @@ class FunctionRouteVersion:
     installer: runtime.Function
     clearer: runtime.Function
     semantic_epoch: tuple
-    routes: dict[RouteKey, LauncherRecord] = field(default_factory=dict)
-    bodies: dict[BodyKey, LauncherRecord] = field(default_factory=dict)
+    routes: dict[RouteKey, KernelRecord] = field(default_factory=dict)
+    bodies: dict[BodyKey, KernelRecord] = field(default_factory=dict)
+    resources: dict[tuple, Any] = field(default_factory=dict)
+    resource_cubins: dict[tuple, bytes] = field(default_factory=dict)
+    grid_catalog: GridCatalog = field(init=False)
+    layout_catalog: LayoutCatalog = field(init=False)
+    device: int = field(init=False)
     disabled: bool = False
     schema: ArgSchema = field(init=False)
     route_spec: FunctionRouteSpec = field(init=False)
 
     def __post_init__(self):
+        self.device = self.site.device
+        self.grid_catalog = self.site.grid_catalog
+        self.layout_catalog = self.site.layout_catalog
         self.schema = self.site.arg_schema
         self.route_spec = self.site.function_route_spec
 
     def invalidate(self):
         self.disabled = True
-        self.clearer()
-        self.routes.clear()
-        self.bodies.clear()
+        try:
+            self.clearer()
+        finally:
+            self.routes.clear()
+            self.bodies.clear()
+            self.resources.clear()
+            self.resource_cubins.clear()
 
 
 @dataclass(frozen=True)
@@ -770,6 +1038,9 @@ class DispatchSite:
     seed_key: RouteKey | None = None
     active_function_version: FunctionRouteVersion | None = None
     launcher_compile_count: int = 0
+    kernel_load_count: int = 0
+    grid_catalog: GridCatalog | None = None
+    layout_catalog: LayoutCatalog | None = None
 
     def semantic_epoch(self):
         return (
@@ -876,6 +1147,20 @@ def snapshot(site, values, config_idx, kernel=None):
         kernel.metadata.shared,
         tuple(getattr(kernel.metadata, "cluster_dims", (1, 1, 1))),
         tuple(p.num for p in site.jit_fn.params if p.name not in call_kwargs),
+        num_ctas=getattr(kernel.metadata, "num_ctas", 1),
+        requires_scratch=bool(
+            getattr(kernel.metadata, "global_scratch_size", 0)
+            or getattr(kernel.metadata, "profile_scratch_size", 0)
+        ),
+        launch_cooperative_grid=getattr(
+            kernel.metadata, "launch_cooperative_grid", False
+        ),
+        launch_pdl=getattr(kernel.metadata, "launch_pdl", False),
+        config_values=tuple(
+            (p.num, bound[p.name])
+            for p in site.jit_fn.params
+            if p.name not in call_kwargs
+        ),
     )
 
 
@@ -946,7 +1231,11 @@ def execute_fallback(site, *ffi_args):
             raise RuntimeError("ambiguous configs have different symbolic grids")
         last_matches[:] = matches
         last[0] = matches[0] if matches else 0
-        return tuple(eval_grid_expr(e, values) for e in site.grids[last[0]])
+        launch_values = list(values)
+        for name, value in site.grid_config_kwargs[last[0]] if matches else ():
+            if name in site.names:
+                launch_values[site.names.index(name)] = value
+        return tuple(eval_grid_expr(e, launch_values) for e in site.grids[last[0]])
 
     entry = site.source_tuner or site.jit_fn
     try:
@@ -991,7 +1280,7 @@ def execute_fallback(site, *ffi_args):
                     caller_key,
                     site.semantic_epoch(),
                 )
-            else:
+            elif supported_launch(spec):
                 gm._pending_dispatch_update = (site, spec, observed_key)
     finally:
         for name, empty in (
@@ -1039,7 +1328,14 @@ def _abi_specialization(specialization):
 def emit_case(dispatch, index, operands, spec):
     block = dispatch.regions[index].blocks.append()
     with ir.InsertionPoint(block):
+        operands = list(operands)
+        for i, value in _config_values(spec).items():
+            operands[i] = constant(value)
+        cluster = _effective_cluster(spec)
         grid = [emit_grid_expr(e, operands) for e in spec.grid]
+        for axis, c in enumerate(cluster):
+            if c != 1:
+                grid[axis] = arith.muli(grid[axis], native(constant(c)))
         block_dims = [native(constant(v)) for v in spec.block]
         shared = arith.trunci(
             ir.IntegerType.get_signless(32), native(constant(spec.shared))
@@ -1049,16 +1345,11 @@ def emit_case(dispatch, index, operands, spec):
             ir.Attribute.parse(f"@{spec.binary_name}::@{spec.kernel_name}"),
             *grid,
             *block_dims,
-            [
-                constant(spec.specializations[i][1])
-                if i in spec.config_indices
-                else value
-                for i, value in enumerate(operands[: len(spec.specializations)])
-            ],
+            operands[: len(spec.specializations)],
             ir.ArrayAttr.get([specialization_attr(s) for s in spec.specializations]),
-            cluster_size_x=native(constant(spec.cluster[0])),
-            cluster_size_y=native(constant(spec.cluster[1])),
-            cluster_size_z=native(constant(spec.cluster[2])),
+            cluster_size_x=native(constant(cluster[0])),
+            cluster_size_y=native(constant(cluster[1])),
+            cluster_size_z=native(constant(cluster[2])),
             dynamic_shared_memory_size=shared,
         )
         tvm_ffi.api.DispatchYieldOp(launched)
@@ -1335,90 +1626,87 @@ def emit_function_route_fallback(dispatch, operands, name, num_words):
         tvm_ffi.api.DispatchYieldOp(branch.results[0])
 
 
-def compile_launcher(site, spec):
-    ctx = ir.Context()
-    register_all_dialects(ctx)
-    register_all_passes()
-    body_key = canonical_body_key(site, spec)
-    export_name = f"launcher_{hashlib.sha256(repr(body_key).encode()).hexdigest()}"
-    with ctx, ir.Location.unknown(ctx):
-        module = ir.Module.create()
-        insert_binary(module, spec)
-        any_type = tvm_ffi.api.AnyType.get()
-        with ir.InsertionPoint(module.body):
-            fn_op = tvm_ffi.api.FuncOp(
-                export_name,
-                ir.TypeAttr.get(
-                    ir.FunctionType.get(
-                        [ir.Type.parse(t) for t in site.arg_schema.mlir_types],
-                        [any_type],
-                    )
-                ),
-                sym_visibility=ir.StringAttr.get("public"),
+def emit_dynamic_hit_region(
+    dispatch, dispatch_values, site, grid_catalog, layout_catalog
+):
+    """Select grid and parameter packing independently, borrowing the route lease."""
+    ptr = ir.Type.parse("!llvm.ptr")
+    i64 = ir.IntegerType.get_signless(64)
+    result = dispatch.result.type
+    block = dispatch.regions[1].blocks.append(ptr, *([i64] * 10), ptr, i64)
+    fn, grid_id, abi_id, *metadata, lease, device = block.arguments
+
+    def matches(value, index):
+        return arith.cmpi(arith.CmpIPredicate.eq, value, arith.constant(i64, index))
+
+    def reject():
+        return tvm_ffi.monad.FailOp([result]).results[0]
+
+    def choose(condition, yes, no):
+        branch = scf.IfOp(condition, [result], has_else=True)
+        with ir.InsertionPoint(branch.then_block):
+            scf.yield_([yes()])
+        with ir.InsertionPoint(branch.else_block):
+            scf.yield_([no()])
+        return branch.results[0]
+
+    def launch(grid, specs, indexed=False):
+        operands = []
+        for source, spec in specs:
+            value = (
+                constant(source[2])
+                if isinstance(source, tuple)
+                else dispatch_values[source]
             )
-            block = fn_op.add_entry_block()
-            with ir.InsertionPoint(block):
-                operands = [None] * (
-                    len(site.arg_schema.dispatch_indices)
-                    + len(site.arg_schema.config_only_indices)
-                )
-                for pos, index in enumerate(site.arg_schema.dispatch_indices):
-                    operands[index] = block.arguments[pos]
-                for index in site.arg_schema.config_only_indices:
-                    operands[index] = constant(spec.specializations[index][1])
-                grid = [emit_grid_expr(e, operands) for e in spec.grid]
-                dims = [native(constant(v)) for v in spec.block]
-                shared = arith.trunci(
-                    ir.IntegerType.get_signless(32), native(constant(spec.shared))
-                )
-                result = tvm_ffi.api.kernel_launch(
-                    tvm_ffi.monad.ResultType.get(tvm_ffi.abi.NoneType.get()),
-                    ir.Attribute.parse(f"@{spec.binary_name}::@{spec.kernel_name}"),
-                    *grid,
-                    *dims,
-                    operands[: len(spec.specializations)],
-                    ir.ArrayAttr.get(
-                        [
-                            specialization_attr(_abi_specialization(s))
-                            for s in spec.specializations
-                        ]
-                    ),
-                    cluster_size_x=native(constant(spec.cluster[0])),
-                    cluster_size_y=native(constant(spec.cluster[1])),
-                    cluster_size_z=native(constant(spec.cluster[2])),
-                    dynamic_shared_memory_size=shared,
-                )
-                success, _ = tvm_ffi.monad.unpack(result)
-                outcome = scf.IfOp(success, [any_type], has_else=True)
-                with ir.InsertionPoint(outcome.then_block):
-                    scf.yield_([tvm_ffi.api.upcast(any_type, constant(None))])
-                with ir.InsertionPoint(outcome.else_block):
-                    scf.yield_(
-                        [
-                            tvm_ffi.api.upcast(
-                                any_type, tvm_ffi.api.exception("LauncherGuardMatch")
-                            )
-                        ]
-                    )
-                tvm_ffi.api.return_(tvm_ffi.abi.constant_bool(True), outcome.results[0])
-        module.operation.verify()
-        passmanager.PassManager.parse("builtin.module(trident-lowering-pipeline)").run(
-            module.operation
+            if indexed:
+                # A narrow candidate must not impose its range check on a
+                # different, wider slot selected by this record.
+                kind = dict(spec[1])["kind"]
+                if kind in ("i8", "i16", "i32"):
+                    if not isinstance(value.type, ir.IntegerType):
+                        value = native(value)
+                    if str(value.type) != kind:
+                        value = arith.trunci(ir.Type.parse(kind), value)
+            operands.append(value)
+        attrs = ir.ArrayAttr.get([specialization_attr(s) for _, s in specs])
+        args = (fn, *grid, *metadata, device, operands, attrs)
+        if indexed:
+            return tvm_ffi.api.dynamic_indexed_kernel_launch(result, lease, *args)
+        return tvm_ffi.api.dynamic_kernel_launch(result, *args)
+
+    def select_abi(grid):
+        return choose(
+            matches(abi_id, 0),
+            lambda: launch(grid, layout_catalog.entries[0].specs),
+            lambda: choose(
+                matches(abi_id, -1),
+                lambda: launch(grid, layout_catalog.candidate_specs, indexed=True),
+                reject,
+            ),
         )
-        engine = ExecutionEngine(
-            module, opt_level=3, shared_libs=find_runtime_libraries()
-        )
-        engine.initialize()
-        ptr = engine.raw_lookup(f"__tvm_ffi_{export_name}")
-        if not ptr:
-            raise RuntimeError(f"missing packed entry {export_name}")
-        fn = runtime.Function.__from_mlir_packed_safe_call__(
-            ptr, keep_alive_object=engine
-        )
-    site.launcher_compile_count += 1
-    owner = site.owner()
-    if owner is not None:
-        owner._launcher_compile_count += 1
-    return LauncherRecord(
-        body_key, spec.cubin, site.arg_schema, engine, fn, export_name
-    )
+
+    def dimensions(entry):
+        return [emit_grid_expr(expr, dispatch_values) for expr in entry]
+
+    with ir.InsertionPoint(block):
+        entries = grid_catalog.entries
+        if len(entries) == 1:
+            outcome = choose(
+                matches(grid_id, 0), lambda: select_abi(dimensions(entries[0])), reject
+            )
+        else:
+            i1 = ir.IntegerType.get_signless(1)
+            switch = scf.IndexSwitchOp(
+                [i64, i64, i64, i1],
+                arith.index_cast(ir.IndexType.get(), grid_id),
+                list(range(len(entries))),
+            )
+            with ir.InsertionPoint(switch.default_block):
+                zero = arith.constant(i64, 0)
+                scf.yield_([zero, zero, zero, arith.constant(i1, False)])
+            for index, entry in enumerate(entries):
+                with ir.InsertionPoint(switch.case_block(index)):
+                    scf.yield_([*dimensions(entry), arith.constant(i1, True)])
+            *grid, valid = switch.results
+            outcome = choose(valid, lambda: select_abi(grid), reject)
+        tvm_ffi.api.DispatchYieldOp(outcome)

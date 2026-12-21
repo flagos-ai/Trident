@@ -1,6 +1,7 @@
 // Part of the Trident project, under the MIT License.
 // SPDX-License-Identifier: MIT
 
+include "mlir/Dialect/LLVMIR/LLVMOpBase.td"
 include "trident/core/Dialect/TVMFFI/API/IR/TVMFFIOpBase.td"
 
 class TVMFFIAPI_TensorIndexedMetadataOp<string mnemonic>
@@ -325,8 +326,8 @@ def TVMFFIAPI_DispatchYieldOp
 }
 
 def TVMFFIAPI_TritonDispatchOp : TVMFFIAPI_Op<"triton_dispatch"> {
-  let summary = "Dispatch among multiple specialized Triton launch cases with "
-                "a trailing fallback region";
+  let summary = "Dispatch cases with trailing fallback, or a routed fallback "
+                "with optional hit region";
   let arguments = (ins Variadic<AnyTypeOf<[TVMFFIAPI_KernelOperandType,
                                            AnyInteger]>>:$dispatchOperands,
       ArrayAttr:$cases,
@@ -597,4 +598,43 @@ def TVMFFIAPI_RouteTryCallOp
   let hasVerifier = 1;
   let assemblyFormat = "$map `,` $hash `,` `[` $words `]` `(` $args `)` "
                        "attr-dict `:` functional-type(operands, results)";
+}
+
+def TVMFFIAPI_DynamicKernelLaunchOp : TVMFFIAPI_Op<"dynamic_kernel_launch"> {
+  let summary = "Launch a borrowed kernel handle";
+  let arguments = (ins LLVM_AnyPointer:$function, I64:$gridSizeX,
+      I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX, I64:$blockSizeY,
+      I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY, I64:$clusterSizeZ,
+      I64:$dynamicSharedMemorySize, I64:$launchKind, I64:$expectedDevice,
+      Variadic<AnyType>:$kernelOperands,
+      TVMFFIAPI_KernelSpecializationArrayAttr:$specializations);
+  let results = (outs TVMFFI_ResultType:$result);
+  let hasVerifier = 1;
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+}
+
+def TVMFFIAPI_DynamicIndexedKernelLaunchOp
+    : TVMFFIAPI_Op<"dynamic_indexed_kernel_launch"> {
+  let summary =
+      "Launch a borrowed kernel handle using the leased source-slot map";
+  let arguments = (ins LLVM_AnyPointer:$lease, LLVM_AnyPointer:$function,
+      I64:$gridSizeX, I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX,
+      I64:$blockSizeY, I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY,
+      I64:$clusterSizeZ, I64:$dynamicSharedMemorySize, I64:$launchKind,
+      I64:$expectedDevice, Variadic<AnyType>:$kernelOperands,
+      TVMFFIAPI_KernelSpecializationArrayAttr:$specializations);
+  let results = (outs TVMFFI_ResultType:$result);
+  let hasVerifier = 1;
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+}
+
+def TVMFFIAPI_RouteInstallRecordOp : TVMFFIAPI_Op<"route.install_record"> {
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$hash,
+      TVMFFIAPI_AnyValue:$record, Variadic<I64>:$words);
+  let results = (outs I32:$status);
+  let hasVerifier = 1;
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
 }

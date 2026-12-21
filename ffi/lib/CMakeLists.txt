@@ -12,10 +12,11 @@ find_library(
 
 add_library(TridentFFI SHARED Exception.cc Runtime.cc)
 target_include_directories(TridentFFI PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(TridentFFI SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(
   TridentFFI
   PUBLIC ${TORCH_LIBRARIES} tvm_ffi::header
-  PRIVATE Python3::Python ${TRIDENT_TORCH_PYTHON_LIBRARY} tvm_ffi::shared)
+  PRIVATE ${CMAKE_DL_LIBS} Python3::Python ${TRIDENT_TORCH_PYTHON_LIBRARY} tvm_ffi::shared)
 
 # --------------------------------------------------------------------------- #
 # ATen operator wrappers exposed through the TVM FFI global function table.

@@ -1,9 +1,9 @@
 # Part of the Trident project, under the MIT License.
 # SPDX-License-Identifier: MIT
 
-"""Section 5 acceptance tests for the default module-global Function Map.
+"""Acceptance tests for dynamic kernel launch through the Host Function Map.
 
-CUDA tests exercise the real Host and standalone Launchers. CPU native packed
+CUDA tests exercise Host launches and GPU resource ownership. CPU native packed
 error, concurrency, destruction, and partial-init coverage lives alongside these
 in test.unit.test_function_map_runtime; unavailable CUDA is explicitly skipped.
 """
@@ -20,9 +20,10 @@ import torch
 import trident
 import triton
 import triton.language as tl
+import tvm_ffi as runtime
 from trident.triton_dispatch import (
     ArgSchema,
-    LauncherRecord,
+    KernelRecord,
     PendingDispatchCase,
     canonical_body_key,
     compute_route_key,
@@ -252,10 +253,18 @@ class FunctionMapIdentityTest(unittest.TestCase):
         )
         self.assertNotEqual(key, canonical_body_key(rebound, spec))
 
-    def test_launcher_record_has_no_host_or_site_back_reference(self):
+    def test_kernel_record_has_no_host_or_site_back_reference(self):
         self.assertEqual(
-            {field.name for field in fields(LauncherRecord)},
-            {"body_key", "cubin", "schema", "engine", "fn", "export_name"},
+            {field.name for field in fields(KernelRecord)},
+            {
+                "body_key",
+                "cubin",
+                "schema",
+                "payload",
+                "layout",
+                "grid",
+                "kernel_entry",
+            },
         )
 
 
@@ -284,19 +293,18 @@ class FunctionMapLaunchTest(unittest.TestCase):
             compiled._launcher_compile_count,
         )
 
-    def test_host_and_each_launcher_ir_and_callable_exports(self):
+    def test_host_ir_and_callable_exports(self):
         import trident.backend as backend
-        import trident.triton_dispatch as dispatch
 
         captured = []
-        original = dispatch.ExecutionEngine
+        original = backend.ExecutionEngine
 
         def engine(module, **kwargs):
             captured.append(str(module))
             return original(module, **kwargs)
 
         compiled = trident.jit(three_body_wrapper)
-        with patch.object(dispatch, "ExecutionEngine", side_effect=engine):
+        with patch.object(backend, "ExecutionEngine", side_effect=engine):
             self.check_copy(compiled, 1266)
             self.check_copy(compiled, 1248)
             self.check_copy(compiled, 2048, block=256)
@@ -305,17 +313,17 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.assertIn("function_route", source)
         self.assertIn("cases = []", source)
         self.assertNotIn("gpu.binary", source)
-        self.assertNotIn("kernel_launch", source)
-        host_modules = []
-        host_engine = backend.ExecutionEngine
-
-        def capture_host(module, **kwargs):
-            host_modules.append(str(module))
-            return host_engine(module, **kwargs)
-
-        with patch.object(backend, "ExecutionEngine", side_effect=capture_host):
-            compiled.executor = compiled.stub_compile()
-        [host] = host_modules
+        self.assertIn("dynamic_kernel_launch", source)
+        self.assertIn("dynamic_indexed_kernel_launch", source)
+        [host] = captured
+        for symbol in (
+            "trident_route_lookup_v3",
+            "trident_route_release_v3",
+            "trident_route_install_v3",
+            "mgpuLaunchKernel",
+        ):
+            self.assertIn(f"@{symbol}", host)
+        self.assertNotIn("__tvm_ffi_launcher_", host)
         self.assertIn("__tvm_ffi_install_", host)
         for forbidden in (
             "gpu.binary",
@@ -332,25 +340,27 @@ class FunctionMapLaunchTest(unittest.TestCase):
             self.assertTrue(version.engine.raw_lookup(f"__tvm_ffi_{symbol}"))
         self.assertIsNone(version.clearer())
         for key, record in version.routes.items():
-            self.assertIsNone(version.installer(*key, record.fn))
+            self.assertIsNone(version.installer(*key, record.payload))
         self.check_copy(compiled, 1266)
-        self.assertEqual(len(captured), 3)
-        records = list(version.bodies.values())
-        for text, record in zip(captured, records, strict=True):
-            self.assertIn(record.export_name, text)
-            for other in records:
-                if other is not record:
-                    self.assertNotIn(other.export_name, text)
-            for forbidden in (
-                "main_0",
-                "function_route",
-                "triton_dispatch",
-                site.fallback_name,
-                "__tvm_ffi_install_",
-                "__trident_get_routes",
-            ):
-                self.assertNotIn(forbidden, text)
-            self.assertEqual(text.count("llvm.func @__tvm_ffi_launcher_"), 1)
+
+    def test_kernel_resources_unload_after_graph_collection(self):
+        stats = runtime.get_global_func("trident.runtime.kernel_resource_stats")
+        gc.collect()
+        before = stats()
+        compiled = trident.jit(three_body_wrapper)
+        for n in (1266, 1248, 1264, 2048):
+            self.check_copy(compiled, n, block=256 if n == 2048 else 512)
+        torch.cuda.synchronize()
+        loads = stats()["modules_loaded"] - before["modules_loaded"]
+        self.assertEqual(
+            loads, len(self.routed_site(compiled).active_function_version.resources)
+        )
+        self.assertGreater(loads, 0)
+        del compiled
+        gc.collect()
+        self.assertEqual(
+            stats()["modules_unloaded"] - before["modules_unloaded"], loads
+        )
 
     def test_dynamic_grid_exact_write_range_and_alias(self):
         compiled = trident.jit(dynamic_increment_wrapper)
@@ -391,64 +401,53 @@ class FunctionMapLaunchTest(unittest.TestCase):
             self.assertEqual(eval_grid_expr(spec.grid[0], values), expected)
 
     def test_old_body_new_key_then_new_body_preserves_all_routes(self):
-        compiled = trident.jit(three_body_wrapper)
-        self.check_copy(compiled, 1266)
-        self.check_copy(compiled, 1248)
-        site = self.routed_site(compiled)
-        version = site.active_function_version
-        self.assertIn((90, 1, 1, 1), version.routes)
-        self.assertIn((89, 1, 1, 1), version.routes)
-        self.assertNotIn((91, 1, 1, 1), version.routes)
-        self.assertNotEqual(
-            version.routes[(90, 1, 1, 1)].cubin, version.routes[(89, 1, 1, 1)].cubin
+        from trident.core.execution_engine import ExecutionEngine
+
+        creations = []
+        initialize = ExecutionEngine.__init__
+
+        def track(engine, *args, **kwargs):
+            creations.append(type(engine))
+            initialize(engine, *args, **kwargs)
+
+        rows = (
+            (1266, 1, 1, 0),
+            (1248, 2, 2, 1),
+            (1264, 3, 2, 2),
+            (1264, 3, 2, 2),
+            (2048, 4, 3, 3),
+            (2048, 4, 3, 3),
         )
-        before = self.counts(compiled)
-        module = compiled._sub_modules[0]
-        executor = compiled.executor
-        self.assertEqual(len(version.bodies), 2)
-        fallback = site.fallback_call_count
-        with (
-            patch(
-                "trident.backend.compile_launcher",
-                side_effect=AssertionError("unexpected launcher compile"),
-            ) as launcher,
-            patch(
-                "trident.backend.ExecutionEngine",
-                side_effect=AssertionError("unexpected Host engine"),
-            ) as host,
-            patch(
-                "trident.triton_dispatch.ExecutionEngine",
-                side_effect=AssertionError("unexpected launcher engine"),
-            ) as engine,
-            patch.object(
-                compiled,
-                "_compile_host_module",
-                side_effect=AssertionError("unexpected Host compile"),
-            ) as rebuild,
-        ):
-            for n, delta in ((1266, 0), (1264, 1), (1264, 1), (1266, 1)):
-                self.check_copy(compiled, n)
-                self.assertEqual(site.fallback_call_count, fallback + delta)
-            for spy in (launcher, host, engine, rebuild):
-                spy.assert_not_called()
-        self.assertIs(version.routes[(91, 1, 1, 1)], version.routes[(89, 1, 1, 1)])
-        self.assertEqual(self.counts(compiled), before)
-        self.assertIs(compiled._sub_modules[0], module)
-        self.assertIs(compiled.executor, executor)
-        self.assertIs(site.active_function_version, version)
-        self.assertEqual(len(version.routes), 3)
-        old_routes = dict(version.routes)
-        fallback = site.fallback_call_count
-        for _ in range(2):
-            self.check_copy(compiled, 2048, block=256)
-        self.assertEqual(site.fallback_call_count, fallback + 1)
-        self.assertEqual(self.counts(compiled), (before[0], before[1] + 1))
-        self.assertEqual(len(version.bodies), 3)
-        for key, record in old_routes.items():
-            self.assertIs(version.routes[key], record)
-        for n in (1266, 1248, 1264):
-            self.check_copy(compiled, n)
-        self.assertEqual(site.fallback_call_count, fallback + 1)
+        with patch.object(ExecutionEngine, "__init__", track):
+            compiled = trident.jit(three_body_wrapper)
+            previous = {}
+            for n, routes, bodies, misses in rows:
+                x, y = self.check_copy(compiled, n, block=256 if n == 2048 else 512)
+                self.assertNotEqual(x.data_ptr(), y.data_ptr())
+                site = self.routed_site(compiled)
+                if not previous:
+                    module = compiled._sub_modules[0]
+                    executor = compiled.executor
+                    version = site.active_function_version
+                self.assertIs(compiled._sub_modules[0], module)
+                self.assertIs(compiled.executor, executor)
+                self.assertIs(site.active_function_version, version)
+                self.assertEqual(len(version.routes), routes)
+                self.assertEqual(len(version.bodies), bodies)
+                self.assertEqual(site.fallback_call_count, misses)
+                self.assertEqual(self.counts(compiled), (1, 0))
+                self.assertEqual(len(creations), 1)
+                for key, record in previous.items():
+                    self.assertIs(version.routes[key], record)
+                previous = dict(version.routes)
+            self.assertIs(version.routes[(91, 1, 1, 1)], version.routes[(89, 1, 1, 1)])
+            self.assertNotEqual(
+                version.routes[(90, 1, 1, 1)].cubin, version.routes[(89, 1, 1, 1)].cubin
+            )
+            for n in (1266, 1248, 1264, 2048):
+                self.check_copy(compiled, n, block=256 if n == 2048 else 512)
+            self.assertEqual(site.fallback_call_count, 3)
+            self.assertEqual(len(creations), 1)
 
     def test_wide_three_align32_and_four_fields_exceed_63bit_budget(self):
         compiled = trident.jit(wide_wrapper)
@@ -571,14 +570,14 @@ class FunctionMapLaunchTest(unittest.TestCase):
             torch.testing.assert_close(x, torch.ones_like(x))
         site = self.routed_site(compiled)
         routes = dict(site.active_function_version.routes)
-        for target in ("compile_launcher", "installer"):
+        for target in ("prepare_record", "installer"):
             with self.subTest(target=target):
                 context = (
                     patch(
-                        "trident.backend.compile_launcher",
-                        side_effect=RuntimeError("injected compile failure"),
+                        "trident.backend.prepare_record",
+                        side_effect=RuntimeError("injected preparation failure"),
                     )
-                    if target == "compile_launcher"
+                    if target == "prepare_record"
                     else patch.object(
                         site.active_function_version,
                         "installer",

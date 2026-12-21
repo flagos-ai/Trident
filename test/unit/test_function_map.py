@@ -16,7 +16,7 @@ import triton
 import tvm_ffi as runtime
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
-from trident.backend import TridentGraphModule
+from trident.backend import TridentGraphModule, install_observation
 from trident.core import ir, register_all_dialects
 from trident.triton_dispatch import (
     ArgSchema,
@@ -28,7 +28,12 @@ from trident.triton_dispatch import (
     compute_route_key,
     route_key_for_capture,
     FunctionRouteVersion,
-    LauncherRecord,
+    KernelRecord,
+    GridCatalog,
+    LayoutCatalog,
+    make_launch_layout,
+    launch_kind,
+    supported_launch,
     PendingDispatchCase,
     build_function_route_spec,
     _operand_jit_compatible,
@@ -54,10 +59,18 @@ def make_site(names=("m",)):
             indices,
         ),
         device=0,
+        kernel_load_count=0,
+        names=names,
+        seed_spec=replace(make_spec(), specializations=(("constant", 1),) * len(names)),
+        configs=(),
+        grids=(make_spec().grid,),
+        grid_config_kwargs=(),
         source_tuner=None,
         semantic_epoch=lambda: ("epoch",),
         same_semantic_epoch=lambda: True,
     )
+    site.grid_catalog = GridCatalog(site)
+    site.layout_catalog = LayoutCatalog(site)
     site.active_function_version = FunctionRouteVersion(
         site, object(), Mock(return_value=None), Mock(), site.semantic_epoch()
     )
@@ -80,13 +93,14 @@ def make_spec():
 
 
 def record_for(site, spec):
-    return LauncherRecord(
+    return KernelRecord(
         canonical_body_key(site, spec),
         spec.cubin,
         site.arg_schema,
         object(),
-        Mock(),
-        "launcher",
+        make_launch_layout(site, spec),
+        spec.grid,
+        object(),
     )
 
 
@@ -143,6 +157,210 @@ class FunctionMapUnitTest(unittest.TestCase):
                     site, spec, dynamic, observed, schema, "unit"
                 )
         return site, spec, info
+
+    def test_grid_catalog_preserves_recipes_and_grid_only_slots(self):
+        site = make_site()
+        one = ("const", 1)
+        count = ("operand", 2)
+        formula = ("op", "cdiv", count, ("operand", 1))
+        grid = (formula, ("operand", 0), one)
+        site.names = ("m", "BLOCK")
+        site.arg_schema = ArgSchema(
+            (0, 2), ("m", "grid_0"), ("!tvm_ffi_abi.int",) * 2, (1,)
+        )
+        site.configs = tuple(triton.Config({"BLOCK": v}) for v in (16, 16, 32, 64))
+        site.grid_config_kwargs = tuple(tuple(c.kwargs.items()) for c in site.configs)
+        # At count=1 both divisions and the literal produce one.
+        site.grids = (grid, grid, grid, (one, ("operand", 0), one))
+        site.seed_spec = replace(
+            make_spec(),
+            grid=grid,
+            specializations=(("constant", 1), ("constant", 16)),
+            config_indices=(1,),
+        )
+        catalog = GridCatalog(site)
+        self.assertEqual(catalog.fingerprint, GridCatalog(site).fingerprint)
+        self.assertEqual(len(catalog.entries), 3)
+        self.assertEqual(
+            catalog.entries[0], (("op", "cdiv", count, ("const", 16)), *grid[1:])
+        )
+        for block, expected in ((16, 0), (32, 1), (128, None)):
+            spec = replace(
+                site.seed_spec, specializations=(("constant", 1), ("constant", block))
+            )
+            self.assertEqual(catalog.resolve(grid, spec), expected)
+        self.assertEqual(catalog.resolve(site.grids[-1], site.seed_spec), 2)
+        self.assertIsNone(catalog.resolve((count, *grid[1:]), site.seed_spec))
+        self.assertEqual(make_launch_layout(site, site.seed_spec).params, ())
+
+    def test_layout_catalog_materializes_only_native_parameters(self):
+        site = make_site()
+        catalog = site.layout_catalog
+        seed = make_launch_layout(site, site.seed_spec)
+        self.assertEqual(seed.params, ())
+        self.assertEqual(seed.guards, ((0, ("constant", 1)),))
+        self.assertEqual(catalog.resolve(seed)[0], 0)
+        indices = []
+        for kind in ("i32", "i64"):
+            variable = ("variable", (("kind", kind),))
+            spec = replace(site.seed_spec, specializations=(variable,))
+            layout = make_launch_layout(site, spec)
+            self.assertEqual(layout.params, ((0, variable),))
+            abi_id, (slot,) = catalog.resolve(layout)
+            self.assertEqual(abi_id, -1)
+            self.assertEqual(catalog.candidate_specs[slot], layout.params[0])
+            indices.append(slot)
+            bound = replace(spec, specializations=(("variable_const", variable[1], 1),))
+            self.assertEqual(make_launch_layout(site, bound).params, layout.params)
+        self.assertNotEqual(*indices)
+        invalid = replace(
+            site.seed_spec, specializations=(("variable", (("kind", "f32"),)),)
+        )
+        with self.assertRaises(ValueError):
+            make_launch_layout(site, invalid)
+
+    def test_indexed_scalar_types_and_config_bindings(self):
+        site = make_site(("flag", "scale", "n", "BLOCK"))
+        site.arg_schema = ArgSchema(
+            (0, 1, 2),
+            site.names[:3],
+            ("!tvm_ffi_abi.bool", "!tvm_ffi_abi.float", "!tvm_ffi_abi.int"),
+            (3,),
+        )
+        site.configs = tuple(triton.Config({"BLOCK": n}) for n in (16, 32))
+
+        def spec(width, block):
+            return replace(
+                make_spec(),
+                config_indices=(3,),
+                specializations=(
+                    ("variable", (("kind", "i1"),)),
+                    ("variable", (("kind", width),)),
+                    ("variable", (("kind", "i16"), ("is_unsigned", True))),
+                    ("variable_const", (("kind", "i32"),), block),
+                ),
+            )
+
+        site.seed_spec = spec("f32", 16)
+        catalog = LayoutCatalog(site)
+        changed = make_launch_layout(site, spec("f64", 32))
+        self.assertTrue(dict(changed.params[2][1][1])["is_unsigned"])
+        abi, slots = catalog.resolve(changed)
+        self.assertEqual(abi, -1)
+        selected = [catalog.candidate_specs[i] for i in slots]
+        self.assertEqual(
+            [dict(s[1])["kind"] for _, s in selected], ["i1", "f64", "i16", "i32"]
+        )
+        self.assertEqual(selected[-1][0], ("config", 3, 32))
+        self.assertIsNone(catalog.resolve(make_launch_layout(site, spec("f64", 64))))
+
+    def test_layout_preserves_tensor_dtype_and_parameter_order(self):
+        site = make_site(("x", "n"))
+        site.arg_schema = replace(
+            site.arg_schema, mlir_types=("!tvm_ffi_abi.tensor", "!tvm_ffi_abi.int")
+        )
+        pointer = (
+            ("kind", "!llvm.ptr"),
+            ("dtype_code", 2),
+            ("dtype_bits", 32),
+            ("dtype_lanes", 1),
+        )
+        integer = ("variable", (("kind", "i32"),))
+        site.seed_spec = replace(
+            make_spec(),
+            specializations=(("variable", pointer + (("divisibility", 16),)), integer),
+        )
+        catalog = LayoutCatalog(site)
+        layout = make_launch_layout(site, site.seed_spec)
+        self.assertEqual(layout.params, ((0, ("variable", pointer)), (1, integer)))
+        unaligned = replace(
+            site.seed_spec,
+            specializations=(("variable", pointer + (("not_divisible", 16),)), integer),
+        )
+        self.assertEqual(make_launch_layout(site, unaligned), layout)
+        changed = replace(
+            site.seed_spec,
+            specializations=(
+                ("variable", pointer[:2] + (("dtype_bits", 16), pointer[-1])),
+                integer,
+            ),
+        )
+        self.assertIsNone(catalog.resolve(make_launch_layout(site, changed)))
+
+    def test_unsupported_metadata_and_unknown_grid_are_rejected_before_load(self):
+        site = make_site()
+        version = site.active_function_version
+        with patch("trident.backend.runtime.get_global_func") as lookup:
+            for field in ("requires_scratch", "launch_cooperative_grid", "launch_pdl"):
+                spec = replace(site.seed_spec, **{field: True})
+                self.assertFalse(supported_launch(spec))
+                with self.assertRaises(ValueError):
+                    install_observation(version, (90,), spec)
+            with self.assertRaises(ValueError):
+                install_observation(
+                    version, (90,), replace(site.seed_spec, grid=(("const", 7),) * 3)
+                )
+            lookup.assert_not_called()
+        version.installer.assert_not_called()
+        self.assertFalse(version.resources)
+        clustered = replace(site.seed_spec, num_ctas=2)
+        self.assertEqual(launch_kind(clustered), 1)
+        self.assertEqual(canonical_body_key(site, clustered).cluster, (2, 1, 1))
+
+    def test_resources_are_version_local_and_verified(self):
+        with self.compiled_host() as (gm, site, old, install):
+            spec = replace(site.seed_spec, block=(64, 1, 1))
+            install_observation(old, (91,), spec)
+            self.assertEqual(len(old.bodies), 2)
+            self.assertEqual(len(old.resources), 1)
+            self.assertIs(
+                old.routes[(90,)].kernel_entry, old.routes[(91,)].kernel_entry
+            )
+            self.assertEqual(gm._kernel_load_count, 1)
+            # Simulate two distinct byte strings with the same length and digest.
+            collision = replace(spec, block=(128, 1, 1), cubin=b"BINARY")
+            forged = replace(
+                canonical_body_key(site, collision),
+                cubin_sha256=old.routes[(90,)].body_key.cubin_sha256,
+            )
+            with (
+                patch("trident.backend.canonical_body_key", return_value=forged),
+                self.assertRaisesRegex(RuntimeError, "collision"),
+            ):
+                install_observation(old, (92,), collision)
+            self.assertEqual(install.call_count, 2)
+            self.assertNotIn((92,), old.routes)
+            old.invalidate()
+            self.assertFalse(old.resources)
+            self.assertFalse(old.bodies)
+            self.assertFalse(old.routes)
+
+    def test_replay_remaps_grid_and_abi_without_loading(self):
+        with self.compiled_host() as (gm, site, old, install):
+            original = old.routes[site.seed_key]
+            site.configs = (triton.Config({"BLOCK": 32}), triton.Config({"BLOCK": 64}))
+            site.grid_config_kwargs = tuple(
+                tuple(c.kwargs.items()) for c in site.configs
+            )
+            site.grids = ((("const", 2),) * 3, site.seed_spec.grid)
+            site.seed_spec = replace(
+                site.seed_spec, specializations=(("variable", (("kind", "i32"),)),)
+            )
+            site.grid_catalog = GridCatalog(site)
+            site.layout_catalog = LayoutCatalog(site)
+            with patch(
+                "trident.backend.runtime.get_global_func",
+                return_value=Mock(return_value=object()),
+            ) as lookup:
+                gm.stub_compile()
+            lookup.assert_called_once_with("trident.runtime.make_launch_record")
+            args = lookup.return_value.call_args.args
+            self.assertEqual(args[1:3], (1, -1))
+            self.assertEqual(args[7], ())
+            replay = site.active_function_version.routes[site.seed_key]
+            self.assertIs(original.kernel_entry, replay.kernel_entry)
+            self.assertIsNot(original.payload, replay.payload)
+            install.assert_called_with(*site.seed_key, replay.payload)
 
     def test_function_route_attribute_and_site_names(self):
         ctx = ir.Context()
@@ -430,20 +648,21 @@ class FunctionMapUnitTest(unittest.TestCase):
                     fx_operands[2].meta["val"] = coupled
                     self.assertIsNone(build())
 
-    def test_schema_snapshot_and_launcher_has_no_host_reference(self):
+    def test_schema_snapshot_and_kernel_record_has_no_host_reference(self):
         site = make_site()
         version = site.active_function_version
         original = site.arg_schema
         site.arg_schema = replace(original, dispatch_indices=(1,))
         assert version.schema == original
         assert version.schema != site.arg_schema
-        assert {field.name for field in fields(LauncherRecord)} == {
+        assert {field.name for field in fields(KernelRecord)} == {
             "body_key",
             "cubin",
             "schema",
-            "engine",
-            "fn",
-            "export_name",
+            "payload",
+            "layout",
+            "grid",
+            "kernel_entry",
         }
 
     def test_body_identity_includes_bindings_and_symbolic_grid(self):
@@ -494,11 +713,11 @@ class FunctionMapUnitTest(unittest.TestCase):
         record = record_for(site, spec)
         version.routes[(90,)] = record
         version.bodies[record.body_key] = record
-        with patch("trident.backend.compile_launcher") as compile_launcher:
+        with patch("trident.backend.runtime.get_global_func") as lookup:
             for _ in range(2):
                 gm._commit_function_route_update(site, spec, (91,), (91,), ("epoch",))
-        compile_launcher.assert_not_called()
-        version.installer.assert_called_once_with(91, record.fn)
+        lookup.assert_not_called()
+        version.installer.assert_called_once_with(91, record.payload)
         assert version.routes == {(90,): record, (91,): record}
 
     def test_conflict_clears_map_and_disables_future_installs(self):
@@ -519,7 +738,8 @@ class FunctionMapUnitTest(unittest.TestCase):
 
     def test_commit_discards_when_only_last_word_differs(self):
         gm = TridentGraphModule(lambda x: x)
-        site, spec = make_site(("m", "n")), make_spec()
+        site = make_site(("m", "n"))
+        spec = site.seed_spec
         version = site.active_function_version
         record = record_for(site, spec)
         version.routes[(90, 0)] = record
@@ -534,9 +754,9 @@ class FunctionMapUnitTest(unittest.TestCase):
 
     def test_stale_pending_is_discarded(self):
         gm, site = TridentGraphModule(lambda x: x), make_site()
-        with patch("trident.backend.compile_launcher") as compile_launcher:
+        with patch("trident.backend.prepare_record") as prepare_record:
             gm._commit_function_route_update(site, make_spec(), (91,), (91,), ("old",))
-        compile_launcher.assert_not_called()
+        prepare_record.assert_not_called()
         site.active_function_version.installer.assert_not_called()
 
     def check_failed_update_does_not_publish_or_execute_again(self, failure):
@@ -547,16 +767,16 @@ class FunctionMapUnitTest(unittest.TestCase):
             version.installer.side_effect = RuntimeError("install failure")
         with (
             patch(
-                "trident.backend.compile_launcher",
+                "trident.backend.prepare_record",
                 return_value=record,
-                side_effect=RuntimeError("compile failure")
-                if failure == "compile"
+                side_effect=RuntimeError("preparation failure")
+                if failure == "preparation"
                 else None,
             ),
             self.assertWarnsRegex(RuntimeWarning, f"{failure} failure"),
         ):
             gm._commit_function_route_update(site, spec, (91,), (91,), ("epoch",))
-        record.fn.assert_not_called()
+        assert version.resources == {}
         assert version.routes == version.bodies == {}
 
     def test_host_compiles_without_python_source(self):
@@ -603,18 +823,18 @@ class FunctionMapUnitTest(unittest.TestCase):
             gm.stub_compile([modules[0], conflicting])
 
     @contextmanager
-    def compiled_host(self, device=-1, expected_compiles=1):
+    def compiled_host(self, device=-1, expected_loads=1):
         gm = TridentGraphModule(lambda x: x)
         source = tuner(["m"], [align])
         source.fn = Mock(spec=triton.JITFunction)
         site = DispatchSite(
-            owner=gm,
+            owner=weakref.ref(gm),
             host_id=0,
             source_tuner=source,
             jit_fn=source.fn,
             names=("m",),
             configs=(),
-            grids=(),
+            grids=(make_spec().grid,),
             call_indices=(0,),
             call_constants={},
             fallback_name="fallback",
@@ -631,6 +851,8 @@ class FunctionMapUnitTest(unittest.TestCase):
             seed_spec=make_spec(),
             seed_key=(90,),
         )
+        site.grid_catalog = GridCatalog(site)
+        site.layout_catalog = LayoutCatalog(site)
         gm._dispatch_sites = [site]
         with gm.ctx, ir.Location.unknown():
             gm._sub_modules.append(ir.Module.create())
@@ -641,28 +863,31 @@ class FunctionMapUnitTest(unittest.TestCase):
                 side_effect=[install, Mock(), Mock(), install, Mock(), Mock()]
             )
         )
+        load = Mock(side_effect=lambda *args: object())
+        fake_runtime.get_global_func = {
+            "trident.runtime.load_kernel_entry": load,
+            "trident.runtime.make_launch_record": Mock(
+                side_effect=lambda *args: object()
+            ),
+        }.__getitem__
         with (
             patch.object(gm, "_build_dispatcher"),
             patch("trident.backend.passmanager.PassManager"),
             patch("trident.backend.ExecutionEngine"),
             patch("trident.backend.runtime", fake_runtime),
-            patch(
-                "trident.backend.compile_launcher",
-                return_value=record_for(site, site.seed_spec),
-            ) as compile_launcher,
         ):
             self.assertTrue(site.same_semantic_epoch())
             gm.stub_compile()
             old = site.active_function_version
             self.assertIn(site.seed_key, old.routes)
             yield gm, site, old, install
-        self.assertEqual(compile_launcher.call_count, expected_compiles)
+        self.assertEqual(load.call_count, expected_loads)
 
     def test_rebuild_rejects_same_length_incompatible_routes(self):
         for change in ("fields", "residual"):
             with (
                 self.subTest(change=change),
-                self.compiled_host(expected_compiles=2) as (gm, site, old, install),
+                self.compiled_host(expected_loads=2) as (gm, site, old, install),
             ):
                 old.routes[(91,)] = record_for(site, site.seed_spec)
                 route = site.function_route_spec
@@ -708,7 +933,7 @@ class FunctionMapUnitTest(unittest.TestCase):
         self.assertFalse(version.disabled)
         self.assertEqual(version.routes, old.routes)
         self.assertEqual(version.bodies, old.bodies)
-        install.assert_any_call(91, learned.fn)
+        install.assert_any_call(91, learned.payload)
 
     def test_call_keeps_host_alive_through_pending_commit(self):
         gm = TridentGraphModule(lambda x: x)
@@ -790,7 +1015,7 @@ class FunctionMapUnitTest(unittest.TestCase):
                 patch("trident.backend.ExecutionEngine", return_value=engine),
                 patch("trident.backend.runtime", fake_runtime),
                 patch(
-                    "trident.backend.compile_launcher",
+                    "trident.backend.prepare_record",
                     return_value=record_for(site, spec),
                 ),
                 self.assertRaises((RuntimeError, AssertionError)),
@@ -801,8 +1026,8 @@ class FunctionMapUnitTest(unittest.TestCase):
         assert gm.executor == gm.compile
         assert site.active_function_version is None
 
-    def test_failed_launcher_compile(self):
-        self.check_failed_update_does_not_publish_or_execute_again("compile")
+    def test_failed_record_preparation(self):
+        self.check_failed_update_does_not_publish_or_execute_again("preparation")
 
     def test_failed_installer(self):
         self.check_failed_update_does_not_publish_or_execute_again("install")
@@ -847,16 +1072,6 @@ class FunctionMapUnitTest(unittest.TestCase):
 
             return invoke
 
-        def launcher(*args):
-            return LauncherRecord(
-                canonical_body_key(site, spec),
-                spec.cubin,
-                site.arg_schema,
-                Engine(),
-                lambda: None,
-                "launcher",
-            )
-
         fake_runtime = SimpleNamespace(**vars(runtime))
         fake_runtime.Function = SimpleNamespace(__from_mlir_packed_safe_call__=wrap)
         error = None
@@ -867,7 +1082,10 @@ class FunctionMapUnitTest(unittest.TestCase):
                 patch("trident.backend.passmanager.PassManager"),
                 patch("trident.backend.ExecutionEngine", Engine),
                 patch("trident.backend.runtime", fake_runtime),
-                patch("trident.backend.compile_launcher", launcher),
+                patch(
+                    "trident.backend.prepare_record",
+                    return_value=record_for(site, spec),
+                ),
             ):
                 try:
                     gm.stub_compile()
@@ -876,5 +1094,5 @@ class FunctionMapUnitTest(unittest.TestCase):
         assert error is not None and error.__traceback__ is not None
         gc.collect()
         assert clears == [True]
-        assert len(refs) == 2
+        assert len(refs) == 1
         assert all(ref() is None for ref in refs)

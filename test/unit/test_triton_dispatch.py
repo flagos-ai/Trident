@@ -14,8 +14,10 @@ import triton
 import triton.language as tl
 import tvm_ffi as runtime
 from trident.core import ir, register_all_dialects
+from trident.core.dialects import tvm_ffi
 from trident.triton_dispatch import (
     DispatchSite,
+    PendingDispatchCase,
     build_grid_expr,
     build_jit_guard,
     build_tuner_guard,
@@ -23,6 +25,7 @@ from trident.triton_dispatch import (
     clause_attr,
     _SOURCE_TUNERS,
     eligible,
+    emit_case,
     emit_grid_expr,
     eval_grid_expr,
     policy_fingerprint,
@@ -128,6 +131,42 @@ class TritonDispatchUnitTest(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             build_tuner_guard(source, ["N"], [1 << 63])
+
+    def test_case_grid_scales_only_clustered_axes(self):
+        with ir.Context() as ctx:
+            register_all_dialects(ctx)
+            with ir.Location.unknown(), ir.InsertionPoint(ir.Module.create().body):
+                for cluster, ctas, scaled in [
+                    ((1, 1, 1), 1, (False, False, False)),
+                    ((1, 1, 1), 2, (True, False, False)),
+                    ((1, 2, 3), 6, (False, True, True)),
+                ]:
+                    spec = PendingDispatchCase(
+                        (),
+                        (),
+                        b"",
+                        90,
+                        "kernel",
+                        (),
+                        (),
+                        (("const", 7),) * 3,
+                        (32, 1, 1),
+                        0,
+                        cluster,
+                        num_ctas=ctas,
+                    )
+                    dispatch = tvm_ffi.api.TritonDispatchOp(
+                        tvm_ffi.monad.ResultType.get(tvm_ffi.abi.NoneType.get()),
+                        [],
+                        ir.ArrayAttr.get([]),
+                        1,
+                    )
+                    emit_case(dispatch, 0, [], spec)
+                    launch = list(dispatch.regions[0].blocks[0].operations)[-2]
+                    grid = (launch.gridSizeX, launch.gridSizeY, launch.gridSizeZ)
+                    self.assertEqual(
+                        tuple(v.owner.name == "arith.muli" for v in grid), scaled
+                    )
 
     def test_signed_grid_semantics_and_emission(self):
         for a in range(-25, 26):
@@ -352,7 +391,6 @@ class DispatchPublicationTest(unittest.TestCase):
     def test_trial_merges_only_at_matching_fallback(self):
         from dataclasses import replace
         from trident.triton_dispatch import (
-            PendingDispatchCase,
             apply_dispatch_update_to_trial,
             clause_attr,
         )
