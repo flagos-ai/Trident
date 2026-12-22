@@ -1,16 +1,20 @@
-// RUN: trident-core-opt %s --lower-tvm-ffi-api-kernel-launch --verify-each | FileCheck %s --check-prefix=LEASE
+// RUN: trident-core-opt %s --lower-tvm-ffi-api-kernel-launch --verify-each | FileCheck %s --check-prefix=LEASE --implicit-check-not="arith.remsi" --implicit-check-not="arith.cmpi ne"
 // RUN: trident-core-opt %s --trident-lowering-pipeline --verify-each | FileCheck %s --implicit-check-not="!tvm_ffi_" --implicit-check-not="trident_route_try_call" --implicit-check-not="gpu.launch_func" --implicit-check-not="unrealized_conversion_cast"
 
-// The hit selects a layout. Both the launch and its guard rejection feed the
+// The hit selects a layout. Both the launch and its narrowing failure feed the
 // same cleanup, before yielding the Result to the surrounding dispatch.
 // LEASE: tvm_ffi_abi.route.lookup
 // LEASE: cf.cond_br
 // LEASE: cf.cond_br
 // LEASE: %[[LAYOUT:[a-zA-Z0-9_]+]] = scf.if
+// LEASE-NOT: scf.if
+// LEASE-NOT: arith.extsi
 // LEASE: tvm_ffi_abi.dynamic_indexed_native_kernel_launch
 // LEASE: } else {
-// LEASE: tvm_ffi_monad.fail
-// LEASE: } else {
+// LEASE: arith.extsi {{.*}} : i32 to i64
+// LEASE: arith.constant -32768 : i64
+// LEASE: arith.constant 32767 : i64
+// LEASE-NOT: arith.extsi
 // LEASE: %[[CHECKED:[a-zA-Z0-9_]+]] = scf.if
 // LEASE: tvm_ffi_abi.dynamic_native_kernel_launch
 // LEASE: tvm_ffi_monad.pure
@@ -46,13 +50,15 @@
 // CHECK-DAG: llvm.call @trident_route_clear
 
 #field = #tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 9223372036854775807, strategy = "exact", jit_mode = "none">
+#byte = #tvm_ffi_api.variable_specialization<kind = i8, is_unsigned = true>
+#short = #tvm_ffi_api.variable_specialization<kind = i16>
 #narrow = #tvm_ffi_api.variable_specialization<kind = i32>
 !result = !tvm_ffi_monad.result<!tvm_ffi_abi.none>
 
 module {
   func.func @host(%m: !tvm_ffi_abi.int) -> !result {
     %r = tvm_ffi_api.triton_dispatch (%m) : (!tvm_ffi_abi.int)
-      cases = [] function_route = #tvm_ffi_api.function_route<site = "dynamic", fields = [#field], residual_guards = []> -> !result regions {
+      function_route = #tvm_ffi_api.function_route<site = "dynamic", fields = [#field]> -> !result regions {
     ^bb0(%learn: i1, %word: i64):
       %learn_arg = tvm_ffi_abi.to %learn : i1 -> !tvm_ffi_abi.bool
       %arg = tvm_ffi_abi.to %word : i64 -> !tvm_ffi_abi.int
@@ -65,13 +71,17 @@ module {
       %neg = arith.constant -1 : i64
       %gx = arith.addi %grid, %one : i64
       %indexed = arith.cmpi eq, %abi, %neg : i64
+      %packed = arith.constant 200 : i8
+      %slot = arith.trunci %grid : i64 to i32
       %launch = scf.if %indexed -> (!result) {
-        %i = tvm_ffi_api.dynamic_indexed_kernel_launch %lease, %fn, %gx, %one, %one, %bx, %by, %bz, %cx, %cy, %cz, %shared, %kind, %device, %m
-          {specializations = [#narrow]} : (!llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, !tvm_ffi_abi.int) -> !result
+        %native = tvm_ffi_abi.get %m : !tvm_ffi_abi.int -> i64
+        %m32 = arith.trunci %native : i64 to i32
+        %i = tvm_ffi_api.dynamic_indexed_kernel_launch %lease, %fn, %gx, %one, %one, %bx, %by, %bz, %cx, %cy, %cz, %shared, %kind, %device, %m32, %slot, %packed
+          {specializations = [#narrow, #narrow, #byte]} : (!llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i32, i32, i8) -> !result
         scf.yield %i : !result
       } else {
-        %d = tvm_ffi_api.dynamic_kernel_launch %fn, %gx, %one, %one, %bx, %by, %bz, %cx, %cy, %cz, %shared, %kind, %device, %m
-          {specializations = [#narrow]} : (!llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, !tvm_ffi_abi.int) -> !result
+        %d = tvm_ffi_api.dynamic_kernel_launch %fn, %gx, %one, %one, %bx, %by, %bz, %cx, %cy, %cz, %shared, %kind, %device, %m, %slot, %packed
+          {specializations = [#narrow, #short, #byte]} : (!llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, !tvm_ffi_abi.int, i32, i8) -> !result
         scf.yield %d : !result
       }
       tvm_ffi_api.dispatch_yield %launch : !result

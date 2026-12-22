@@ -417,67 +417,33 @@ mlir::Type VariableSpecializationAttr::getTargetType() const {
   return getKind().getValue();
 }
 
-mlir::LogicalResult IntRangeGuardAttr::verify(
-    llvm::function_ref<mlir::InFlightDiagnostic()> emitError, int64_t lower,
-    int64_t upper) {
-  if (lower > upper)
-    return emitError() << "lower must not exceed upper";
-  return mlir::success();
-}
-
-mlir::Type IntRangeGuardAttr::getTargetType() const {
-  return mlir::IntegerType::get(getContext(), 64);
-}
-
-mlir::Value IntRangeGuardAttr::buildCheck(mlir::OpBuilder &builder,
-                                          mlir::Location loc,
-                                          mlir::Value source) const {
-  source = unwrapInteger(builder, loc, source);
-  if (source.getType().isInteger(1))
-    source = mlir::arith::ExtUIOp::create(builder, loc, builder.getI64Type(),
-                                          source);
-  else if (auto integer = mlir::dyn_cast<mlir::IntegerType>(source.getType());
-           integer && integer.getWidth() < 64)
-    source = mlir::arith::ExtSIOp::create(builder, loc, builder.getI64Type(),
-                                          source);
-  auto lower = mlir::arith::ConstantIntOp::create(builder, loc, getLower(), 64);
-  if (getLower() == getUpper())
-    return mlir::arith::CmpIOp::create(
-        builder, loc, mlir::arith::CmpIPredicate::eq, source, lower);
-  auto upper = mlir::arith::ConstantIntOp::create(builder, loc, getUpper(), 64);
-  auto ge = mlir::arith::CmpIOp::create(
-      builder, loc, mlir::arith::CmpIPredicate::sge, source, lower);
-  auto le = mlir::arith::CmpIOp::create(
-      builder, loc, mlir::arith::CmpIPredicate::sle, source, upper);
-  return mlir::arith::AndIOp::create(builder, loc, ge, le);
-}
-
-mlir::LogicalResult OperandGuardAttr::verify(
-    llvm::function_ref<mlir::InFlightDiagnostic()> emitError, int64_t index,
-    SpecializationAttrInterface) {
-  if (index < 0)
-    return emitError() << "operand index must be nonnegative";
-  return mlir::success();
-}
-
 mlir::LogicalResult
 RouteFieldAttr::verify(llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
                        int64_t operandIndex, int64_t minValue, int64_t maxValue,
-                       mlir::StringAttr strategy, mlir::StringAttr jitMode) {
+                       mlir::StringAttr strategy, mlir::StringAttr jitMode,
+                       bool lowerProven, bool upperProven, bool abiClass) {
   if (operandIndex < 0)
     return emitError() << "operand_index must be nonnegative";
   if (minValue > maxValue)
     return emitError() << "min_value must be no greater than max_value";
   auto kind = strategy.getValue();
   auto jit = jitMode.getValue();
-  if (kind == "ptr_align16") {
-    if (jit != "align16")
-      return emitError() << "ptr_align16 requires jit_mode align16";
-    if (minValue != 0 || maxValue != 0)
-      return emitError() << "ptr_align16 requires zero bounds";
+  if (abiClass && kind != "jit_only")
+    return emitError() << "abi_class requires jit_only";
+  if (kind == "ptr_align16" || kind == "tensor_dtype" ||
+      kind == "tensor_dtype_align16" || kind == "singleton") {
+    auto expected = (kind == "ptr_align16" || kind == "tensor_dtype_align16")
+                        ? "align16"
+                        : "none";
+    if (jit != expected)
+      return emitError() << kind << " requires jit_mode " << expected;
+    if (minValue != 0 || maxValue != 0 || lowerProven || upperProven)
+      return emitError() << kind << " requires zero bounds and no bound flags";
   } else if (kind == "jit_only") {
-    if (jit != "align16" && jit != "align16_one")
-      return emitError() << "jit_only requires jit_mode align16 or align16_one";
+    if (jit != "align16" && jit != "align16_one" && jit != "one_only" &&
+        !(jit == "none" &&
+          (abiClass || minValue != INT64_MIN || maxValue != INT64_MAX)))
+      return emitError() << "invalid jit_only mode";
   } else {
     if (jit != "none" && jit != "align16")
       return emitError() << "jit_mode must be none or align16";
@@ -492,8 +458,7 @@ RouteFieldAttr::verify(llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
         return emitError() << kind << " strategy requires min_value >= "
                            << (kind == "log" ? 1 : 0);
     } else {
-      return emitError() << "strategy must be align32, log, exact, jit_only, "
-                            "or ptr_align16";
+      return emitError() << "unknown route strategy: " << kind;
     }
   }
   return mlir::success();
@@ -501,8 +466,7 @@ RouteFieldAttr::verify(llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
 
 mlir::LogicalResult FunctionRouteAttr::verify(
     llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
-    mlir::StringAttr site, mlir::ArrayAttr fields,
-    mlir::ArrayAttr residualGuards) {
+    mlir::StringAttr site, mlir::ArrayAttr fields) {
   if (site.getValue().empty())
     return emitError() << "site must be nonempty";
   if (fields.empty())
@@ -512,13 +476,11 @@ mlir::LogicalResult FunctionRouteAttr::verify(
     auto field = mlir::dyn_cast<RouteFieldAttr>(attr);
     if (!field)
       return emitError() << "each fields element must be a route_field";
+    if (field.getStrategy().getValue() == "singleton" && fields.size() != 1)
+      return emitError() << "singleton must be the sole field";
     if (!operands.insert(field.getOperandIndex()).second)
       return emitError() << "fields must not contain duplicate operand_index";
   }
-  for (mlir::Attribute guard : residualGuards)
-    if (!mlir::isa<OperandGuardAttr>(guard))
-      return emitError()
-             << "each residual_guards element must be an operand_guard";
   return mlir::success();
 }
 

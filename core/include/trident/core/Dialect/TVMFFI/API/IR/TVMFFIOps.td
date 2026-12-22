@@ -326,14 +326,14 @@ def TVMFFIAPI_DispatchYieldOp
 }
 
 def TVMFFIAPI_TritonDispatchOp : TVMFFIAPI_Op<"triton_dispatch"> {
-  let summary = "Dispatch cases with trailing fallback, or a routed fallback "
-                "with a hit region";
+  let summary =
+      "Dispatch through a function route with fallback and hit regions";
   let arguments = (ins Variadic<AnyTypeOf<[TVMFFIAPI_KernelOperandType,
                                            AnyInteger]>>:$dispatchOperands,
-      ArrayAttr:$cases,
-      OptionalAttr<TVMFFIAPI_FunctionRouteAttr>:$functionRoute);
+      TVMFFIAPI_FunctionRouteAttr:$functionRoute);
   let results = (outs TVMFFI_ResultType:$result);
-  let regions = (region VariadicRegion<SizedRegion<1>>:$regions);
+  let regions = (region SizedRegion<1>:$fallbackRegion,
+      SizedRegion<1>:$hitRegion);
   let hasVerifier = 1;
   // clang-format off
   let extraClassDeclaration = [{
@@ -347,9 +347,8 @@ def TVMFFIAPI_TritonDispatchOp : TVMFFIAPI_Op<"triton_dispatch"> {
   // clang-format on
   let assemblyFormat = [{
     `(` $dispatchOperands `)` `:` custom<DispatchOperandTypes>(type($dispatchOperands))
-    `cases` `=` $cases
-    (`function_route` `=` $functionRoute^)?
-    `->` type($result) `regions` $regions attr-dict
+    `function_route` `=` $functionRoute
+    `->` type($result) `regions` $fallbackRegion `,` $hitRegion attr-dict
   }];
 }
 
