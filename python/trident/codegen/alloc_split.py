@@ -8,9 +8,8 @@ from __future__ import annotations
 import ast
 import copy
 import inspect
-import sys
-import json
 import os
+import sys
 import textwrap
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -253,12 +252,8 @@ class AllocSplitResult:
     public_source: str
     kernel_source: str
 
-    def to_manifest(self) -> dict[str, Any]:
-        return {
-            "kernel_name": self.kernel_name,
-            "original_name": self.original_name,
-            "public_name": self.public_name,
-        }
+    def merged_dump_source(self) -> str:
+        return self.kernel_source.rstrip() + "\n\n" + self.public_source
 
 
 def try_alloc_split_codegen(fn: Callable[..., Any]) -> AllocSplitResult | None:
@@ -278,7 +273,7 @@ def try_alloc_split_codegen(fn: Callable[..., Any]) -> AllocSplitResult | None:
     if site is None:
         return None
 
-    kernel_name = f"_trident_{func_def.name}_kernel"
+    kernel_name = f"_trident_{func_def.name}"
     kernel_def = _build_kernel_def(func_def, site=site, kernel_name=kernel_name)
     kernel_arg_names = [arg.arg for arg in kernel_def.args.args]
 
@@ -316,12 +311,7 @@ def dump_alloc_split(result: AllocSplitResult, root: Path | None = None) -> Path
     dump_root = root or codegen_dump_dir()
     if dump_root is None:
         raise ValueError("TRIDENT_CODEGEN_DUMP_DIR is not set")
-    target = dump_root / result.original_name
-    target.mkdir(parents=True, exist_ok=True)
-    (target / "public.py").write_text(result.public_source, encoding="utf-8")
-    (target / "kernel.py").write_text(result.kernel_source, encoding="utf-8")
-    (target / "manifest.json").write_text(
-        json.dumps(result.to_manifest(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    return target
+    dump_root.mkdir(parents=True, exist_ok=True)
+    path = dump_root / f"{result.original_name}.py"
+    path.write_text(result.merged_dump_source(), encoding="utf-8")
+    return path

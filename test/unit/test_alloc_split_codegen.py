@@ -34,17 +34,24 @@ class AllocSplitCodegenTest(unittest.TestCase):
         split = try_alloc_split_codegen(_zeros_like)
         self.assertIsNotNone(split)
         assert split is not None
+        self.assertEqual(split.kernel_name, "_trident__zeros_like")
         self.assertIn("torch.empty", split.public_source)
         self.assertNotIn("torch.empty", split.kernel_source)
         self.assertIn("out", split.kernel_source)
         self.assertIn(split.kernel_name, split.public_source)
 
+        merged = split.merged_dump_source()
+        self.assertIn("torch.empty", merged)
+        self.assertIn(split.kernel_name, merged)
+
         with tempfile.TemporaryDirectory() as tmp:
             path = dump_alloc_split(split, Path(tmp))
-            self.assertTrue((path / "public.py").is_file())
-            self.assertTrue((path / "kernel.py").is_file())
-            manifest = (path / "manifest.json").read_text(encoding="utf-8")
-            self.assertIn(split.kernel_name, manifest)
+            self.assertEqual(path.name, "_zeros_like.py")
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(text, merged)
+            kernel_body, public_body = text.split("\n\n", maxsplit=1)
+            self.assertNotIn("torch.empty", kernel_body)
+            self.assertIn("torch.empty", public_body)
 
 
 if __name__ == "__main__":

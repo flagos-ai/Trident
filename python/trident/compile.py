@@ -7,12 +7,7 @@ from collections.abc import Callable
 from typing import ParamSpec, TypeVar, cast, overload
 
 from .backend import TridentGraphModule
-from .codegen import (
-    alloc_split_enabled,
-    codegen_dump_dir,
-    dump_alloc_split,
-    try_alloc_split_codegen,
-)
+from .codegen import alloc_split_enabled, try_alloc_split_codegen
 from .codegen.wrapper import AllocSplitJitModule
 
 P = ParamSpec("P")
@@ -32,9 +27,6 @@ def _jit_impl(fn: Callable[P, R], *, dynamic: bool) -> TridentGraphModule | Allo
     if alloc_split_enabled():
         split = try_alloc_split_codegen(fn)
         if split is not None:
-            dump_root = codegen_dump_dir()
-            if dump_root is not None:
-                dump_alloc_split(split, dump_root)
             kernel = TridentGraphModule(split.kernel_fn, dynamic=dynamic)
             split.public_fn.__globals__[split.kernel_name] = kernel
             return AllocSplitJitModule(split, kernel)
