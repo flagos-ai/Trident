@@ -1,7 +1,7 @@
 // RUN: trident-core-opt %s --trident-lowering-pipeline --verify-each | FileCheck %s --implicit-check-not="!tvm_ffi_" --implicit-check-not="dlpack." --implicit-check-not="unrealized_conversion_cast" --implicit-check-not="trident_route_try_call"
 
-#exact = #tvm_ffi_api.route_field<operand_index = 1, min_value = -2147483648, max_value = 2147483647, strategy = "exact", jit_mode = "none">
-#ptr = #tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 0, strategy = "tensor_dtype_align16", jit_mode = "align16">
+#exact = #tvm_ffi_api.integer_classification<operand_index = 1, bucket = "exact", min_value = -2147483648, max_value = 2147483647>
+#ptr = #tvm_ffi_api.tensor_classification<operand_index = 0, include_dtype = true, divisibility = 16>
 
 module attributes {gpu.container_module} {
   // CHECK-LABEL: llvm.func @exact_pointer(

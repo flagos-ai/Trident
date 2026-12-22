@@ -173,47 +173,23 @@ public:
     auto constant = [&](int64_t value) -> mlir::Value {
       return mlir::arith::ConstantIntOp::create(rewriter, loc, value, 64);
     };
-    auto compare = [&](mlir::Value value, mlir::arith::CmpIPredicate pred,
-                       int64_t bound) -> mlir::Value {
-      return mlir::arith::CmpIOp::create(rewriter, loc, pred, value,
-                                         constant(bound));
-    };
+    auto fields = route.getFields().getAsRange<ClassificationAttrInterface>();
+    llvm::SmallVector<mlir::Value> sources;
     mlir::Value encodable;
-    auto require = [&](mlir::Value condition) {
-      encodable = encodable ? mlir::arith::AndIOp::create(rewriter, loc,
-                                                          encodable, condition)
-                                  .getResult()
-                            : condition;
-    };
-    llvm::SmallVector<mlir::Value> fieldValues;
-    for (auto attr : route.getFields()) {
-      auto field = mlir::cast<RouteFieldAttr>(attr);
-      mlir::Value m = op.getDispatchOperands()[field.getOperandIndex()];
-      auto strategy = field.getStrategy().getValue();
-      if (strategy == "singleton" || strategy == "ptr_align16" ||
-          strategy == "tensor_dtype" || strategy == "tensor_dtype_align16") {
-        fieldValues.push_back(m);
-        continue;
-      }
-      if (mlir::isa<abi::IntType, abi::BoolType>(m.getType()))
-        m = abi::GetOp::create(rewriter, loc, m);
-      auto width = mlir::cast<mlir::IntegerType>(m.getType()).getWidth();
-      if (width == 1)
-        m = mlir::arith::ExtUIOp::create(rewriter, loc, i64, m);
-      else if (width < 64)
-        m = mlir::arith::ExtSIOp::create(rewriter, loc, i64, m);
-      fieldValues.push_back(m);
-      if (!field.getLowerProven() && field.getMinValue() != INT64_MIN)
-        require(
-            compare(m, mlir::arith::CmpIPredicate::sge, field.getMinValue()));
-      if (!field.getUpperProven() && field.getMaxValue() != INT64_MAX)
-        require(
-            compare(m, mlir::arith::CmpIPredicate::sle, field.getMaxValue()));
+    for (auto field : fields) {
+      auto operand = op.getDispatchOperands()[field.getOperandIndex()];
+      auto source = field.prepareOperand(rewriter, loc, operand);
+      sources.push_back(source);
+      if (auto check = field.buildCheck(rewriter, loc, source))
+        encodable = encodable ? mlir::arith::AndIOp::create(rewriter, loc,
+                                                            encodable, check)
+                                    .getResult()
+                              : check;
     }
     if (encodable) {
       auto noLearn = mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 1);
       llvm::SmallVector<mlir::Value> invalidArgs{noLearn};
-      invalidArgs.append(fieldValues.size(), constant(0));
+      invalidArgs.append(sources.size(), constant(0));
       mlir::cf::CondBranchOp::create(rewriter, loc, encodable, lookup,
                                      mlir::ValueRange{}, fallback, invalidArgs);
     } else {
@@ -221,125 +197,8 @@ public:
     }
     rewriter.setInsertionPointToStart(lookup);
     llvm::SmallVector<mlir::Value> words;
-    for (auto [attr, m] : llvm::zip(route.getFields(), fieldValues)) {
-      auto field = mlir::cast<RouteFieldAttr>(attr);
-      auto strategy = field.getStrategy().getValue();
-      if (strategy == "singleton") {
-        words.push_back(constant(0));
-        continue;
-      }
-      mlir::Value dtype;
-      if (strategy == "tensor_dtype" || strategy == "tensor_dtype_align16") {
-        auto components = TensorDTypeOp::create(rewriter, loc, m);
-        auto extend = [&](mlir::Value value) -> mlir::Value {
-          return mlir::arith::ExtUIOp::create(rewriter, loc, i64, value);
-        };
-        dtype = extend(components.getCode());
-        auto bits = mlir::arith::ShLIOp::create(
-            rewriter, loc, extend(components.getBits()), constant(8));
-        auto lanes = mlir::arith::ShLIOp::create(
-            rewriter, loc, extend(components.getLanes()), constant(16));
-        dtype = mlir::arith::OrIOp::create(rewriter, loc, dtype, bits);
-        dtype = mlir::arith::OrIOp::create(rewriter, loc, dtype, lanes);
-        if (strategy == "tensor_dtype") {
-          words.push_back(dtype);
-          continue;
-        }
-      }
-      if (strategy == "ptr_align16" || strategy == "tensor_dtype_align16") {
-        mlir::Value data = m;
-        if (!mlir::isa<mlir::LLVM::LLVMPointerType>(m.getType()))
-          data = getTensorData(rewriter, loc, m,
-                               mlir::LLVM::LLVMPointerType::get(getContext()));
-        auto addr = mlir::LLVM::PtrToIntOp::create(rewriter, loc, i64, data);
-        auto low =
-            mlir::arith::AndIOp::create(rewriter, loc, addr, constant(15));
-        auto aligned = compare(low, mlir::arith::CmpIPredicate::eq, 0);
-        mlir::Value word =
-            mlir::arith::ExtUIOp::create(rewriter, loc, i64, aligned);
-        if (dtype) {
-          auto shifted =
-              mlir::arith::ShLIOp::create(rewriter, loc, dtype, constant(1));
-          word = mlir::arith::OrIOp::create(rewriter, loc, shifted, word);
-        }
-        words.push_back(word);
-        continue;
-      }
-      mlir::Value row;
-      if (strategy == "jit_only") {
-        auto mode = field.getJitMode().getValue();
-        if (mode == "none") {
-          row = constant(0);
-        } else if (mode == "one_only") {
-          auto one = compare(m, mlir::arith::CmpIPredicate::eq, 1);
-          row = mlir::arith::ExtUIOp::create(rewriter, loc, i64, one);
-        } else {
-          auto low =
-              mlir::arith::AndIOp::create(rewriter, loc, m, constant(15));
-          auto divisible = compare(low, mlir::arith::CmpIPredicate::eq, 0);
-          if (mode == "align16_one") {
-            auto nonOne = mlir::arith::SelectOp::create(
-                rewriter, loc, divisible, constant(2), constant(1));
-            row = mlir::arith::SelectOp::create(
-                rewriter, loc, compare(m, mlir::arith::CmpIPredicate::eq, 1),
-                constant(0), nonOne);
-          } else {
-            row = mlir::arith::ExtUIOp::create(rewriter, loc, i64, divisible);
-          }
-        }
-        if (field.getAbiClass()) {
-          auto wide = mlir::arith::OrIOp::create(
-              rewriter, loc,
-              compare(m, mlir::arith::CmpIPredicate::slt, INT32_MIN),
-              compare(m, mlir::arith::CmpIPredicate::sgt, INT32_MAX));
-          auto offset = mlir::arith::SelectOp::create(rewriter, loc, wide,
-                                                      constant(3), constant(0));
-          row = mlir::arith::AddIOp::create(rewriter, loc, offset, row);
-        }
-      } else if (field.getStrategy().getValue() == "align32") {
-        mlir::Value small = constant(6);
-        for (auto [bound, value] : {std::pair<int64_t, int64_t>{16, 5},
-                                    {8, 4},
-                                    {4, 3},
-                                    {2, 2},
-                                    {1, 1},
-                                    {0, 0}})
-          small = mlir::arith::SelectOp::create(
-              rewriter, loc, compare(m, mlir::arith::CmpIPredicate::sle, bound),
-              constant(value), small);
-        auto minusOne =
-            mlir::arith::SubIOp::create(rewriter, loc, m, constant(1));
-        auto shifted =
-            mlir::arith::ShRUIOp::create(rewriter, loc, minusOne, constant(5));
-        auto large =
-            mlir::arith::AddIOp::create(rewriter, loc, constant(6), shifted);
-        row = mlir::arith::SelectOp::create(
-            rewriter, loc, compare(m, mlir::arith::CmpIPredicate::sgt, 32),
-            large, small);
-      } else if (field.getStrategy().getValue() == "log") {
-        auto minusOne =
-            mlir::arith::SubIOp::create(rewriter, loc, m, constant(1));
-        auto leading = mlir::LLVM::CountLeadingZerosOp::create(
-            rewriter, loc, i64, minusOne, false);
-        auto bits =
-            mlir::arith::SubIOp::create(rewriter, loc, constant(64), leading);
-        row = mlir::arith::AddIOp::create(rewriter, loc, constant(1), bits);
-      } else {
-        row = mlir::arith::SubIOp::create(rewriter, loc, m,
-                                          constant(field.getMinValue()));
-      }
-      mlir::Value code = row;
-      if (field.getStrategy().getValue() != "jit_only" &&
-          field.getJitMode().getValue() == "align16") {
-        auto low = mlir::arith::AndIOp::create(rewriter, loc, m, constant(15));
-        auto divisible = compare(low, mlir::arith::CmpIPredicate::eq, 0);
-        auto col = mlir::arith::ExtUIOp::create(rewriter, loc, i64, divisible);
-        auto shifted =
-            mlir::arith::ShLIOp::create(rewriter, loc, row, constant(1));
-        code = mlir::arith::OrIOp::create(rewriter, loc, shifted, col);
-      }
-      words.push_back(code);
-    }
+    for (auto [field, source] : llvm::zip_equal(fields, sources))
+      words.push_back(field.buildClassification(rewriter, loc, source));
     auto hash = emitRouteHash(rewriter, loc, words);
     auto ref = abi::FunctionRouteGetOp::create(
         rewriter, loc, abi::RouteMapRefType::get(getContext()),

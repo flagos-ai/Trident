@@ -282,6 +282,19 @@ static mlir::Value unwrapInteger(mlir::OpBuilder &builder, mlir::Location loc,
   return source;
 }
 
+static mlir::Value unpackTensor(mlir::OpBuilder &builder, mlir::Location loc,
+                                mlir::Value source) {
+  auto objectType = tvm_ffi::abi::ObjectType::get(builder.getContext());
+  mlir::Value object =
+      mlir::isa<TensorType>(source.getType())
+          ? tvm_ffi::api::GetOp::create(builder, loc, objectType, source)
+                .getResult()
+          : tvm_ffi::abi::GetOp::create(builder, loc, objectType, source)
+                .getResult();
+  return tvm_ffi::abi::AsOp::create(
+      builder, loc, dlpack::DLTensorType::get(builder.getContext()), object);
+}
+
 mlir::Value VariableSpecializationAttr::buildCheck(mlir::OpBuilder &builder,
                                                    mlir::Location loc,
                                                    mlir::Value source) const {
@@ -310,15 +323,7 @@ mlir::Value VariableSpecializationAttr::buildCheck(mlir::OpBuilder &builder,
   if (mlir::isa<TensorType, tvm_ffi::abi::TensorType>(source.getType())) {
     if (getDtypeBits() == 0 && getDivisibility() == 1 && getNotDivisible() == 1)
       return {};
-    auto objectType = tvm_ffi::abi::ObjectType::get(builder.getContext());
-    mlir::Value object =
-        mlir::isa<TensorType>(source.getType())
-            ? tvm_ffi::api::GetOp::create(builder, loc, objectType, source)
-                  .getResult()
-            : tvm_ffi::abi::GetOp::create(builder, loc, objectType, source)
-                  .getResult();
-    mlir::Value tensor = tvm_ffi::abi::AsOp::create(
-        builder, loc, dlpack::DLTensorType::get(builder.getContext()), object);
+    auto tensor = unpackTensor(builder, loc, source);
     if (getDtypeBits() > 0) {
       auto dtype = dlpack::TensorDTypeOp::create(builder, loc, tensor);
       int64_t expectedFields[] = {getDtypeCode(), getDtypeBits(),
@@ -417,51 +422,257 @@ mlir::Type VariableSpecializationAttr::getTargetType() const {
   return getKind().getValue();
 }
 
-mlir::LogicalResult
-RouteFieldAttr::verify(llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
-                       int64_t operandIndex, int64_t minValue, int64_t maxValue,
-                       mlir::StringAttr strategy, mlir::StringAttr jitMode,
-                       bool lowerProven, bool upperProven, bool abiClass) {
+mlir::LogicalResult IntegerClassificationAttr::verify(
+    llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
+    int64_t operandIndex, mlir::StringAttr bucket, int64_t minValue,
+    int64_t maxValue, bool, bool, bool specializeOne, uint64_t divisibility,
+    bool abiClass) {
   if (operandIndex < 0)
     return emitError() << "operand_index must be nonnegative";
   if (minValue > maxValue)
     return emitError() << "min_value must be no greater than max_value";
-  auto kind = strategy.getValue();
-  auto jit = jitMode.getValue();
-  if (abiClass && kind != "jit_only")
-    return emitError() << "abi_class requires jit_only";
-  if (kind == "ptr_align16" || kind == "tensor_dtype" ||
-      kind == "tensor_dtype_align16" || kind == "singleton") {
-    auto expected = (kind == "ptr_align16" || kind == "tensor_dtype_align16")
-                        ? "align16"
-                        : "none";
-    if (jit != expected)
-      return emitError() << kind << " requires jit_mode " << expected;
-    if (minValue != 0 || maxValue != 0 || lowerProven || upperProven)
-      return emitError() << kind << " requires zero bounds and no bound flags";
-  } else if (kind == "jit_only") {
-    if (jit != "align16" && jit != "align16_one" && jit != "one_only" &&
-        !(jit == "none" &&
-          (abiClass || minValue != INT64_MIN || maxValue != INT64_MAX)))
-      return emitError() << "invalid jit_only mode";
+
+  auto kind = bucket.getValue();
+  if (divisibility != 1 && divisibility != 16)
+    return emitError() << "divisibility must be 1 or 16";
+  if (kind == "none") {
+    if (!specializeOne && divisibility == 1 && !abiClass &&
+        minValue == INT64_MIN && maxValue == INT64_MAX)
+      return emitError() << "empty integer classification";
   } else {
-    if (jit != "none" && jit != "align16")
-      return emitError() << "jit_mode must be none or align16";
+    if (abiClass)
+      return emitError() << "abi_class requires bucket none";
+    if (specializeOne)
+      return emitError() << "specialize_one requires bucket none";
     if (kind == "exact") {
       __int128 span = static_cast<__int128>(maxValue) - minValue;
-      if ((jit == "align16" ? 2 * span + 1 : span) > INT64_MAX)
+      if ((divisibility == 16 ? 2 * span + 1 : span) > INT64_MAX)
         return emitError() << "exact field code must fit in signed i64";
     } else if (kind == "align32" || kind == "log") {
-      if (maxValue > 2147483647)
+      if (maxValue > INT32_MAX)
         return emitError() << "max_value must not exceed INT32_MAX";
       if (minValue < (kind == "log" ? 1 : 0))
-        return emitError() << kind << " strategy requires min_value >= "
+        return emitError() << kind << " bucket requires min_value >= "
                            << (kind == "log" ? 1 : 0);
     } else {
-      return emitError() << "unknown route strategy: " << kind;
+      return emitError() << "unknown bucket: " << kind;
     }
   }
   return mlir::success();
+}
+
+mlir::Value IntegerClassificationAttr::prepareOperand(mlir::OpBuilder &builder,
+                                                      mlir::Location loc,
+                                                      mlir::Value m) const {
+  auto i64 = builder.getI64Type();
+  if (mlir::isa<abi::IntType, abi::BoolType>(m.getType()))
+    m = abi::GetOp::create(builder, loc, m);
+  auto width = mlir::cast<mlir::IntegerType>(m.getType()).getWidth();
+  if (width == 1)
+    m = mlir::arith::ExtUIOp::create(builder, loc, i64, m);
+  else if (width < 64)
+    m = mlir::arith::ExtSIOp::create(builder, loc, i64, m);
+
+  return m;
+}
+
+mlir::Value IntegerClassificationAttr::buildCheck(mlir::OpBuilder &builder,
+                                                  mlir::Location loc,
+                                                  mlir::Value m) const {
+  auto constant = [&](int64_t value) -> mlir::Value {
+    return mlir::arith::ConstantIntOp::create(builder, loc, value, 64);
+  };
+  auto compare = [&](mlir::Value value, mlir::arith::CmpIPredicate pred,
+                     int64_t bound) -> mlir::Value {
+    return mlir::arith::CmpIOp::create(builder, loc, pred, value,
+                                       constant(bound));
+  };
+  mlir::Value encodable;
+  auto require = [&](mlir::Value condition) {
+    encodable = encodable ? mlir::arith::AndIOp::create(builder, loc, encodable,
+                                                        condition)
+                                .getResult()
+                          : condition;
+  };
+  if (!getLowerProven() && getMinValue() != INT64_MIN)
+    require(compare(m, mlir::arith::CmpIPredicate::sge, getMinValue()));
+  if (!getUpperProven() && getMaxValue() != INT64_MAX)
+    require(compare(m, mlir::arith::CmpIPredicate::sle, getMaxValue()));
+
+  return encodable;
+}
+
+mlir::Value IntegerClassificationAttr::buildClassification(
+    mlir::OpBuilder &builder, mlir::Location loc, mlir::Value m) const {
+  auto i64 = builder.getI64Type();
+  auto constant = [&](int64_t value) -> mlir::Value {
+    return mlir::arith::ConstantIntOp::create(builder, loc, value, 64);
+  };
+  auto compare = [&](mlir::Value value, mlir::arith::CmpIPredicate pred,
+                     int64_t bound) -> mlir::Value {
+    return mlir::arith::CmpIOp::create(builder, loc, pred, value,
+                                       constant(bound));
+  };
+
+  auto bucket = getBucket().getValue();
+  mlir::Value row;
+  if (bucket == "none") {
+    if (getDivisibility() == 1 && !getSpecializeOne()) {
+      row = constant(0);
+    } else if (getDivisibility() == 1) {
+      auto one = compare(m, mlir::arith::CmpIPredicate::eq, 1);
+      row = mlir::arith::ExtUIOp::create(builder, loc, i64, one);
+    } else {
+      auto low = mlir::arith::AndIOp::create(builder, loc, m, constant(15));
+      auto divisible = compare(low, mlir::arith::CmpIPredicate::eq, 0);
+      if (getSpecializeOne()) {
+        auto nonOne = mlir::arith::SelectOp::create(builder, loc, divisible,
+                                                    constant(2), constant(1));
+        row = mlir::arith::SelectOp::create(
+            builder, loc, compare(m, mlir::arith::CmpIPredicate::eq, 1),
+            constant(0), nonOne);
+      } else {
+        row = mlir::arith::ExtUIOp::create(builder, loc, i64, divisible);
+      }
+    }
+    if (getAbiClass()) {
+      auto wide = mlir::arith::OrIOp::create(
+          builder, loc, compare(m, mlir::arith::CmpIPredicate::slt, INT32_MIN),
+          compare(m, mlir::arith::CmpIPredicate::sgt, INT32_MAX));
+      auto offset = mlir::arith::SelectOp::create(builder, loc, wide,
+                                                  constant(3), constant(0));
+      row = mlir::arith::AddIOp::create(builder, loc, offset, row);
+    }
+  } else if (bucket == "align32") {
+    mlir::Value small = constant(6);
+    for (auto [bound, value] : {std::pair<int64_t, int64_t>{16, 5},
+                                {8, 4},
+                                {4, 3},
+                                {2, 2},
+                                {1, 1},
+                                {0, 0}})
+      small = mlir::arith::SelectOp::create(
+          builder, loc, compare(m, mlir::arith::CmpIPredicate::sle, bound),
+          constant(value), small);
+    auto minusOne = mlir::arith::SubIOp::create(builder, loc, m, constant(1));
+    auto shifted =
+        mlir::arith::ShRUIOp::create(builder, loc, minusOne, constant(5));
+    auto large =
+        mlir::arith::AddIOp::create(builder, loc, constant(6), shifted);
+    row = mlir::arith::SelectOp::create(
+        builder, loc, compare(m, mlir::arith::CmpIPredicate::sgt, 32), large,
+        small);
+  } else if (bucket == "log") {
+    auto minusOne = mlir::arith::SubIOp::create(builder, loc, m, constant(1));
+    auto leading = mlir::LLVM::CountLeadingZerosOp::create(builder, loc, i64,
+                                                           minusOne, false);
+    auto bits =
+        mlir::arith::SubIOp::create(builder, loc, constant(64), leading);
+    row = mlir::arith::AddIOp::create(builder, loc, constant(1), bits);
+  } else {
+    row = mlir::arith::SubIOp::create(builder, loc, m, constant(getMinValue()));
+  }
+
+  if (bucket == "none" || getDivisibility() == 1)
+    return row;
+  auto low = mlir::arith::AndIOp::create(builder, loc, m, constant(15));
+  auto divisible = compare(low, mlir::arith::CmpIPredicate::eq, 0);
+  auto col = mlir::arith::ExtUIOp::create(builder, loc, i64, divisible);
+  auto shifted = mlir::arith::ShLIOp::create(builder, loc, row, constant(1));
+  return mlir::arith::OrIOp::create(builder, loc, shifted, col);
+}
+
+mlir::LogicalResult TensorClassificationAttr::verify(
+    llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
+    int64_t operandIndex, bool includeDtype, uint64_t divisibility) {
+  if (operandIndex < 0)
+    return emitError() << "operand_index must be nonnegative";
+  if (divisibility != 1 && divisibility != 16)
+    return emitError() << "divisibility must be 1 or 16";
+  if (!includeDtype && divisibility == 1)
+    return emitError() << "empty tensor classification";
+  return mlir::success();
+}
+
+mlir::Value TensorClassificationAttr::buildClassification(
+    mlir::OpBuilder &builder, mlir::Location loc, mlir::Value operand) const {
+  auto i64 = builder.getI64Type();
+  auto constant = [&](int64_t value) -> mlir::Value {
+    return mlir::arith::ConstantIntOp::create(builder, loc, value, 64);
+  };
+
+  bool pointer = mlir::isa<mlir::LLVM::LLVMPointerType>(operand.getType());
+  auto tensor = pointer ? operand : unpackTensor(builder, loc, operand);
+  mlir::Value dtype;
+  if (getIncludeDtype()) {
+    auto components = dlpack::TensorDTypeOp::create(builder, loc, tensor);
+    auto extend = [&](mlir::Value value) -> mlir::Value {
+      return mlir::arith::ExtUIOp::create(builder, loc, i64, value);
+    };
+    dtype = extend(components.getCode());
+    auto bits = mlir::arith::ShLIOp::create(
+        builder, loc, extend(components.getBits()), constant(8));
+    auto lanes = mlir::arith::ShLIOp::create(
+        builder, loc, extend(components.getLanes()), constant(16));
+    dtype = mlir::arith::OrIOp::create(builder, loc, dtype, bits);
+    dtype = mlir::arith::OrIOp::create(builder, loc, dtype, lanes);
+
+    if (getDivisibility() == 1)
+      return dtype;
+  }
+  mlir::Value data = tensor;
+  if (!pointer)
+    data = dlpack::TensorDataOp::create(
+        builder, loc, mlir::LLVM::LLVMPointerType::get(getContext()), tensor);
+  auto addr = mlir::LLVM::PtrToIntOp::create(builder, loc, i64, data);
+  auto low = mlir::arith::AndIOp::create(builder, loc, addr, constant(15));
+  auto aligned = mlir::arith::CmpIOp::create(
+      builder, loc, mlir::arith::CmpIPredicate::eq, low, constant(0));
+  mlir::Value word = mlir::arith::ExtUIOp::create(builder, loc, i64, aligned);
+  if (dtype) {
+    auto shifted =
+        mlir::arith::ShLIOp::create(builder, loc, dtype, constant(1));
+    word = mlir::arith::OrIOp::create(builder, loc, shifted, word);
+  }
+
+  return word;
+}
+
+mlir::LogicalResult SingletonClassificationAttr::verify(
+    llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
+    int64_t operandIndex) {
+  if (operandIndex < 0)
+    return emitError() << "operand_index must be nonnegative";
+  return mlir::success();
+}
+
+mlir::Value SingletonClassificationAttr::buildClassification(
+    mlir::OpBuilder &builder, mlir::Location loc, mlir::Value) const {
+  return mlir::arith::ConstantIntOp::create(builder, loc, 0, 64);
+}
+
+mlir::Value
+TensorClassificationAttr::prepareOperand(mlir::OpBuilder &, mlir::Location,
+                                         mlir::Value operand) const {
+  return operand;
+}
+
+mlir::Value TensorClassificationAttr::buildCheck(mlir::OpBuilder &,
+                                                 mlir::Location,
+                                                 mlir::Value) const {
+  return {};
+}
+
+mlir::Value
+SingletonClassificationAttr::prepareOperand(mlir::OpBuilder &, mlir::Location,
+                                            mlir::Value operand) const {
+  return operand;
+}
+
+mlir::Value SingletonClassificationAttr::buildCheck(mlir::OpBuilder &,
+                                                    mlir::Location,
+                                                    mlir::Value) const {
+  return {};
 }
 
 mlir::LogicalResult FunctionRouteAttr::verify(
@@ -473,10 +684,10 @@ mlir::LogicalResult FunctionRouteAttr::verify(
     return emitError() << "fields must be nonempty";
   llvm::SmallDenseSet<int64_t> operands;
   for (mlir::Attribute attr : fields) {
-    auto field = mlir::dyn_cast<RouteFieldAttr>(attr);
+    auto field = mlir::dyn_cast<ClassificationAttrInterface>(attr);
     if (!field)
-      return emitError() << "each fields element must be a route_field";
-    if (field.getStrategy().getValue() == "singleton" && fields.size() != 1)
+      return emitError() << "each fields element must be a classification";
+    if (mlir::isa<SingletonClassificationAttr>(field) && fields.size() != 1)
       return emitError() << "singleton must be the sole field";
     if (!operands.insert(field.getOperandIndex()).second)
       return emitError() << "fields must not contain duplicate operand_index";

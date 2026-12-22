@@ -22,9 +22,11 @@ import triton
 import triton.language as tl
 import tvm_ffi as runtime
 from trident.triton_dispatch import (
+    IntegerClassification,
+    TensorClassification,
     ArgSchema,
     KernelRecord,
-    PendingDispatchCase,
+    KernelLaunchSpec,
     canonical_body_key,
     compute_route_key,
 )
@@ -245,17 +247,17 @@ def gems_bmm_wrapper(a, b):
 
 class FunctionMapIdentityTest(unittest.TestCase):
     def test_equal_binary_requires_equal_grid_and_argument_binding(self):
-        spec = PendingDispatchCase(
-            (),
-            (("variable", (("kind", "i32"),)),) * 2,
-            b"identical cubin bytes",
-            80,
-            "kernel",
-            (),
-            (),
-            (("operand", 0), ("const", 1), ("const", 1)),
-            (32, 1, 1),
-            0,
+        spec = KernelLaunchSpec(
+            tuner_guard=(),
+            specializations=(("variable", (("kind", "i32"),)),) * 2,
+            cubin=b"identical cubin bytes",
+            arch=80,
+            kernel_name="kernel",
+            signature=(),
+            constexprs=(),
+            grid=(("operand", 0), ("const", 1), ("const", 1)),
+            block=(32, 1, 1),
+            shared=0,
         )
         site = SimpleNamespace(
             device=0,
@@ -496,13 +498,18 @@ class FunctionMapLaunchTest(unittest.TestCase):
             self.assertEqual(site.fallback_call_count, misses)
             self.assertEqual(len(site.active_function_version.routes), 1 + misses)
         fields_by_name = {
-            site.names[f.operand_index]: (f.strategy, f.jit_mode)
-            for f in site.function_route_spec.fields
+            site.names[f.operand_index]: f for f in site.function_route_spec.fields
         }
         for name in ("A", "B", "C"):
-            self.assertEqual(fields_by_name[name], ("align32", "align16"))
-        self.assertEqual(fields_by_name["N"][0], "jit_only")
-        self.assertEqual(fields_by_name["X"][0], "ptr_align16")
+            self.assertEqual(
+                (fields_by_name[name].bucket, fields_by_name[name].divisibility),
+                ("align32", 16),
+            )
+        self.assertEqual(fields_by_name["N"].bucket, "none")
+        self.assertEqual(
+            fields_by_name["X"],
+            TensorClassification(site.names.index("X"), divisibility=16),
+        )
         self.assertEqual(compiled._host_capture_count, 1)
         self.assertEqual(compiled._host_jit_count, 1)
 
@@ -520,8 +527,9 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.assertIn(
             ("A", "exact"),
             [
-                (site.names[f.operand_index], f.strategy)
+                (site.names[f.operand_index], f.bucket)
                 for f in site.function_route_spec.fields
+                if isinstance(f, IntegerClassification)
             ],
         )
         self.assertEqual(compiled._host_jit_count, 1)
@@ -557,7 +565,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
             [
                 f.operand_index
                 for f in site.function_route_spec.fields
-                if f.strategy == "ptr_align16"
+                if isinstance(f, TensorClassification) and f.divisibility == 16
             ],
         )
         self.assertEqual(opted_out._host_jit_count, 1)
@@ -597,9 +605,14 @@ class FunctionMapLaunchTest(unittest.TestCase):
             y, _ = compiled(x)
             torch.testing.assert_close(y, x + x)
         site = self.routed_site(compiled)
+        integer, *tensors = site.function_route_spec.fields
+        self.assertEqual((integer.operand_index, integer.bucket), (3, "align32"))
         self.assertEqual(
-            [f.strategy for f in site.function_route_spec.fields],
-            ["align32", "tensor_dtype_align16", "tensor_dtype_align16", "ptr_align16"],
+            tensors,
+            [
+                TensorClassification(i, include_dtype=include, divisibility=16)
+                for i, include in enumerate((True, True, False))
+            ],
         )
         self.assertEqual(site.fallback_call_count, 1)
         self.assertEqual(compiled._host_jit_count, 1)
@@ -625,9 +638,14 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.assertIs(site.active_function_version, version)
         self.assertEqual(compiled._host_jit_count, 1)
         self.assertEqual(set(version.routes), {(15, 1, 1, 1), (15, 0, 1, 1)})
+        integer, *tensors = site.function_route_spec.fields
+        self.assertEqual((integer.operand_index, integer.bucket), (3, "align32"))
         self.assertEqual(
-            [f.strategy for f in site.function_route_spec.fields],
-            ["align32"] + ["ptr_align16"] * 3,
+            tensors,
+            [
+                TensorClassification(i, include_dtype=include, divisibility=16)
+                for i, include in enumerate((False, False, False))
+            ],
         )
         self.assertFalse(site.function_route_spec.fields[0].lower_proven)
         self.assertEqual(dict(site.seed_spec.signature)["X"], "*fp32")
@@ -649,7 +667,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.assertEqual(len(site.active_function_version.routes), 3)
 
     def test_unsupported_capture_preserves_native_routes(self):
-        from trident.triton_dispatch import snapshot
+        from trident.triton_dispatch import resolve_kernel_spec
 
         compiled = trident.jit(stable_wrapper)
         self.check_copy(compiled, 48)
@@ -658,11 +676,14 @@ class FunctionMapLaunchTest(unittest.TestCase):
         routes = dict(version.routes)
         self.assertTrue(routes)
 
-        def unsupported_snapshot(*args):
-            return replace(snapshot(*args), requires_scratch=True)
+        def unsupported_spec(*args):
+            return replace(resolve_kernel_spec(*args), requires_scratch=True)
 
         with (
-            patch("trident.triton_dispatch.snapshot", side_effect=unsupported_snapshot),
+            patch(
+                "trident.triton_dispatch.resolve_kernel_spec",
+                side_effect=unsupported_spec,
+            ),
             patch.object(
                 compiled,
                 "_commit_function_route_update",
@@ -873,11 +894,27 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
                 ],
             )
             self.assertEqual(
-                [f.strategy for f in fields],
-                ["log"] * 2 + ["align32"] * 2 + ["jit_only"] * 2 + ["ptr_align16"] * 3,
+                [f.bucket for f in fields[:6]],
+                ["log"] * 2 + ["align32"] * 2 + ["none"] * 2,
             )
-            self.assertEqual([f.jit_mode for f in fields[4:6]], ["align16_one"] * 2)
-            self.assertFalse(any(f.lower_proven or f.upper_proven for f in fields))
+            self.assertEqual(
+                fields[6:],
+                tuple(
+                    TensorClassification(site.names.index(name), divisibility=16)
+                    for name in ("A", "B", "C")
+                ),
+            )
+            self.assertEqual(
+                [(f.specialize_one, f.divisibility) for f in fields[4:6]],
+                [(True, 16)] * 2,
+            )
+            self.assertFalse(
+                any(
+                    f.lower_proven or f.upper_proven
+                    for f in fields
+                    if isinstance(f, IntegerClassification)
+                )
+            )
             self.assertEqual(site.seed_key, (15, 17, 17, 15, 2, 2, 1, 1, 1))
             self.assertEqual(compiled._host_jit_count, 1)
         fallbacks = site.fallback_call_count
@@ -966,10 +1003,21 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
                 [site.names[f.operand_index] for f in fields],
                 ["M", "N", "K", "A", "B", "C", "Marker"],
             )
+            self.assertEqual([f.bucket for f in fields[:3]], ["align32"] * 3)
             self.assertEqual(
-                [f.strategy for f in fields], ["align32"] * 3 + ["ptr_align16"] * 4
+                fields[3:],
+                tuple(
+                    TensorClassification(site.names.index(name), divisibility=16)
+                    for name in ("A", "B", "C", "Marker")
+                ),
             )
-            self.assertFalse(any(f.lower_proven or f.upper_proven for f in fields))
+            self.assertFalse(
+                any(
+                    f.lower_proven or f.upper_proven
+                    for f in fields
+                    if isinstance(f, IntegerClassification)
+                )
+            )
             self.assertEqual(site.seed_key, (15, 13, 13, 1, 1, 1, 1))
             self.assertIn(
                 compute_route_key(

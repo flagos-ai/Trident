@@ -4,12 +4,14 @@
 """Single-host native dispatch, cold-path execution, and transactional updates."""
 
 import unittest
-from unittest.mock import patch
+from dataclasses import replace
+from unittest.mock import Mock, patch
 
 import torch
 import trident
 import triton
 import triton.language as tl
+from trident.triton_dispatch import TensorClassification
 
 
 def prune_copy(configs, named_args, **kwargs):
@@ -77,9 +79,11 @@ class MultibranchLaunchTest(unittest.TestCase):
             self.assertIs(site.source_tuner, original)
             self.assertEqual(len(site.configs), 1)
             self.assertIsNone(site.function_route_spec)
-            with patch("trident.triton_dispatch.snapshot") as snapshot:
+            with patch(
+                "trident.triton_dispatch.resolve_kernel_spec"
+            ) as resolve_kernel_spec:
                 y, marker = compiled(x)
-                snapshot.assert_not_called()
+                resolve_kernel_spec.assert_not_called()
             torch.testing.assert_close(y, x)
             self.assertEqual(marker.item(), 512)
             self.assertEqual(site.fallback_call_count, 1)
@@ -90,11 +94,13 @@ class MultibranchLaunchTest(unittest.TestCase):
     def test_missing_seed_runs_once_per_call(self):
         compiled = trident.jit(routed_increment_wrapper)
         x = torch.zeros(48, device="cuda")
-        with patch("trident.triton_dispatch.snapshot", return_value=None) as snapshot:
+        with patch(
+            "trident.triton_dispatch.resolve_kernel_spec", return_value=None
+        ) as resolve_kernel_spec:
             for count in range(1, 4):
                 compiled(x)
                 torch.testing.assert_close(x, torch.full_like(x, count))
-            snapshot.assert_called_once()
+            resolve_kernel_spec.assert_called_once()
         (site,) = compiled._dispatch_sites
         self.assertIsNone(site.function_route_spec)
         self.assertEqual(site.fallback_call_count, 2)
@@ -245,12 +251,51 @@ class DispatchCacheTest(unittest.TestCase):
         torch.testing.assert_close(y, x)
         self.assertEqual(marker.item(), 512)
 
+    def test_seed_binding_and_independent_validation(self):
+        from trident.triton_dispatch import route_key_for_capture
+
+        compiled = trident.jit(stable_wrapper)
+        device = triton.runtime.driver.active.get_current_device()
+        caches = stable_copy.fn.device_caches
+        *cache, binder = caches[device]
+        counter = Mock(wraps=binder)
+        with patch.dict(caches, {device: (*cache, counter)}):
+            self.check_copy(compiled, 48)
+        # Ignore Triton's warmup launch. Import binds once with runtime options
+        # and validation reconstructs the call independently without them.
+        calls = [c.kwargs for c in counter.call_args_list if not c.args]
+        self.assertEqual(["instrumentation_mode" in c for c in calls], [True, False])
+        site = compiled._dispatch_sites[0]
+        spec = site.seed_spec
+        values = [calls[0][name] for name in site.names]
+        self.assertEqual(route_key_for_capture(site, spec, values), site.seed_key)
+        values[site.names.index("N")] = 49
+        self.assertIsNone(route_key_for_capture(site, spec, values))
+        values[site.names.index("N")] = 48
+        for mismatch in (
+            replace(spec, config_values=((4, 256),)),
+            replace(spec, constexprs=(("BLOCK", 256),)),
+            replace(spec, signature=(("X", "*fp16"), *spec.signature[1:])),
+        ):
+            self.assertIsNone(route_key_for_capture(site, mismatch, values))
+
     def test_bucket_and_jit_classes(self):
+        self.enterContext(patch.object(stable_copy, "cache", {}))
         compiled = trident.jit(stable_wrapper)
         self.check_copy(compiled, 48)
-        route = compiled._dispatch_sites[0].function_route_spec
+        site = compiled._dispatch_sites[0]
+        aligned, unaligned = (15, 1, 1, 1), (14, 1, 1, 1)
+        self.assertEqual(site.seed_key, aligned)
+        self.assertEqual(set(site.active_function_version.routes), {aligned})
+        route = site.function_route_spec
+        integer, *tensors = route.fields
+        self.assertEqual((integer.operand_index, integer.bucket), (3, "align32"))
         self.assertEqual(
-            [f.strategy for f in route.fields], ["align32"] + ["ptr_align16"] * 3
+            tensors,
+            [
+                TensorClassification(i, include_dtype=include, divisibility=16)
+                for i, include in enumerate((False, False, False))
+            ],
         )
         self.assertEqual(
             [c for c in route.fixed_contract if c[0] == "dtype"],
@@ -262,9 +307,26 @@ class DispatchCacheTest(unittest.TestCase):
         self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 0)
         self.check_copy(compiled, 49)
         self.assertEqual(stable_copy.benchmark_count, benchmarks)
+        self.assertEqual(site.fallback_call_count, 1)
+        self.assertEqual(set(site.active_function_version.routes), {aligned, unaligned})
         self.check_copy(compiled, 50)
         self.assertEqual(compiled._host_jit_count, 1)
         self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 1)
+
+        stable_copy.cache.clear()
+        compiled = trident.jit(stable_wrapper)
+        self.check_copy(compiled, 49)
+        site = compiled._dispatch_sites[0]
+        self.assertEqual(site.seed_key, unaligned)
+        self.assertEqual(set(site.active_function_version.routes), {unaligned})
+        benchmarks = stable_copy.benchmark_count
+        self.check_copy(compiled, 48)
+        self.assertEqual(site.fallback_call_count, 1)
+        self.assertEqual(set(site.active_function_version.routes), {aligned, unaligned})
+        self.check_copy(compiled, 49)
+        self.assertEqual(stable_copy.benchmark_count, benchmarks)
+        self.assertEqual(site.fallback_call_count, 1)
+        self.assertEqual(compiled._host_jit_count, 1)
 
     def test_exact_key_body_sharing(self):
         compiled = trident.jit(exact_wrapper)
@@ -272,7 +334,7 @@ class DispatchCacheTest(unittest.TestCase):
             self.check_copy(compiled, n)
         site = compiled._dispatch_sites[0]
         self.assertEqual(site.fallback_call_count, 1)
-        self.assertEqual(site.function_route_spec.fields[0].strategy, "exact")
+        self.assertEqual(site.function_route_spec.fields[0].bucket, "exact")
         version = site.active_function_version
         self.assertEqual(len(version.routes), 2)
         self.assertEqual(len(version.bodies), 1)

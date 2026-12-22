@@ -27,4 +27,24 @@ def TVMFFIAPI_SpecializationAttrInterface
            "::mlir::Type", "getTargetType", (ins)>];
 }
 
+def TVMFFIAPI_ClassificationAttrInterface
+    : AttrInterface<"ClassificationAttrInterface"> {
+  let cppNamespace = "::trident::tvm_ffi::api";
+  let methods =
+      [InterfaceMethod<"Returns the dispatch operand index.", "int64_t",
+                       "getOperandIndex", (ins)>,
+       InterfaceMethod<"Prepare the source before checking bounds.",
+                       "::mlir::Value", "prepareOperand",
+                       (ins "::mlir::OpBuilder &":$builder,
+                           "::mlir::Location":$loc, "::mlir::Value":$operand)>,
+       InterfaceMethod<"Return the precondition or a null value.",
+                       "::mlir::Value", "buildCheck",
+                       (ins "::mlir::OpBuilder &":$builder,
+                           "::mlir::Location":$loc, "::mlir::Value":$operand)>,
+       InterfaceMethod<"Encode a checked source as one non-negative i64.",
+                       "::mlir::Value", "buildClassification",
+                       (ins "::mlir::OpBuilder &":$builder,
+                           "::mlir::Location":$loc, "::mlir::Value":$operand)>];
+}
+
 #endif
