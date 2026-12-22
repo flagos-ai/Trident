@@ -8,7 +8,7 @@ from typing import ParamSpec, TypeVar, cast, overload
 
 from .backend import TridentGraphModule
 from .codegen import alloc_split_enabled, try_alloc_split_codegen
-from .codegen.wrapper import AllocSplitJitModule
+from .codegen.wrapper import bind_alloc_split_public
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -23,13 +23,14 @@ def compile(fn: Callable[P, R]) -> Callable[P, R]:
     return f
 
 
-def _jit_impl(fn: Callable[P, R], *, dynamic: bool) -> TridentGraphModule | AllocSplitJitModule:
+def _jit_impl(
+    fn: Callable[P, R], *, dynamic: bool
+) -> TridentGraphModule | Callable[P, R]:
     if alloc_split_enabled():
         split = try_alloc_split_codegen(fn)
         if split is not None:
             kernel = TridentGraphModule(split.kernel_fn, dynamic=dynamic)
-            split.public_fn.__globals__[split.kernel_name] = kernel
-            return AllocSplitJitModule(split, kernel)
+            return bind_alloc_split_public(split, kernel)
     return TridentGraphModule(fn, dynamic=dynamic)
 
 
@@ -45,7 +46,11 @@ def jit(
 
 def jit(
     fn: Callable[P, R] | None = None, *, dynamic: bool = True
-) -> TridentGraphModule | Callable[[Callable[P, R]], TridentGraphModule] | AllocSplitJitModule:
+) -> (
+    TridentGraphModule
+    | Callable[[Callable[P, R]], TridentGraphModule | Callable[P, R]]
+    | Callable[P, R]
+):
     if fn is None:
         return lambda decorated_fn: _jit_impl(decorated_fn, dynamic=dynamic)
     return _jit_impl(fn, dynamic=dynamic)
