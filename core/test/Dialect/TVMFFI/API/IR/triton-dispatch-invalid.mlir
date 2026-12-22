@@ -61,14 +61,14 @@ func.func @missing_route() {
 // -----
 func.func @missing_hit(%m: i64) {
   // expected-error@+1 {{expected 2 regions}}
-  %r = "tvm_ffi_api.triton_dispatch"(%m) ({}) {functionRoute = #tvm_ffi_api.function_route<site = "missing_hit", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "exact", jit_mode = "none">]>} : (i64) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  %r = "tvm_ffi_api.triton_dispatch"(%m) ({}) {functionRoute = #tvm_ffi_api.function_route<site = "missing_hit", fields = [#tvm_ffi_api.integer_classification<operand_index = 0, bucket = "exact", min_value = 0, max_value = 4096>]>} : (i64) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   return
 }
 
 // -----
 func.func @invalid_dtype(%m: !llvm.ptr, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   // expected-error@+1 {{but got '!llvm.ptr'}}
-  %r = tvm_ffi_api.triton_dispatch (%m) : (!llvm.ptr) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 0, strategy = "tensor_dtype_align16", jit_mode = "align16">]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (!llvm.ptr) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.tensor_classification<operand_index = 0, include_dtype = true, divisibility = 16>]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %key: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {
@@ -82,7 +82,7 @@ func.func @invalid_dtype(%m: !llvm.ptr, %value: !tvm_ffi_monad.result<!tvm_ffi_a
 // -----
 func.func @invalid_dtype(%m: i64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   // expected-error@+1 {{dtype route requires a tensor operand}}
-  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 0, strategy = "tensor_dtype_align16", jit_mode = "align16">]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.tensor_classification<operand_index = 0, include_dtype = true, divisibility = 16>]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %key: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {
@@ -96,7 +96,7 @@ func.func @invalid_dtype(%m: i64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.non
 // -----
 func.func @invalid_result(%m: i64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.int>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.int> {
   // expected-error@+1 {{must return Result<None>}}
-  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16">]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.int> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.integer_classification<operand_index = 0, bucket = "align32", min_value = 0, max_value = 4096, divisibility = 16>]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.int> regions {
   ^bb0(%learn: i1, %key: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.int>
   }, {
@@ -110,7 +110,7 @@ func.func @invalid_result(%m: i64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.in
 // -----
 func.func @invalid_yield(%m: i64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.int>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   // expected-error@+1 {{dispatch_yield value type must match the dispatch result}}
-  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16">]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.integer_classification<operand_index = 0, bucket = "align32", min_value = 0, max_value = 4096, divisibility = 16>]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %key: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.int>
   }, {
@@ -124,7 +124,7 @@ func.func @invalid_yield(%m: i64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.int
 // -----
 func.func @invalid_terminator(%m: i64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   // expected-error@+1 {{each region must terminate with dispatch_yield}}
-  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16">]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.integer_classification<operand_index = 0, bucket = "align32", min_value = 0, max_value = 4096, divisibility = 16>]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %key: i64):
     func.return %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {

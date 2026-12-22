@@ -15,6 +15,7 @@
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
+#include <llvm/ADT/TypeSwitch.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/LLVMIR/LLVMTypes.h>
 #include <mlir/IR/Attributes.h>
@@ -361,34 +362,45 @@ mlir::LogicalResult TritonDispatchOp::verify() {
   if (!resultType || !mlir::isa<abi::NoneType>(resultType.getPayloadType()))
     return emitOpError("must return Result<None>");
   auto functionRoute = getFunctionRouteAttr();
-  for (auto attr : functionRoute.getFields()) {
-    auto field = mlir::cast<RouteFieldAttr>(attr);
+  for (auto field :
+       functionRoute.getFields().getAsRange<ClassificationAttrInterface>()) {
     int64_t index = field.getOperandIndex();
     if (static_cast<uint64_t>(index) >= getDispatchOperands().size())
       return emitOpError("function_route operand_index is out of bounds");
     mlir::Type type = getDispatchOperands()[index].getType();
-    auto kind = field.getStrategy().getValue();
-    if (kind == "singleton")
-      continue;
-    if (kind == "tensor_dtype" || kind == "tensor_dtype_align16") {
-      if (!mlir::isa<TensorType, abi::TensorType>(type))
-        return emitOpError("dtype route requires a tensor operand");
-      continue;
-    }
-    if (kind == "ptr_align16") {
-      if (!mlir::isa<TensorType, abi::TensorType, mlir::LLVM::LLVMPointerType>(
-              type))
-        return emitOpError(
-            "ptr_align16 requires a tensor or LLVM pointer operand");
-      continue;
-    }
-    if (!mlir::isa<mlir::IntegerType, abi::IntType, abi::BoolType>(type))
-      return emitOpError(
-          "function_route requires an integer or TVM FFI int/bool operand");
-    if (auto integer = mlir::dyn_cast<mlir::IntegerType>(type);
-        integer && integer.getWidth() > 64)
-      return emitOpError(
-          "function_route operand integer width must not exceed 64 bits");
+    auto result =
+        llvm::TypeSwitch<ClassificationAttrInterface, mlir::LogicalResult>(
+            field)
+            .Case<SingletonClassificationAttr>(
+                [](auto) { return mlir::success(); })
+            .Case<TensorClassificationAttr>(
+                [&](auto tensor) -> mlir::LogicalResult {
+                  if (mlir::isa<TensorType, abi::TensorType>(type))
+                    return mlir::success();
+                  if (tensor.getIncludeDtype())
+                    return emitOpError("dtype route requires a tensor operand");
+                  if (!mlir::isa<mlir::LLVM::LLVMPointerType>(type))
+                    return emitOpError("tensor classification requires a "
+                                       "tensor or LLVM pointer operand");
+                  return mlir::success();
+                })
+            .Case<IntegerClassificationAttr>([&](auto) -> mlir::LogicalResult {
+              if (!mlir::isa<mlir::IntegerType, abi::IntType, abi::BoolType>(
+                      type))
+                return emitOpError("function_route requires an integer or TVM "
+                                   "FFI int/bool operand");
+              if (auto integer = mlir::dyn_cast<mlir::IntegerType>(type);
+                  integer && integer.getWidth() > 64)
+                return emitOpError("function_route operand integer width must "
+                                   "not exceed 64 bits");
+
+              return mlir::success();
+            })
+            .Default([&](auto) -> mlir::LogicalResult {
+              return emitOpError("unsupported classification");
+            });
+    if (mlir::failed(result))
+      return mlir::failure();
   }
   for (mlir::Region &region : getOperation()->getRegions()) {
     if (!region.hasOneBlock())

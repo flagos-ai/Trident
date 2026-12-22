@@ -584,7 +584,10 @@ class TridentFxImporter:
         tuner,
         operands,
         specifications,
-        bound_arguments,
+        binding,
+        binder_args,
+        config_kwargs,
+        device,
         jit_fn,
         loc,
         launch_stack,
@@ -605,8 +608,11 @@ class TridentFxImporter:
             check_pruned_configs,
             emit_fallback,
             policy_fingerprint,
-            snapshot,
+            resolve_kernel_spec,
+            _runtime_kwargs,
         )
+
+        bound_arguments, _, options = binding
 
         configs = tuple(getattr(wrapped, "configs", ()))
         pruned = check_pruned_configs(configs, tuner)
@@ -690,10 +696,24 @@ class TridentFxImporter:
             and runtime_values.keys() >= node.kwargs["kwargs"].keys()
         ):
             try:
-                spec = snapshot(site, values, configs.index(best))
+                index = configs.index(best)
+                call_kwargs = {name: values[i] for name, i in call_indices}
+                call_kwargs.update(constants)
+                selected = configs[index].all_kwargs()
+                # Compare argument sources by identity, never by tensor equality.
+                if not (
+                    device == triton.runtime.driver.active.get_current_device()
+                    and binder_args.keys() == call_kwargs.keys()
+                    and all(binder_args[k] is v for k, v in call_kwargs.items())
+                    and config_kwargs.keys() == selected.keys()
+                    and all(config_kwargs[k] is v for k, v in selected.items())
+                    and _runtime_kwargs(jit_fn, call_kwargs).items() <= options.items()
+                ):
+                    binding = None
+                spec = resolve_kernel_spec(site, values, index, binding=binding)
             except (KeyError, ValueError, RuntimeError, TypeError) as exc:
                 logging.getLogger(__name__).debug(
-                    "Cannot snapshot %s: %s", node.name, exc
+                    "Cannot resolve kernel spec for %s: %s", node.name, exc
                 )
         if spec is not None and not supported_launch(spec):
             # Neither Host launch op supplies scratch or cooperative/PDL flags.
@@ -1048,13 +1068,11 @@ class TridentFxImporter:
                             )
                             while not isinstance(function, triton.JITFunction):
                                 function = function.fn
-                            (
-                                kernel_cache,
-                                kernel_key_cache,
-                                _,
-                                _,
-                                binder,
-                            ) = function.device_caches[device]
+                            from .triton_dispatch import (
+                                bind_kernel_arguments,
+                                lookup_compiled_kernel,
+                            )
+
                             if self.dispatch_enabled:
                                 warmup = self.warmup_values.get(node.name, {})
                                 if tuner is None and not warmup.keys() >= knodes.keys():
@@ -1079,20 +1097,10 @@ class TridentFxImporter:
                             config_kwargs = (
                                 {} if best_config is None else best_config.all_kwargs()
                             )
-                            runtime_kwargs = {
-                                "debug": binder_args.get("debug", function.debug)
-                                or triton.knobs.runtime.debug,
-                                "instrumentation_mode": triton.knobs.compilation.instrumentation_mode,
-                            }
-                            (
-                                bound_arguments,
-                                specialization,
-                                options,
-                            ) = binder(
-                                **binder_args,
-                                **config_kwargs,
-                                **runtime_kwargs,
+                            binding = bind_kernel_arguments(
+                                function, device, binder_args, config_kwargs
                             )
+                            bound_arguments, specialization, options = binding
                             arguments = cast(dict[str, Any], node.kwargs["kwargs"])
                             output_names: list[str] = node.kwargs.get(
                                 "tensors_to_clone", []
@@ -1110,16 +1118,12 @@ class TridentFxImporter:
                                         else bound_arguments[name],
                                     )
                             else:
-                                key: str = triton.runtime.jit.compute_cache_key(
-                                    kernel_key_cache,
+                                kernel = lookup_compiled_kernel(
+                                    function,
+                                    device,
                                     specialization,
                                     options,
-                                )
-                                kernel: triton.compiler.CompiledKernel | None = (
-                                    kernel_cache.get(key)
-                                )
-                                assert kernel is not None, (
-                                    f"failed to get compiled Triton kernel for {node.name}"
+                                    missing_message=f"failed to get compiled Triton kernel for {node.name}",
                                 )
                                 if self.dispatch_enabled:
                                     _check_static_launch(kernel.metadata)
@@ -1221,7 +1225,10 @@ class TridentFxImporter:
                                             tuner,
                                             operands,
                                             specifications,
-                                            bound_arguments,
+                                            binding,
+                                            binder_args,
+                                            config_kwargs,
+                                            device,
                                             function,
                                             loc,
                                             launch_stack,

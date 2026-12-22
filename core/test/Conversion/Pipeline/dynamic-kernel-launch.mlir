@@ -49,7 +49,7 @@
 // CHECK-DAG: llvm.func @__tvm_ffi_clear_dynamic(
 // CHECK-DAG: llvm.call @trident_route_clear
 
-#field = #tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 9223372036854775807, strategy = "exact", jit_mode = "none">
+#field = #tvm_ffi_api.integer_classification<operand_index = 0, bucket = "exact", min_value = 0, max_value = 9223372036854775807>
 #byte = #tvm_ffi_api.variable_specialization<kind = i8, is_unsigned = true>
 #short = #tvm_ffi_api.variable_specialization<kind = i16>
 #narrow = #tvm_ffi_api.variable_specialization<kind = i32>

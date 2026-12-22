@@ -22,10 +22,12 @@ from trident.triton_dispatch import (
     ArgSchema,
     GridCatalog,
     LayoutCatalog,
-    PendingDispatchCase,
+    KernelLaunchSpec,
     emit_dynamic_hit_region,
     FunctionRouteSpec,
-    RouteFieldSpec,
+    IntegerClassification,
+    TensorClassification,
+    SingletonClassification,
     compute_route_key,
     function_route_attr,
 )
@@ -61,18 +63,14 @@ def compile_host(
         if route is None:
             route = FunctionRouteSpec(
                 "cpu_site",
-                (RouteFieldSpec(0, 0, 2147483647, "align32", "align16"),),
+                (IntegerClassification(0, "align32", 0, 2147483647, divisibility=16),),
                 (),
                 (),
             )
         indices = range(len(route.fields))
         types = ["!tvm_ffi_abi.int"] * len(route.fields)
         for field in route.fields:
-            if field.strategy in (
-                "ptr_align16",
-                "tensor_dtype",
-                "tensor_dtype_align16",
-            ):
+            if isinstance(field, TensorClassification):
                 types[field.operand_index] = "!tvm_ffi_abi.tensor"
         module = ir.Module.parse(
             Template("""
@@ -173,17 +171,17 @@ def compile_host(
             arg_schema=ArgSchema(
                 tuple(indices), tuple(map(str, indices)), tuple(types), ()
             ),
-            seed_spec=PendingDispatchCase(
-                (),
-                seed_specs or specs,
-                b"",
-                80,
-                "fake",
-                (),
-                (),
-                grids[0],
-                (32, 1, 1),
-                0,
+            seed_spec=KernelLaunchSpec(
+                tuner_guard=(),
+                specializations=seed_specs or specs,
+                cubin=b"",
+                arch=80,
+                kernel_name="fake",
+                signature=(),
+                constexprs=(),
+                grid=grids[0],
+                block=(32, 1, 1),
+                shared=0,
             ),
         )
         emit_dynamic_hit_region(
@@ -259,11 +257,13 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         route = FunctionRouteSpec(
             "cpu_site",
             (
-                RouteFieldSpec(0, 0, hi, "align32", "align16"),
-                RouteFieldSpec(1, 1, hi, "log", "align16"),
-                RouteFieldSpec(2, lo, hi, "exact", "align16"),
-                RouteFieldSpec(3, lo, hi, "jit_only", "align16_one"),
-                RouteFieldSpec(4, 0, 0, "ptr_align16", "align16"),
+                IntegerClassification(0, "align32", 0, hi, divisibility=16),
+                IntegerClassification(1, "log", 1, hi, divisibility=16),
+                IntegerClassification(2, "exact", lo, hi, divisibility=16),
+                IntegerClassification(
+                    3, "none", lo, hi, specialize_one=True, divisibility=16
+                ),
+                TensorClassification(4, divisibility=16),
             ),
             (),
             (),
@@ -312,13 +312,15 @@ class FunctionMapRuntimeTest(unittest.TestCase):
     def test_new_modes_native_parity(self):
         lo, hi = -(1 << 63), (1 << 63) - 1
         for field, values in (
-            (RouteFieldSpec(0, 0, 0, "singleton", "none"), (0, 1, 999)),
+            (SingletonClassification(0), (0, 1, 999)),
             (
-                RouteFieldSpec(0, 0, 0, "tensor_dtype", "none"),
+                TensorClassification(0, include_dtype=True),
                 (torch.empty(4), torch.empty(4, dtype=torch.int32)),
             ),
             (
-                RouteFieldSpec(0, lo, hi, "jit_only", "one_only", abi_class=True),
+                IntegerClassification(
+                    0, "none", lo, hi, specialize_one=True, abi_class=True
+                ),
                 (lo, -(1 << 31) - 1, -(1 << 31), 0, 1, 2, (1 << 31) - 1, 1 << 31, hi),
             ),
         ):
@@ -337,8 +339,10 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         route = FunctionRouteSpec(
             "cpu_site",
             (
-                RouteFieldSpec(1, -(1 << 31), (1 << 31) - 1, "exact", "align16"),
-                RouteFieldSpec(0, 0, 0, "tensor_dtype_align16", "align16"),
+                IntegerClassification(
+                    1, "exact", -(1 << 31), (1 << 31) - 1, divisibility=16
+                ),
+                TensorClassification(0, include_dtype=True, divisibility=16),
             ),
         )
         misses, hits = [], []
@@ -368,8 +372,15 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         route = FunctionRouteSpec(
             "cpu_site",
             (
-                RouteFieldSpec(0, 0, 2147483647, "align32", "align16"),
-                RouteFieldSpec(1, -2147483648, 2147483647, "jit_only", "align16_one"),
+                IntegerClassification(0, "align32", 0, 2147483647, divisibility=16),
+                IntegerClassification(
+                    1,
+                    "none",
+                    -2147483648,
+                    2147483647,
+                    specialize_one=True,
+                    divisibility=16,
+                ),
             ),
             (),
             (),
@@ -398,7 +409,7 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         values = tuple(range(20))
         route = FunctionRouteSpec(
             "cpu_site",
-            tuple(RouteFieldSpec(i, 0, 1024, "exact", "none") for i in values),
+            tuple(IntegerClassification(i, "exact", 0, 1024) for i in values),
         )
         calls = []
         (host, install, _), _ = compile_host(
@@ -413,7 +424,7 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         maximum = (1 << 63) - 1
         route = FunctionRouteSpec(
             "cpu_site",
-            tuple(RouteFieldSpec(i, 0, maximum, "exact", "none") for i in range(3)),
+            tuple(IntegerClassification(i, "exact", 0, maximum) for i in range(3)),
             (),
             (),
         )
@@ -435,7 +446,7 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         route = FunctionRouteSpec(
             "cpu_site",
             tuple(
-                RouteFieldSpec(i, 0, (1 << 63) - 1, "exact", "none") for i in range(2)
+                IntegerClassification(i, "exact", 0, (1 << 63) - 1) for i in range(2)
             ),
             (),
             (),
@@ -551,7 +562,7 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         hits, misses = [], []
         route = FunctionRouteSpec(
             "cpu_site",
-            (RouteFieldSpec(0, 0, (1 << 63) - 1, "exact", "none"),),
+            (IntegerClassification(0, "exact", 0, (1 << 63) - 1),),
             (),
             (),
         )

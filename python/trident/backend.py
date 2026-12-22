@@ -55,6 +55,7 @@ from .triton_dispatch import (
     supported_launch,
     eligible,
     FunctionRouteVersion,
+    RouteUpdate,
 )
 
 if TYPE_CHECKING:
@@ -230,27 +231,24 @@ class TridentGraphModule:
             if self._pending_fallback_error is not None:
                 raise self._pending_fallback_error
             if isinstance(result, Exception):
-                kind = result.get_kind()
-                if kind == "GuardMiss":
-                    return self.compile(*args, **kwargs)
-                raise RuntimeError(f"Compiled execution failed: {kind}")
+                # invoke only forwards GuardMiss for recompilation.
+                return self.compile(*args, **kwargs)
             if self._pending_dispatch_update is not None:
-                self._commit_function_route_update(*self._pending_dispatch_update)
+                self._commit_function_route_update(self._pending_dispatch_update)
             return result
         finally:
             self._pending_dispatch_update = None
             self._pending_fallback_error = None
 
-    def _commit_function_route_update(
-        self, site, spec, observed_key, caller_key, pending_epoch
-    ):
+    def _commit_function_route_update(self, update: RouteUpdate):
         """Install one completed capture without rebuilding or replaying its launch."""
+        site = update.site
         version = site.active_function_version
         if version is None or version.disabled:
             return
         try:
             if (
-                not site.same_semantic_epoch()
+                not site.is_eligible_on_current_device()
                 or site.semantic_epoch() != version.semantic_epoch
             ):
                 version.invalidate()
@@ -259,16 +257,16 @@ class TridentGraphModule:
                     RuntimeWarning,
                 )
                 return
-            if pending_epoch != version.semantic_epoch:
+            if update.capture_epoch != version.semantic_epoch:
                 return
-            if observed_key is None or observed_key != caller_key:
+            if update.observed_key is None or update.observed_key != update.caller_key:
                 version.invalidate()
                 warnings.warn(
                     "Triton dispatch key classification mismatch; function routes cleared",
                     RuntimeWarning,
                 )
                 return
-            install_observation(version, observed_key, spec)
+            install_observation(version, update.observed_key, update.spec)
         except BaseException as exc:
             warnings.warn(f"Triton dispatch update discarded: {exc}", RuntimeWarning)
 
@@ -637,10 +635,10 @@ class TridentGraphModule:
                         else leaf
                     ),
                 )
+                if self._pending_fallback_error is not None:
+                    return result
                 if isinstance(result, Exception):
                     kind = result.get_kind()
-                    if self._pending_fallback_error is not None:
-                        return result
                     if kind != "GuardMiss":
                         raise RuntimeError(f"Compiled execution failed: {kind}")
                     return result

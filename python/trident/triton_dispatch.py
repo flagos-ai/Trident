@@ -13,6 +13,7 @@ import re
 import sys
 import weakref
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import patch
@@ -375,7 +376,7 @@ def specialization_attr(spec):
 
 
 @dataclass(frozen=True)
-class PendingDispatchCase:
+class KernelLaunchSpec:
     tuner_guard: tuple
     specializations: tuple
     cubin: bytes
@@ -726,8 +727,9 @@ class FunctionRouteVersion:
 
     def __post_init__(self):
         self.device = self.site.device
-        self.grid_catalog = self.site.grid_catalog
-        self.layout_catalog = self.site.layout_catalog
+        # Catalogs contain mutable lookup tables. Keep them local to this Host.
+        self.grid_catalog = deepcopy(self.site.grid_catalog)
+        self.layout_catalog = deepcopy(self.site.layout_catalog)
         self.schema = self.site.arg_schema
         self.route_spec = self.site.function_route_spec
 
@@ -742,28 +744,48 @@ class FunctionRouteVersion:
             self.resource_cubins.clear()
 
 
+_I32_MIN, _I32_MAX = -(1 << 31), (1 << 31) - 1
+_I64_MIN, _I64_MAX = -(1 << 63), (1 << 63) - 1
+
+
 @dataclass(frozen=True)
-class RouteFieldSpec:
+class IntegerClassification:
     operand_index: int
-    min_value: int
-    max_value: int
-    strategy: str
-    jit_mode: str
+    bucket: str = "none"
+    min_value: int = _I64_MIN
+    max_value: int = _I64_MAX
     lower_proven: bool = False
     upper_proven: bool = False
+    specialize_one: bool = False
+    divisibility: int = 1
     abi_class: bool = False
+
+
+@dataclass(frozen=True)
+class TensorClassification:
+    operand_index: int
+    include_dtype: bool = False
+    divisibility: int = 1
+
+
+@dataclass(frozen=True)
+class SingletonClassification:
+    operand_index: int
+
+
+Classification = IntegerClassification | TensorClassification | SingletonClassification
 
 
 @dataclass(frozen=True)
 class FunctionRouteSpec:
     site: str
-    fields: tuple[RouteFieldSpec, ...]
+    fields: tuple[Classification, ...]
     fixed_contract: tuple = ()
     binding_rules: tuple = ()
 
     @property
     def fingerprint(self):
-        return (3, self.fields, self.fixed_contract, self.binding_rules)
+        return (4, self.fields, self.fixed_contract, self.binding_rules)
 
     @property
     def sanitized_site(self):
@@ -780,7 +802,7 @@ class FunctionRouteSpec:
         return f"clear_{self.sanitized_site}"
 
 
-def compute_field_code(field: RouteFieldSpec, value: int | torch.Tensor) -> int | None:
+def compute_field_code(field: Classification, value: int | torch.Tensor) -> int | None:
     code = _compute_route_code(field, value)
     if code is None or not 0 <= code <= _I64_MAX:
         return None
@@ -795,7 +817,7 @@ def compute_route_key(route: FunctionRouteSpec, observed_values) -> RouteKey | N
     for spec in route.fields:
         value = (
             None
-            if spec.strategy == "singleton"
+            if isinstance(spec, SingletonClassification)
             else observed_values
             if scalar
             else observed_values[spec.operand_index]
@@ -808,35 +830,32 @@ def compute_route_key(route: FunctionRouteSpec, observed_values) -> RouteKey | N
 
 
 def _compute_route_code(route, value: int | torch.Tensor) -> int | None:
-    if route.strategy == "singleton":
+    if isinstance(route, SingletonClassification):
         return 0
-    if route.strategy in ("ptr_align16", "tensor_dtype", "tensor_dtype_align16"):
+    if route.divisibility not in (1, 16):
+        return None
+    align = route.divisibility == 16
+    if isinstance(route, TensorClassification):
         if not isinstance(value, torch.Tensor):
             return None
-        if route.strategy == "ptr_align16":
-            return int((value.data_ptr() & 15) == 0)
+        if not route.include_dtype:
+            return int((value.data_ptr() & 15) == 0) if align else None
         code, bits, lanes = dtype_fields(value)
         if not (0 <= code < 256 and 0 < bits < 256 and 0 < lanes < 65536):
             return None
         word = code | (bits << 8) | (lanes << 16)
-        if route.strategy == "tensor_dtype":
-            return word
-        return (word << 1) | int((value.data_ptr() & 15) == 0)
+        return (word << 1) | int((value.data_ptr() & 15) == 0) if align else word
     if type(value) is not int or not route.min_value <= value <= route.max_value:
         return None
-    if route.strategy == "jit_only":
+    if route.bucket == "none":
         base = 3 if route.abi_class and not _I32_MIN <= value <= _I32_MAX else 0
-        div16 = (value & 15) == 0
-        if route.jit_mode == "align16":
-            return base + int(div16)
-        if route.jit_mode == "align16_one":
-            return base + (0 if value == 1 else 2 if div16 else 1)
-        if route.jit_mode == "one_only":
-            return base + int(value == 1)
-        if route.jit_mode == "none":
-            return base
-        return None
-    if route.strategy == "align32":
+        if not align:
+            return base + int(route.specialize_one and value == 1)
+        divisible = int((value & 15) == 0)
+        if route.specialize_one:
+            return base + (0 if value == 1 else 1 + divisible)
+        return base + divisible
+    if route.bucket == "align32":
         row = (
             0
             if value == 0
@@ -844,28 +863,18 @@ def _compute_route_code(route, value: int | torch.Tensor) -> int | None:
             if value <= 32
             else 6 + ((value - 1) >> 5)
         )
-    elif route.strategy == "log":
+    elif route.bucket == "log":
         if value < 1:
             return None
         row = 1 + (value - 1).bit_length()
-    elif route.strategy == "exact":
+    elif route.bucket == "exact":
         row = value - route.min_value
     else:
         return None
-    if route.jit_mode == "align16":
-        idx = (row << 1) | int((value & 15) == 0)
-    elif route.jit_mode == "none":
-        idx = row
-    else:
-        return None
-    return idx
+    return (row << 1) | int((value & 15) == 0) if align else row
 
 
-_I32_MIN, _I32_MAX = -(1 << 31), (1 << 31) - 1
-_I64_MIN, _I64_MAX = -(1 << 63), (1 << 63) - 1
-
-
-def _operand_jit_compatible(spec, operand_index, jit_mode, observed_value):
+def _operand_jit_compatible(spec, operand_index, observed_value):
     s = spec.specializations[operand_index]
     if s[0] == "constant":
         return type(s[1]) is type(observed_value) and s[1] == observed_value
@@ -877,10 +886,6 @@ def _operand_jit_compatible(spec, operand_index, jit_mode, observed_value):
         return False
     fields = dict(s[1])
     kind = fields.get("kind")
-    if jit_mode in ("none", "one_only") and (
-        "divisibility" in fields or "not_divisible" in fields
-    ):
-        return False
     if isinstance(observed_value, torch.Tensor):
         if kind != "!llvm.ptr":
             return False
@@ -930,7 +935,7 @@ def _specialization_int_bounds(specialization) -> tuple[int, int] | None:
 def _bound_signature_matches(site, spec, values):
     # Reconstruct the original call, including JIT defaults. The real binder
     # distinguishes constexpr 1 from an annotated 1 occupying an ABI slot.
-    if not site.same_semantic_epoch() or not supported_launch(spec):
+    if not site.is_eligible_on_current_device() or not supported_launch(spec):
         return False
     if (
         spec.config_indices != site.arg_schema.config_only_indices
@@ -1005,7 +1010,7 @@ def _validated_route_key(route, site, spec, observed_values):
         if pred == "width" and _specialization_int_bounds(s) != args[0]:
             return None
     if any(
-        not _operand_jit_compatible(spec, i, None, observed_values[i])
+        not _operand_jit_compatible(spec, i, observed_values[i])
         for i in range(len(spec.specializations))
         if i not in spec.config_indices
     ):
@@ -1033,7 +1038,7 @@ class DispatchSite:
     device: int = -1
     function_route_spec: FunctionRouteSpec | None = None
     arg_schema: ArgSchema | None = None
-    seed_spec: PendingDispatchCase | None = None
+    seed_spec: KernelLaunchSpec | None = None
     seed_key: RouteKey | None = None
     active_function_version: FunctionRouteVersion | None = None
     kernel_load_count: int = 0
@@ -1047,7 +1052,7 @@ class DispatchSite:
             self.arg_schema.schema_version if self.arg_schema else None,
         )
 
-    def same_semantic_epoch(self) -> bool:
+    def is_eligible_on_current_device(self) -> bool:
         return eligible(self) and (
             self.device < 0
             or triton.runtime.driver.active.get_current_device() == self.device
@@ -1085,7 +1090,40 @@ def _pure_constant(value):
     )
 
 
-def snapshot(site, values, config_idx, kernel=None):
+def _runtime_kwargs(jit_fn, call_kwargs):
+    return {
+        "debug": call_kwargs.get("debug", jit_fn.debug) or triton.knobs.runtime.debug,
+        "instrumentation_mode": triton.knobs.compilation.instrumentation_mode,
+    }
+
+
+def bind_kernel_arguments(jit_fn, device, call_kwargs, config_kwargs=()):
+    binder = jit_fn.device_caches[device][4]
+    kwargs = dict(call_kwargs)
+    kwargs.update(config_kwargs)
+    kwargs.update(_runtime_kwargs(jit_fn, call_kwargs))
+    return binder(**kwargs)
+
+
+def lookup_compiled_kernel(
+    jit_fn,
+    device,
+    specialization,
+    options,
+    kernel=None,
+    *,
+    missing_message="the actual launch is absent from the original JIT cache",
+):
+    if kernel is None:
+        cache, key_cache, *_ = jit_fn.device_caches[device]
+        key = triton.runtime.jit.compute_cache_key(key_cache, specialization, options)
+        kernel = cache.get(key)
+    if kernel is None:
+        raise RuntimeError(missing_message)
+    return kernel
+
+
+def resolve_kernel_spec(site, values, config_idx, kernel=None, binding=None):
     if not eligible(site):
         return None
     if site.source_tuner is not None and any(
@@ -1094,25 +1132,17 @@ def snapshot(site, values, config_idx, kernel=None):
     ):
         return None
     device = triton.runtime.driver.active.get_current_device()
-    cache, key_cache, _, _, binder = site.jit_fn.device_caches[device]
     call_kwargs = {name: values[idx] for name, idx in site.call_indices}
     call_kwargs.update(site.call_constants)
-    config = site.configs[config_idx] if site.configs else None
-    config_kwargs = config.all_kwargs() if config else {}
-    bound, specialization, options = binder(
-        **{
-            **call_kwargs,
-            **config_kwargs,
-            "debug": call_kwargs.get("debug", site.jit_fn.debug)
-            or triton.knobs.runtime.debug,
-            "instrumentation_mode": triton.knobs.compilation.instrumentation_mode,
-        }
+    if binding is None:
+        config = site.configs[config_idx] if site.configs else None
+        binding = bind_kernel_arguments(
+            site.jit_fn, device, call_kwargs, config.all_kwargs() if config else ()
+        )
+    bound, specialization, options = binding
+    kernel = lookup_compiled_kernel(
+        site.jit_fn, device, specialization, options, kernel
     )
-    if kernel is None:
-        key = triton.runtime.jit.compute_cache_key(key_cache, specialization, options)
-        kernel = cache.get(key)
-    if kernel is None:
-        raise RuntimeError("the actual launch is absent from the original JIT cache")
     if tuple(kernel.src.signature.items()) != tuple(
         (p.name, s[0]) for p, s in zip(site.jit_fn.params, specialization, strict=True)
     ):
@@ -1132,23 +1162,27 @@ def snapshot(site, values, config_idx, kernel=None):
     parameter_values = [bound[p.name] for p in site.jit_fn.params]
     if not eligible(site):
         return None
-    return PendingDispatchCase(
-        build_tuner_guard(site.source_tuner, site.names, values, site.fixed_indices),
-        build_jit_guard(site.jit_fn, specialization, parameter_values),
-        bytes(kernel.asm["cubin"]),
-        kernel.metadata.target.arch,
-        kernel.metadata.name,
-        tuple(kernel.src.signature.items()),
-        tuple(
+    return KernelLaunchSpec(
+        tuner_guard=build_tuner_guard(
+            site.source_tuner, site.names, values, site.fixed_indices
+        ),
+        specializations=build_jit_guard(site.jit_fn, specialization, parameter_values),
+        cubin=bytes(kernel.asm["cubin"]),
+        arch=kernel.metadata.target.arch,
+        kernel_name=kernel.metadata.name,
+        signature=tuple(kernel.src.signature.items()),
+        constexprs=tuple(
             (p.name, s[1])
             for p, s in zip(site.jit_fn.params, specialization, strict=True)
             if s[0] == "constexpr"
         ),
-        site.grids[config_idx],
-        (kernel.metadata.num_warps * kernel.metadata.warp_size, 1, 1),
-        kernel.metadata.shared,
-        tuple(getattr(kernel.metadata, "cluster_dims", (1, 1, 1))),
-        tuple(p.num for p in site.jit_fn.params if p.name not in call_kwargs),
+        grid=site.grids[config_idx],
+        block=(kernel.metadata.num_warps * kernel.metadata.warp_size, 1, 1),
+        shared=kernel.metadata.shared,
+        cluster=tuple(getattr(kernel.metadata, "cluster_dims", (1, 1, 1))),
+        config_indices=tuple(
+            p.num for p in site.jit_fn.params if p.name not in call_kwargs
+        ),
         num_ctas=getattr(kernel.metadata, "num_ctas", 1),
         requires_scratch=bool(
             getattr(kernel.metadata, "global_scratch_size", 0)
@@ -1173,6 +1207,15 @@ def _safe_remove_global_func(name):
         pass
 
 
+@dataclass(frozen=True)
+class RouteUpdate:
+    site: DispatchSite
+    spec: KernelLaunchSpec
+    observed_key: RouteKey | None
+    caller_key: RouteKey
+    capture_epoch: tuple
+
+
 def register_fallback(site, owner):
     ref = weakref.ref(site)
 
@@ -1182,7 +1225,9 @@ def register_fallback(site, owner):
             return False
         gm = current.owner()
         try:
-            execute_fallback(current, *args)
+            update = execute_fallback(current, *args)
+            if update is not None and gm is not None:
+                gm._pending_dispatch_update = update
             return True
         except BaseException as exc:
             if gm is not None:
@@ -1194,7 +1239,7 @@ def register_fallback(site, owner):
     weakref.finalize(owner, _safe_remove_global_func, site.fallback_name)
 
 
-def execute_fallback(site, *ffi_args):
+def execute_fallback(site, *ffi_args) -> RouteUpdate | None:
     site.fallback_call_count += 1
 
     def restore(value):
@@ -1262,24 +1307,23 @@ def execute_fallback(site, *ffi_args):
                 )
             last[0] = matches[0]
         if not learn:
-            return
-        spec = snapshot(
+            return None
+        spec = resolve_kernel_spec(
             site,
             values,
             last[0],
             ret if isinstance(ret, triton.compiler.CompiledKernel) else None,
         )
-        gm = site.owner()
         # Unsupported launches say nothing about the validity of installed keys.
-        if gm is not None and spec is not None and supported_launch(spec):
-            observed_key = route_key_for_capture(site, spec, values)
-            gm._pending_dispatch_update = (
+        if spec is not None and supported_launch(spec):
+            return RouteUpdate(
                 site,
                 spec,
-                observed_key,
+                route_key_for_capture(site, spec, values),
                 caller_key,
                 site.semantic_epoch(),
             )
+        return None
     finally:
         for name, empty in (
             ("nargs", None),
@@ -1333,20 +1377,21 @@ def _integer_field(i, param, typ, specialization, strategy, fixed):
         fixed.append(("width", i, _specialization_int_bounds(specialization)))
     one = strategy is None and not param.do_not_specialize
     align = _needs_alignment(param)
-    mode = (
-        ("align16_one" if one else "align16")
-        if align
-        else ("one_only" if one else "none")
-    )
     if (
         not strategy
-        and mode == "none"
+        and not one
+        and not align
         and not variable_width
         and bounds == (_I64_MIN, _I64_MAX)
     ):
         return None
-    return RouteFieldSpec(
-        i, *bounds, strategy or "jit_only", mode, abi_class=variable_width
+    return IntegerClassification(
+        i,
+        strategy or "none",
+        *bounds,
+        specialize_one=one,
+        divisibility=16 if align else 1,
+        abi_class=variable_width,
     )
 
 
@@ -1400,7 +1445,7 @@ def build_function_route_spec(
         value = observed_values[i]
         param = site.jit_fn.params[i]
         typ = str(getattr(dispatch_values[i], "type", None))
-        if not _operand_jit_compatible(spec, i, None, value):
+        if not _operand_jit_compatible(spec, i, value):
             return reject(
                 i, "JIT specialization", "incompatible seed or unsupported operand"
             )
@@ -1423,13 +1468,14 @@ def build_function_route_spec(
                 fixed.append(("dtype", i, *dtype_fields(value)))
                 if not align:
                     continue
-                strategy = "ptr_align16"
-            elif typ in ("!tvm_ffi_api.tensor", "!tvm_ffi_abi.tensor"):
-                strategy = "tensor_dtype_align16" if align else "tensor_dtype"
-            else:
+            elif typ not in ("!tvm_ffi_api.tensor", "!tvm_ffi_abi.tensor"):
                 return reject(i, "dtype", "source has no tensor descriptor")
             tensors.append(
-                RouteFieldSpec(i, 0, 0, strategy, "align16" if align else "none")
+                TensorClassification(
+                    i,
+                    include_dtype=i not in site.fixed_indices,
+                    divisibility=16 if align else 1,
+                )
             )
         elif type(value) is int:
             if getattr(param, "is_constexpr", False) or (
@@ -1443,7 +1489,7 @@ def build_function_route_spec(
                 strategy = "exact"
             field = _integer_field(i, param, typ, s, strategy, fixed)
             if field:
-                (integers if field.strategy == "jit_only" else tuners).append(field)
+                (integers if field.bucket == "none" else tuners).append(field)
         elif (
             i not in strategies and s[0] == "variable" and type(value) in (float, bool)
         ):
@@ -1455,7 +1501,7 @@ def build_function_route_spec(
     if not fields:
         if not dispatch_values:
             return reject("?", "singleton", "no placeholder operand")
-        fields = (RouteFieldSpec(0, 0, 0, "singleton", "none"),)
+        fields = (SingletonClassification(0),)
     rules = tuple(
         (
             strategies.get(i),
@@ -1472,7 +1518,9 @@ def build_function_route_spec(
         for field in fields:
             if compute_field_code(field, observed_values[field.operand_index]) is None:
                 return reject(
-                    field.operand_index, field.strategy, "seed outside encoding domain"
+                    field.operand_index,
+                    type(field).__name__,
+                    "seed outside encoding domain",
                 )
         return reject(
             "?", "install contract", "seed signature, config or epoch changed"
@@ -1480,14 +1528,26 @@ def build_function_route_spec(
     return route, key
 
 
-def function_route_attr(route):
-    fields = ", ".join(
-        f"#tvm_ffi_api.route_field<operand_index = {field.operand_index}, "
+def _classification_attr(field: Classification) -> str:
+    index = f"operand_index = {field.operand_index}"
+    if isinstance(field, SingletonClassification):
+        return f"#tvm_ffi_api.singleton_classification<{index}>"
+    if isinstance(field, TensorClassification):
+        return (
+            f"#tvm_ffi_api.tensor_classification<{index}, "
+            f"include_dtype = {str(field.include_dtype).lower()}, divisibility = {field.divisibility}>"
+        )
+    return (
+        f'#tvm_ffi_api.integer_classification<{index}, bucket = "{field.bucket}", '
         f"min_value = {field.min_value}, max_value = {field.max_value}, "
-        f'strategy = "{field.strategy}", jit_mode = "{field.jit_mode}", '
-        f"lower_proven = {str(field.lower_proven).lower()}, upper_proven = {str(field.upper_proven).lower()}, abi_class = {str(field.abi_class).lower()}>"
-        for field in route.fields
+        f"lower_proven = {str(field.lower_proven).lower()}, upper_proven = {str(field.upper_proven).lower()}, "
+        f"specialize_one = {str(field.specialize_one).lower()}, divisibility = {field.divisibility}, "
+        f"abi_class = {str(field.abi_class).lower()}>"
     )
+
+
+def function_route_attr(route):
+    fields = ", ".join(map(_classification_attr, route.fields))
     return ir.Attribute.parse(
         f'#tvm_ffi_api.function_route<site = "{route.site}", fields = [{fields}]>'
     )

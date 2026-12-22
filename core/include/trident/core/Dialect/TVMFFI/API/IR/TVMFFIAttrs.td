@@ -55,14 +55,44 @@ def TVMFFIAPI_VariableSpecializationAttr
   let genVerifyDecl = 1;
 }
 
-def TVMFFIAPI_RouteFieldAttr : AttrDef<TVMFFIAPI_Dialect, "RouteField"> {
-  let mnemonic = "route_field";
-  let parameters = (ins "int64_t":$operand_index, "int64_t":$min_value,
-      "int64_t":$max_value, "mlir::StringAttr":$strategy,
-      "mlir::StringAttr":$jit_mode,
+def TVMFFIAPI_IntegerClassificationAttr
+    : AttrDef<TVMFFIAPI_Dialect, "IntegerClassification",
+              [DeclareAttrInterfaceMethods<
+                  TVMFFIAPI_ClassificationAttrInterface>]> {
+  let mnemonic = "integer_classification";
+  let parameters = (ins "int64_t":$operand_index,
+      DefaultValuedParameter<
+                        "mlir::StringAttr",
+                        "::mlir::StringAttr::get($_ctxt, \"none\")">:$bucket,
+      DefaultValuedParameter<"int64_t", "INT64_MIN">:$min_value,
+      DefaultValuedParameter<"int64_t", "INT64_MAX">:$max_value,
       DefaultValuedParameter<"bool", "false">:$lower_proven,
       DefaultValuedParameter<"bool", "false">:$upper_proven,
+      DefaultValuedParameter<"bool", "false">:$specialize_one,
+      DefaultValuedParameter<"uint64_t", "1">:$divisibility,
       DefaultValuedParameter<"bool", "false">:$abi_class);
+  let assemblyFormat = "`<` struct(params) `>`";
+  let genVerifyDecl = 1;
+}
+
+def TVMFFIAPI_TensorClassificationAttr
+    : AttrDef<TVMFFIAPI_Dialect, "TensorClassification",
+              [DeclareAttrInterfaceMethods<
+                  TVMFFIAPI_ClassificationAttrInterface>]> {
+  let mnemonic = "tensor_classification";
+  let parameters = (ins "int64_t":$operand_index,
+      DefaultValuedParameter<"bool", "false">:$include_dtype,
+      DefaultValuedParameter<"uint64_t", "1">:$divisibility);
+  let assemblyFormat = "`<` struct(params) `>`";
+  let genVerifyDecl = 1;
+}
+
+def TVMFFIAPI_SingletonClassificationAttr
+    : AttrDef<TVMFFIAPI_Dialect, "SingletonClassification",
+              [DeclareAttrInterfaceMethods<
+                  TVMFFIAPI_ClassificationAttrInterface>]> {
+  let mnemonic = "singleton_classification";
+  let parameters = (ins "int64_t":$operand_index);
   let assemblyFormat = "`<` struct(params) `>`";
   let genVerifyDecl = 1;
 }
