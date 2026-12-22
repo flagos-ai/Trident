@@ -1,11 +1,11 @@
 // RUN: trident-core-opt %s --verify-each | trident-core-opt --verify-each | FileCheck %s
 // CHECK-LABEL: @function_route
-// CHECK: function_route = #tvm_ffi_api.function_route<site = "functions"
+// CHECK: cases = [] function_route = <site = "functions"
 // CHECK: ^bb0(%{{.*}}: i1, %{{.*}}: i64):
 // CHECK: ^bb0(%{{.*}}: !llvm.ptr, {{.*}}: !llvm.ptr, %{{.*}}: i64):
 // CHECK: tvm_ffi_api.dispatch_yield
 func.func @function_route(%m: i64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
-  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) cases = [] function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %key: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {

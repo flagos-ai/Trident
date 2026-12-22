@@ -13,7 +13,7 @@ module {}
 // -----
 func.func @function_route(%m: i64, %arg: !tvm_ffi_abi.int, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   // expected-error@+1 {{function_route operand_index is out of bounds}}
-  %r = tvm_ffi_api.triton_dispatch (%m, %arg) : (i64, !tvm_ffi_abi.int) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 3, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m, %arg) : (i64, !tvm_ffi_abi.int) cases = [] function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 3, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %key: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {
@@ -27,8 +27,32 @@ func.func @function_route(%m: i64, %arg: !tvm_ffi_abi.int, %value: !tvm_ffi_mona
 // -----
 func.func @function_route(%m: i64, %arg: !tvm_ffi_abi.int, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   // expected-error@+1 {{function_route fallback requires i1 followed by one i64 per field}}
-  %r = tvm_ffi_api.triton_dispatch (%m, %arg) : (i64, !tvm_ffi_abi.int) function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m, %arg) : (i64, !tvm_ffi_abi.int) cases = [] function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1):
+    tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }, {
+  ^bb0(%fn: !llvm.ptr, %grid: i64, %abi: i64, %bx: i64, %by: i64, %bz: i64, %cx: i64, %cy: i64, %cz: i64, %shared: i64, %kind: i64, %lease: !llvm.ptr, %device: i64):
+    %failure = tvm_ffi_monad.fail : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    tvm_ffi_api.dispatch_yield %failure : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }
+  return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+}
+
+// -----
+func.func @fallback_only(%m: i64, %arg: !tvm_ffi_abi.int, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
+  // expected-error@+1 {{function_route requires empty cases and exactly two regions (fallback and hit)}}
+  %r = tvm_ffi_api.triton_dispatch (%m, %arg) : (i64, !tvm_ffi_abi.int) cases = [] function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  ^bb0(%learn: i1, %key: i64):
+    tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+  }
+  return %r : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+}
+
+// -----
+func.func @nonempty_cases(%m: i64, %arg: !tvm_ffi_abi.int, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
+  // expected-error@+1 {{function_route requires empty cases and exactly two regions (fallback and hit)}}
+  %r = tvm_ffi_api.triton_dispatch (%m, %arg) : (i64, !tvm_ffi_abi.int) cases = [[]] function_route = #tvm_ffi_api.function_route<site = "functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "align32", jit_mode = "align16">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  ^bb0(%learn: i1, %key: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {
   ^bb0(%fn: !llvm.ptr, %grid: i64, %abi: i64, %bx: i64, %by: i64, %bz: i64, %cx: i64, %cy: i64, %cz: i64, %shared: i64, %kind: i64, %lease: !llvm.ptr, %device: i64):
@@ -108,7 +132,7 @@ module {}
 // -----
 func.func @invalid_second_field(%m: i64, %n: f64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   // expected-error@+1 {{function_route requires an integer or TVM FFI int/bool operand}}
-  %r = tvm_ffi_api.triton_dispatch (%m, %n) : (i64, f64) function_route = #tvm_ffi_api.function_route<site = "second", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">, #tvm_ffi_api.route_field<operand_index = 1, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m, %n) : (i64, f64) cases = [] function_route = #tvm_ffi_api.function_route<site = "second", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">, #tvm_ffi_api.route_field<operand_index = 1, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %w0: i64, %w1: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {
@@ -122,7 +146,7 @@ func.func @invalid_second_field(%m: i64, %n: f64, %value: !tvm_ffi_monad.result<
 // -----
 func.func @invalid_second_field(%m: i64, %n: i128, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   // expected-error@+1 {{function_route operand integer width must not exceed 64 bits}}
-  %r = tvm_ffi_api.triton_dispatch (%m, %n) : (i64, i128) function_route = #tvm_ffi_api.function_route<site = "second", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">, #tvm_ffi_api.route_field<operand_index = 1, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m, %n) : (i64, i128) cases = [] function_route = #tvm_ffi_api.function_route<site = "second", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">, #tvm_ffi_api.route_field<operand_index = 1, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %w0: i64, %w1: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {
@@ -136,7 +160,7 @@ func.func @invalid_second_field(%m: i64, %n: i128, %value: !tvm_ffi_monad.result
 // -----
 func.func @invalid_second_field(%m: i64, %n: i64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   // expected-error@+1 {{function_route operand_index is out of bounds}}
-  %r = tvm_ffi_api.triton_dispatch (%m, %n) : (i64, i64) function_route = #tvm_ffi_api.function_route<site = "second", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">, #tvm_ffi_api.route_field<operand_index = 2, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m, %n) : (i64, i64) cases = [] function_route = #tvm_ffi_api.function_route<site = "second", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">, #tvm_ffi_api.route_field<operand_index = 2, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %w0: i64, %w1: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {
@@ -150,7 +174,7 @@ func.func @invalid_second_field(%m: i64, %n: i64, %value: !tvm_ffi_monad.result<
 // -----
 func.func @invalid_second_field(%m: i64, %n: i64, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   // expected-error@+1 {{function_route fallback requires i1 followed by one i64 per field}}
-  %r = tvm_ffi_api.triton_dispatch (%m, %n) : (i64, i64) function_route = #tvm_ffi_api.function_route<site = "second", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">, #tvm_ffi_api.route_field<operand_index = 1, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m, %n) : (i64, i64) cases = [] function_route = #tvm_ffi_api.function_route<site = "second", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">, #tvm_ffi_api.route_field<operand_index = 1, min_value = 0, max_value = 1, strategy = "exact", jit_mode = "none">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %w0: i64, %w1: i32):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {
@@ -201,7 +225,7 @@ module {}
 #ptr = #tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 0, strategy = "ptr_align16", jit_mode = "align16">
 func.func @invalid_pointer(%m: !tvm_ffi_abi.int, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   // expected-error@+1 {{ptr_align16 requires a tensor or LLVM pointer operand}}
-  %r = tvm_ffi_api.triton_dispatch (%m) : (!tvm_ffi_abi.int) function_route = #tvm_ffi_api.function_route<site = "invalid", fields = [#ptr], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (!tvm_ffi_abi.int) cases = [] function_route = #tvm_ffi_api.function_route<site = "invalid", fields = [#ptr], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %word: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {
@@ -217,7 +241,7 @@ func.func @invalid_pointer(%m: !tvm_ffi_abi.int, %value: !tvm_ffi_monad.result<!
 #field = #tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "exact", jit_mode = "none">
 func.func @bad_hit(%m: i64, %value: !result) -> !result {
   // expected-error@+1 {{function_route hit requires !llvm.ptr, ten i64 values, a !llvm.ptr lease and an i64 device}}
-  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) function_route = #tvm_ffi_api.function_route<site = "bad_hit", fields = [#field], residual_guards = []> -> !result regions {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) cases = [] function_route = #tvm_ffi_api.function_route<site = "bad_hit", fields = [#field], residual_guards = []> -> !result regions {
   ^bb0(%learn: i1, %key: i64):
     tvm_ffi_api.dispatch_yield %value : !result
   }, {
@@ -232,7 +256,7 @@ func.func @bad_hit(%m: i64, %value: !result) -> !result {
 #field = #tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "exact", jit_mode = "none">
 func.func @bad_hit(%m: i64, %value: !result) -> !result {
   // expected-error@+1 {{function_route hit requires !llvm.ptr, ten i64 values, a !llvm.ptr lease and an i64 device}}
-  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) function_route = #tvm_ffi_api.function_route<site = "bad_hit", fields = [#field], residual_guards = []> -> !result regions {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) cases = [] function_route = #tvm_ffi_api.function_route<site = "bad_hit", fields = [#field], residual_guards = []> -> !result regions {
   ^bb0(%learn: i1, %key: i64):
     tvm_ffi_api.dispatch_yield %value : !result
   }, {
@@ -247,7 +271,7 @@ func.func @bad_hit(%m: i64, %value: !result) -> !result {
 #field = #tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 4096, strategy = "exact", jit_mode = "none">
 func.func @bad_hit(%m: i64, %value: !result) -> !result {
   // expected-error@+1 {{function_route hit requires !llvm.ptr, ten i64 values, a !llvm.ptr lease and an i64 device}}
-  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) function_route = #tvm_ffi_api.function_route<site = "bad_hit", fields = [#field], residual_guards = []> -> !result regions {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (i64) cases = [] function_route = #tvm_ffi_api.function_route<site = "bad_hit", fields = [#field], residual_guards = []> -> !result regions {
   ^bb0(%learn: i1, %key: i64):
     tvm_ffi_api.dispatch_yield %value : !result
   }, {

@@ -537,16 +537,14 @@ def TVMFFIABI_RouteClearOp : TVMFFIABI_Op<"route.clear"> {
       "operands attr-dict `:` functional-type(operands, results)";
 }
 
-defvar TVMFFIABI_DynamicLaunchArgs = (ins LLVM_AnyPointer:$function,
-    I64:$gridSizeX, I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX,
-    I64:$blockSizeY, I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY,
-    I64:$clusterSizeZ, I32:$dynamicSharedMemorySize, I64:$launchKind,
-    I64:$expectedDevice, Variadic<AnyType>:$kernelOperands);
-
 def TVMFFIABI_DynamicNativeKernelLaunchOp
     : TVMFFIABI_Op<"dynamic_native_kernel_launch"> {
   let summary = "Launch a borrowed kernel handle";
-  let arguments = TVMFFIABI_DynamicLaunchArgs;
+  let arguments = (ins LLVM_AnyPointer:$function, I64:$gridSizeX,
+      I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX, I64:$blockSizeY,
+      I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY, I64:$clusterSizeZ,
+      I32:$dynamicSharedMemorySize, I64:$launchKind, I64:$expectedDevice,
+      Variadic<AnyType>:$kernelOperands);
   // Reports host preparation errors only. The mgpu launch itself returns void.
   let results = (outs Optional<I32>:$status);
   let hasVerifier = 1;
@@ -558,8 +556,11 @@ def TVMFFIABI_DynamicIndexedNativeKernelLaunchOp
     : TVMFFIABI_Op<"dynamic_indexed_native_kernel_launch"> {
   let summary =
       "Launch a borrowed kernel handle using the leased source-slot map";
-  let arguments =
-      !con((ins LLVM_AnyPointer:$lease), TVMFFIABI_DynamicLaunchArgs);
+  let arguments = (ins LLVM_AnyPointer:$lease, LLVM_AnyPointer:$function,
+      I64:$gridSizeX, I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX,
+      I64:$blockSizeY, I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY,
+      I64:$clusterSizeZ, I32:$dynamicSharedMemorySize, I64:$launchKind,
+      I64:$expectedDevice, Variadic<AnyType>:$kernelOperands);
   let results = (outs I32:$status);
   let hasVerifier = 1;
   let assemblyFormat =

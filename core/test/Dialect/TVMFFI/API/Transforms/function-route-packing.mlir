@@ -42,7 +42,7 @@
 // CHECK: tvm_ffi_abi.route.lookup {{.*}} : (!tvm_ffi_abi.route_map_ref, i64, i64, i64, i64) -> (i32, !llvm.ptr, !llvm.ptr,
 // CHECK: cf.cond_br
 func.func @multi_word(%m: !tvm_ffi_abi.int, %n: !tvm_ffi_abi.int, %stride: !tvm_ffi_abi.int, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
-  %r = tvm_ffi_api.triton_dispatch (%m, %n, %stride) : (!tvm_ffi_abi.int, !tvm_ffi_abi.int, !tvm_ffi_abi.int) function_route = #tvm_ffi_api.function_route<site = "multi", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 2147483647, strategy = "align32", jit_mode = "align16">, #tvm_ffi_api.route_field<operand_index = 1, min_value = 1, max_value = 2147483647, strategy = "log", jit_mode = "align16">, #tvm_ffi_api.route_field<operand_index = 2, min_value = -2147483648, max_value = 2147483647, strategy = "jit_only", jit_mode = "align16_one">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m, %n, %stride) : (!tvm_ffi_abi.int, !tvm_ffi_abi.int, !tvm_ffi_abi.int) cases = [] function_route = #tvm_ffi_api.function_route<site = "multi", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 2147483647, strategy = "align32", jit_mode = "align16">, #tvm_ffi_api.route_field<operand_index = 1, min_value = 1, max_value = 2147483647, strategy = "log", jit_mode = "align16">, #tvm_ffi_api.route_field<operand_index = 2, min_value = -2147483648, max_value = 2147483647, strategy = "jit_only", jit_mode = "align16_one">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %w0: i64, %w1: i64, %w2: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {
@@ -60,7 +60,7 @@ func.func @multi_word(%m: !tvm_ffi_abi.int, %n: !tvm_ffi_abi.int, %stride: !tvm_
 // CHECK: tvm_ffi_abi.route.lookup {{.*}} : (!tvm_ffi_abi.route_map_ref, i64, i64) -> (i32, !llvm.ptr, !llvm.ptr,
 // CHECK: cf.cond_br
 func.func @jit_alignment(%m: !tvm_ffi_abi.int, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
-  %r = tvm_ffi_api.triton_dispatch (%m) : (!tvm_ffi_abi.int) function_route = #tvm_ffi_api.function_route<site = "jit_alignment", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = -2147483648, max_value = 2147483647, strategy = "jit_only", jit_mode = "align16">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+  %r = tvm_ffi_api.triton_dispatch (%m) : (!tvm_ffi_abi.int) cases = [] function_route = #tvm_ffi_api.function_route<site = "jit_alignment", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = -2147483648, max_value = 2147483647, strategy = "jit_only", jit_mode = "align16">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %key: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {
@@ -105,7 +105,7 @@ func.func @jit_alignment(%m: !tvm_ffi_abi.int, %value: !tvm_ffi_monad.result<!tv
 #dtype = #tvm_ffi_api.operand_guard<index = 0, guard = #tvm_ffi_api.variable_specialization<kind = !llvm.ptr, dtype_code = 2, dtype_bits = 32, dtype_lanes = 1>>
 func.func @exact_pointer(%tensor: !tvm_ffi_api.tensor, %m: i32, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   %r = tvm_ffi_api.triton_dispatch (%tensor, %m) : (!tvm_ffi_api.tensor, i32)
-    function_route = #tvm_ffi_api.function_route<site = "mixed", fields = [#exact, #ptr], residual_guards = [#dtype]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+    cases = [] function_route = #tvm_ffi_api.function_route<site = "mixed", fields = [#exact, #ptr], residual_guards = [#dtype]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %exact: i64, %alignment: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {
@@ -127,7 +127,7 @@ func.func @exact_pointer(%tensor: !tvm_ffi_api.tensor, %m: i32, %value: !tvm_ffi
 // HASH: tvm_ffi_abi.route.lookup {{.*}}, %[[WORD]] :
 func.func @abi_tensor(%ptr: !tvm_ffi_abi.tensor, %value: !tvm_ffi_monad.result<!tvm_ffi_abi.none>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
   %r = tvm_ffi_api.triton_dispatch (%ptr) : (!tvm_ffi_abi.tensor)
-    function_route = #tvm_ffi_api.function_route<site = "abi_tensor", fields = [#ptr], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+    cases = [] function_route = #tvm_ffi_api.function_route<site = "abi_tensor", fields = [#ptr], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
   ^bb0(%learn: i1, %alignment: i64):
     tvm_ffi_api.dispatch_yield %value : !tvm_ffi_monad.result<!tvm_ffi_abi.none>
   }, {

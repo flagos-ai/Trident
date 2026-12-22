@@ -52,7 +52,7 @@
 module {
   func.func @host(%m: !tvm_ffi_abi.int) -> !result {
     %r = tvm_ffi_api.triton_dispatch (%m) : (!tvm_ffi_abi.int)
-      function_route = #tvm_ffi_api.function_route<site = "dynamic", fields = [#field], residual_guards = []> -> !result regions {
+      cases = [] function_route = #tvm_ffi_api.function_route<site = "dynamic", fields = [#field], residual_guards = []> -> !result regions {
     ^bb0(%learn: i1, %word: i64):
       %learn_arg = tvm_ffi_abi.to %learn : i1 -> !tvm_ffi_abi.bool
       %arg = tvm_ffi_abi.to %word : i64 -> !tvm_ffi_abi.int

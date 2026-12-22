@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any, Final
 
 import sympy
 import torch
-import triton
 import tvm_ffi as runtime
 import tvm_ffi.utils as runtime_utils
 from torch.export._trace import _extract_fake_inputs
@@ -46,10 +45,10 @@ from . import pytree as _pytree  # noqa: F401 - Register scalar nodes before exp
 from .guards import parse_guards
 from .guards.scope import Scope
 from .guards.tree import Root
-from .importer import TridentFxImporter, is_triton_launch
+from .importer import TridentFxImporter
 from .triton_dispatch import (
+    apply_dispatch_update_to_trial,
     capture_triton_tuners,
-    clear_tuner_args,
     canonical_body_key,
     KernelRecord,
     launch_kind,
@@ -223,17 +222,6 @@ class TridentGraphModule:
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         self._pending_dispatch_update = None
         self._pending_fallback_error = None
-        if self._static_jit_fns:
-            # Static launches bypass Triton's Python hooks, which can change at runtime.
-            knobs = triton.knobs.runtime
-            enter = knobs.launch_enter_hook
-            exit_hook = knobs.launch_exit_hook
-            if (
-                getattr(enter, "calls", enter is not None)
-                or getattr(exit_hook, "calls", exit_hook is not None)
-                or any(fn.pre_run_hooks for fn in self._static_jit_fns)
-            ):
-                return self.fn(*args, **kwargs)
         # Keep this call's engine alive through any pending commit.
         executor = self.executor
         try:
@@ -246,11 +234,54 @@ class TridentGraphModule:
                     return self.compile(*args, **kwargs)
                 raise RuntimeError(f"Compiled execution failed: {kind}")
             if self._pending_dispatch_update is not None:
-                self._commit_function_route_update(*self._pending_dispatch_update)
+                self._commit_dispatch_update(*self._pending_dispatch_update)
             return result
         finally:
             self._pending_dispatch_update = None
             self._pending_fallback_error = None
+
+    def _commit_dispatch_update(
+        self, site, spec, observed_key, caller_key=None, pending_epoch=None
+    ) -> None:
+        """Commit completed captures against the latest live module."""
+        if site.function_route_spec is not None:
+            self._commit_function_route_update(
+                site, spec, observed_key, caller_key, pending_epoch
+            )
+            return
+        trial = None
+        try:
+            with self.ctx, ir.Location.unknown(self.ctx):
+                if not site.same_semantic_epoch():
+                    warnings.warn(
+                        "Triton dispatch semantic epoch changed", RuntimeWarning
+                    )
+                    return
+                host_id = site.host_id
+                module = self._sub_modules[host_id]
+                trial = module.operation.clone().opview
+                records = apply_dispatch_update_to_trial(trial, site, spec)
+                if records is None:
+                    return
+
+                trial_modules = list(self._sub_modules)
+                trial_modules[host_id] = trial
+                executor, function_versions, elapsed = self._compile_host_module(
+                    trial_modules
+                )
+                self._sub_modules[host_id] = trial
+                trial = None
+                site.cases = records
+                for version in function_versions:
+                    version.site.active_function_version = version
+                self._host_jit_count += 1
+                self._last_host_jit_seconds = elapsed
+                self.executor = executor
+        except BaseException as exc:
+            warnings.warn(f"Triton dispatch update discarded: {exc}", RuntimeWarning)
+        finally:
+            if trial is not None:
+                trial.operation.erase()
 
     def _commit_function_route_update(
         self, site, spec, observed_key, caller_key, pending_epoch
@@ -299,7 +330,6 @@ class TridentGraphModule:
         self._dispatcher: Root = Root()
         self.executor: Callable[..., Any] = self.compile
         self._dispatch_sites = []
-        self._static_jit_fns = set()
         self._host_capture_count = 0
         self._host_jit_count = 0
         self._kernel_load_count = 0
@@ -402,7 +432,10 @@ class TridentGraphModule:
             def run_node(interpreter, node):
                 args_, kwargs_ = interpreter.fetch_args_kwargs_from_env(node)
                 result = super().run_node(node)
-                if is_triton_launch(node):
+                if getattr(node.target, "__name__", "") in (
+                    "triton_kernel_wrapper_functional",
+                    "triton_kernel_wrapper_mutation",
+                ):
                     values = dict(kwargs_["kwargs"])
                     if isinstance(result, dict):
                         values.update(result)
@@ -500,7 +533,14 @@ class TridentGraphModule:
         )
         warmup_values.clear()
         for site in self._dispatch_sites:
-            clear_tuner_args(site.source_tuner)
+            tuner = site.source_tuner
+            for name, empty in (
+                ("nargs", None),
+                ("_last_benchmark_args", ()),
+                ("_last_benchmark_meta", {}),
+            ):
+                if tuner is not None and hasattr(tuner, name):
+                    setattr(tuner, name, empty)
         torch._dynamo.reset()
         self._dispatcher.add(parse_guards(gs), input_types, main_func_name)
         self._sub_modules.append(importer.module)
@@ -559,30 +599,28 @@ class TridentGraphModule:
         engine = ExecutionEngine(
             combined, opt_level=3, shared_libs=find_runtime_libraries()
         )
-
-        def load_packed(name, *, route=False):
-            symbol = f"__tvm_ffi_{name}"
-            pointer = engine.raw_lookup(symbol)
-            if not pointer:
-                if route:
-                    raise RuntimeError(
-                        f"Function route packed symbol not found: {name}"
-                    )
-                raise RuntimeError(f"symbol not found: {symbol}")
-            return runtime.Function.__from_mlir_packed_safe_call__(
-                pointer, keep_alive_object=engine
-            )
-
         clearers = []
         function_versions = []
+        functions = []
         try:
             engine.initialize()
             for site in self._dispatch_sites:
                 route = getattr(site, "function_route_spec", None)
                 if route is None or site.host_id >= len(modules):
                     continue
-                installer = load_packed(route.install_symbol, route=True)
-                clearer = load_packed(route.clear_symbol, route=True)
+                functions = []
+                for symbol in (route.install_symbol, route.clear_symbol):
+                    pointer = engine.raw_lookup(f"__tvm_ffi_{symbol}")
+                    if not pointer:
+                        raise RuntimeError(
+                            f"Function route packed symbol not found: {symbol}"
+                        )
+                    functions.append(
+                        runtime.Function.__from_mlir_packed_safe_call__(
+                            pointer, keep_alive_object=engine
+                        )
+                    )
+                installer, clearer = functions
                 clearers.append(clearer)
                 version = FunctionRouteVersion(
                     site=site,
@@ -610,30 +648,42 @@ class TridentGraphModule:
                         continue
                 install_observation(version, site.seed_key, site.seed_spec)
 
-            fn = load_packed(self.fn.__name__)
-
-            def to_runtime(leaf):
-                if isinstance(leaf, torch.device):
-                    return runtime.device(f"{leaf}")
-                if isinstance(leaf, torch.dtype):
-                    return runtime.convert(leaf)
-                return leaf
-
-            def from_runtime(leaf):
-                return (
-                    torch.from_dlpack(leaf)
-                    if isinstance(leaf, runtime.Tensor)
-                    else leaf
-                )
+            symbol = f"__tvm_ffi_{self.fn.__name__}"
+            ptr = engine.raw_lookup(symbol)
+            if not ptr:
+                raise RuntimeError(f"symbol not found: {symbol}")
+            fn = runtime.Function.__from_mlir_packed_safe_call__(
+                ptr, keep_alive_object=engine
+            )
 
             def invoke(*values: Any) -> Any:
                 result = _map_containers(
-                    fn(*(_map_containers(value, to_runtime) for value in values)),
-                    from_runtime,
+                    fn(
+                        *(
+                            _map_containers(
+                                value,
+                                lambda leaf: (
+                                    runtime.device(f"{leaf}")
+                                    if isinstance(leaf, torch.device)
+                                    else runtime.convert(leaf)
+                                    if isinstance(leaf, torch.dtype)
+                                    else leaf
+                                ),
+                            )
+                            for value in values
+                        )
+                    ),
+                    lambda leaf: (
+                        torch.from_dlpack(leaf)
+                        if isinstance(leaf, runtime.Tensor)
+                        else leaf
+                    ),
                 )
                 if isinstance(result, Exception):
                     kind = result.get_kind()
-                    if self._pending_fallback_error is None and kind != "GuardMiss":
+                    if self._pending_fallback_error is not None:
+                        return result
+                    if kind != "GuardMiss":
                         raise RuntimeError(f"Compiled execution failed: {kind}")
                     return result
                 count = self._output_spec.num_leaves
@@ -655,9 +705,13 @@ class TridentGraphModule:
                 except BaseException:
                     pass
             for version in function_versions:
-                version._clear_python_caches()
+                version.routes.clear()
+                version.bodies.clear()
+                version.resources.clear()
+                version.resource_cubins.clear()
             function_versions.clear()
             clearers.clear()
+            functions.clear()
             fn = version = installer = clearer = engine = None
             raise
 

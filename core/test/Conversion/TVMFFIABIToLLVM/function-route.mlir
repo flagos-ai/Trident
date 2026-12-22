@@ -37,7 +37,10 @@
 // UNIQUE-COUNT-1: llvm.mlir.global internal @__trident_function_route_site(
 // UNIQUE-NOT: llvm.mlir.global internal @__trident_function_route_site(
 // ABSENT-NOT: __trident_get_routes_
+// ABSENT-NOT: trident_route_try_call
+// ABSENT-NOT: trident_route_lookup
 // ABSENT-NOT: TVMFFIFunctionCall
+// ABSENT-NOT: trident_route_install(
 // ABSENT-NOT: assert
 // ABSENT-NOT: tvm_ffi_abi.
 

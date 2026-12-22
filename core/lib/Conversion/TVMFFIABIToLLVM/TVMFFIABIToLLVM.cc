@@ -125,22 +125,19 @@ public:
   }
 };
 
-template <typename Op>
-class ConvertUnaryRouteOp final : public mlir::OpConversionPattern<Op> {
+class ConvertRouteClearOp final
+    : public mlir::OpConversionPattern<tvm_ffi::abi::RouteClearOp> {
 public:
-  using mlir::OpConversionPattern<Op>::OpConversionPattern;
+  using OpConversionPattern::OpConversionPattern;
   mlir::LogicalResult
-  matchAndRewrite(Op op, typename Op::Adaptor adaptor,
+  matchAndRewrite(tvm_ffi::abi::RouteClearOp op, OpAdaptor adaptor,
                   mlir::ConversionPatternRewriter &rewriter) const override {
-    constexpr bool clear = std::is_same_v<Op, tvm_ffi::abi::RouteClearOp>;
-    using Result = std::conditional_t<clear, int32_t, void>;
-    auto callee = utils::getOrCreateCAPI<Result (*)(void *)>(
-        op->template getParentOfType<mlir::ModuleOp>(),
-        clear ? "trident_route_clear" : "trident_route_release_v3");
+    auto callee = utils::getOrCreateCAPI<int32_t (*)(void *)>(
+        op->getParentOfType<mlir::ModuleOp>(), "trident_route_clear");
     if (mlir::failed(callee))
       return mlir::failure();
-    rewriter.replaceOpWithNewOp<mlir::LLVM::CallOp>(op, *callee,
-                                                    adaptor.getOperands());
+    rewriter.replaceOpWithNewOp<mlir::LLVM::CallOp>(
+        op, *callee, mlir::ValueRange{adaptor.getMap()});
     return mlir::success();
   }
 };
@@ -211,6 +208,23 @@ public:
   }
 };
 
+class ConvertRouteReleaseOp final
+    : public mlir::OpConversionPattern<tvm_ffi::abi::RouteReleaseOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult
+  matchAndRewrite(tvm_ffi::abi::RouteReleaseOp op, OpAdaptor a,
+                  mlir::ConversionPatternRewriter &b) const override {
+    auto callee = utils::getOrCreateCAPI<void (*)(void *)>(
+        op->getParentOfType<mlir::ModuleOp>(), "trident_route_release_v3");
+    if (mlir::failed(callee))
+      return mlir::failure();
+    b.replaceOpWithNewOp<mlir::LLVM::CallOp>(op, *callee,
+                                             mlir::ValueRange{a.getLease()});
+    return mlir::success();
+  }
+};
+
 template <typename Op>
 class ConvertDynamicLaunchOp final : public mlir::OpConversionPattern<Op> {
 public:
@@ -247,27 +261,18 @@ public:
     Value stack = LLVM::StackSaveOp::create(b, loc, ptr);
     Block *entry = b.getInsertionBlock();
     Block *done = b.splitBlock(entry, op->getIterator());
-    Block *pack = b.createBlock(done);
-    Block *normal = b.createBlock(done);
-    Block *cluster = b.createBlock(done);
-    Block *cleanup = b.createBlock(done);
+    auto block = [&]() {
+      return b.createBlock(done->getParent(), done->getIterator());
+    };
+    Block *pack = block(), *normal = block(), *cluster = block(),
+          *cleanup = block();
     b.setInsertionPointToEnd(entry);
     Value ok = LLVM::ConstantOp::create(b, loc, i32, 0);
-    const bool hasStatus = indexed || op->getNumResults();
-    if (hasStatus)
+    SmallVector<Value> successArgs;
+    if (op->getNumResults()) {
       cleanup->addArgument(i32, loc);
-    auto cleanupArgs = [&](const Value &status) {
-      return hasStatus ? ValueRange(status) : ValueRange{};
-    };
-    auto beforeLaunch = [&]() {
-      OpBuilder::InsertionGuard guard(b);
-      return b.createBlock(normal);
-    };
-    auto continueIf = [&](Value condition, Block *next, Value status) {
-      LLVM::CondBrOp::create(b, loc, condition, next, ValueRange{}, cleanup,
-                             cleanupArgs(status));
-      b.setInsertionPointToEnd(next);
-    };
+      successArgs.push_back(ok);
+    }
     Value gx = a.getGridSizeX(), gy = a.getGridSizeY(), gz = a.getGridSizeZ();
     Value cx = a.getClusterSizeX(), cy = a.getClusterSizeY(),
           cz = a.getClusterSizeZ();
@@ -276,20 +281,32 @@ public:
     };
     Value active = LLVM::AndOp::create(b, loc, positive(gx), positive(gy));
     active = LLVM::AndOp::create(b, loc, active, positive(gz));
-    continueIf(active, pack, ok);
+    LLVM::CondBrOp::create(b, loc, active, pack, ValueRange{}, cleanup,
+                           successArgs);
+    b.setInsertionPointToEnd(pack);
     Value deviceSlot = LLVM::AllocaOp::create(b, loc, ptr, i32, one);
     Value deviceStatus =
         LLVM::CallOp::create(b, loc, *getDevice, ValueRange{deviceSlot})
             .getResult();
     Value ready =
         LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq, deviceStatus, ok);
-    continueIf(ready, beforeLaunch(), deviceStatus);
+    Block *validate = b.createBlock(normal);
+    b.setInsertionPointToEnd(pack);
+    LLVM::CondBrOp::create(b, loc, ready, validate, ValueRange{}, cleanup,
+                           op->getNumResults() ? ValueRange{deviceStatus}
+                                               : ValueRange{});
+    b.setInsertionPointToEnd(validate);
     Value device = LLVM::LoadOp::create(b, loc, i32, deviceSlot);
     Value current = LLVM::SExtOp::create(b, loc, i64, device);
     Value matches = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq,
                                          current, a.getExpectedDevice());
     Value mismatch = LLVM::ConstantOp::create(b, loc, i32, -1);
-    continueIf(matches, beforeLaunch(), mismatch);
+    Block *prepare = b.createBlock(normal);
+    b.setInsertionPointToEnd(validate);
+    LLVM::CondBrOp::create(b, loc, matches, prepare, ValueRange{}, cleanup,
+                           op->getNumResults() ? ValueRange{mismatch}
+                                               : ValueRange{});
+    b.setInsertionPointToEnd(prepare);
     LLVM::CallOp::create(b, loc, *setDevice, ValueRange{device});
     Value cuda = LLVM::ConstantOp::create(b, loc, i32, kDLCUDA);
     Value stream =
@@ -328,13 +345,16 @@ public:
               .getResult();
       Value valid =
           LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq, status, ok);
-      Block *init = beforeLaunch();
-      Block *loop = beforeLaunch();
+      Block *init = b.createBlock(normal);
+      Block *loop = b.createBlock(normal);
       Value index = loop->addArgument(i64, loc);
-      Block *check = beforeLaunch();
-      Block *copy = beforeLaunch();
-      Block *tail = beforeLaunch();
-      continueIf(valid, init, status);
+      Block *check = b.createBlock(normal);
+      Block *copy = b.createBlock(normal);
+      Block *tail = b.createBlock(normal);
+      b.setInsertionPointToEnd(prepare);
+      LLVM::CondBrOp::create(b, loc, valid, init, ValueRange{}, cleanup,
+                             ValueRange{status});
+      b.setInsertionPointToEnd(init);
       Value slots = LLVM::LoadOp::create(b, loc, ptr, slotsOut);
       Value size = LLVM::LoadOp::create(b, loc, i32, sizeOut);
       n = LLVM::ZExtOp::create(b, loc, i64, size);
@@ -353,7 +373,9 @@ public:
       Value inRange = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::ult,
                                            offset, capacity);
       Value invalid = LLVM::ConstantOp::create(b, loc, i32, -1);
-      continueIf(inRange, copy, invalid);
+      LLVM::CondBrOp::create(b, loc, inRange, copy, ValueRange{}, cleanup,
+                             ValueRange{invalid});
+      b.setInsertionPointToEnd(copy);
       Value address =
           LLVM::LoadOp::create(b, loc, ptr, element(base, offset, ptr));
       LLVM::StoreOp::create(b, loc, address, element(args, index, ptr));
@@ -373,7 +395,7 @@ public:
                        a.getDynamicSharedMemorySize(), stream, args, null,
                        count});
       LLVM::CallOp::create(b, loc, callee, operands);
-      LLVM::BrOp::create(b, loc, cleanupArgs(ok), cleanup);
+      LLVM::BrOp::create(b, loc, successArgs, cleanup);
     };
     b.setInsertionPointToEnd(normal);
     emit(*launch, {a.getFunction(), gx, gy, gz});
@@ -1350,11 +1372,9 @@ void populateTVMFFIABIToLLVMConversionPatterns(
       ConvertConstantRawStrOp, ConvertEqOp, ConvertExceptionOp,
       ConvertFunctionCallOp, ConvertFunctionGetGlobalOp, ConvertGetOp,
       ConvertIsaOp, ConvertPackGetOp, ConvertPackSizeOp,
-      ConvertFunctionRouteGetOp,
-      ConvertUnaryRouteOp<tvm_ffi::abi::RouteClearOp>,
+      ConvertFunctionRouteGetOp, ConvertRouteClearOp,
       ConvertRecordRouteOp<tvm_ffi::abi::RouteInstallRecordOp>,
-      ConvertRecordRouteOp<tvm_ffi::abi::RouteLookupOp>,
-      ConvertUnaryRouteOp<tvm_ffi::abi::RouteReleaseOp>,
+      ConvertRecordRouteOp<tvm_ffi::abi::RouteLookupOp>, ConvertRouteReleaseOp,
       ConvertDynamicLaunchOp<tvm_ffi::abi::DynamicNativeKernelLaunchOp>,
       ConvertDynamicLaunchOp<tvm_ffi::abi::DynamicIndexedNativeKernelLaunchOp>,
       ConvertRefOp<tvm_ffi::abi::ObjectDecRefOp,
