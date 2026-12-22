@@ -47,7 +47,6 @@ from .guards.scope import Scope
 from .guards.tree import Root
 from .importer import TridentFxImporter
 from .triton_dispatch import (
-    apply_dispatch_update_to_trial,
     capture_triton_tuners,
     canonical_body_key,
     KernelRecord,
@@ -182,6 +181,8 @@ def install_observation(version, words, spec):
 
 def _replay_routes(version, old):
     """Resolve local IDs for the whole table before publishing its first route."""
+    if old.route_spec.fingerprint != version.route_spec.fingerprint:
+        return False
     remapped = {}
     for record in old.routes.values():
         key = record.body_key
@@ -234,54 +235,11 @@ class TridentGraphModule:
                     return self.compile(*args, **kwargs)
                 raise RuntimeError(f"Compiled execution failed: {kind}")
             if self._pending_dispatch_update is not None:
-                self._commit_dispatch_update(*self._pending_dispatch_update)
+                self._commit_function_route_update(*self._pending_dispatch_update)
             return result
         finally:
             self._pending_dispatch_update = None
             self._pending_fallback_error = None
-
-    def _commit_dispatch_update(
-        self, site, spec, observed_key, caller_key=None, pending_epoch=None
-    ) -> None:
-        """Commit completed captures against the latest live module."""
-        if site.function_route_spec is not None:
-            self._commit_function_route_update(
-                site, spec, observed_key, caller_key, pending_epoch
-            )
-            return
-        trial = None
-        try:
-            with self.ctx, ir.Location.unknown(self.ctx):
-                if not site.same_semantic_epoch():
-                    warnings.warn(
-                        "Triton dispatch semantic epoch changed", RuntimeWarning
-                    )
-                    return
-                host_id = site.host_id
-                module = self._sub_modules[host_id]
-                trial = module.operation.clone().opview
-                records = apply_dispatch_update_to_trial(trial, site, spec)
-                if records is None:
-                    return
-
-                trial_modules = list(self._sub_modules)
-                trial_modules[host_id] = trial
-                executor, function_versions, elapsed = self._compile_host_module(
-                    trial_modules
-                )
-                self._sub_modules[host_id] = trial
-                trial = None
-                site.cases = records
-                for version in function_versions:
-                    version.site.active_function_version = version
-                self._host_jit_count += 1
-                self._last_host_jit_seconds = elapsed
-                self.executor = executor
-        except BaseException as exc:
-            warnings.warn(f"Triton dispatch update discarded: {exc}", RuntimeWarning)
-        finally:
-            if trial is not None:
-                trial.operation.erase()
 
     def _commit_function_route_update(
         self, site, spec, observed_key, caller_key, pending_epoch
@@ -640,11 +598,11 @@ class TridentGraphModule:
                     and old.schema == version.schema
                     and old.device == version.device
                     and old.layout_catalog.arity == version.layout_catalog.arity
-                    and old.route_spec.fields == route.fields
-                    and old.route_spec.residual_key == route.residual_key
                 ):
-                    version.disabled = old.disabled
-                    if old.disabled or _replay_routes(version, old):
+                    version.disabled = (
+                        old.disabled and old.route_spec.fingerprint == route.fingerprint
+                    )
+                    if version.disabled or _replay_routes(version, old):
                         continue
                 install_observation(version, site.seed_key, site.seed_spec)
 

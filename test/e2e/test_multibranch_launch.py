@@ -3,15 +3,13 @@
 
 """Single-host native dispatch, cold-path execution, and transactional updates."""
 
-import difflib
 import unittest
-from pathlib import Path
+from unittest.mock import patch
 
 import torch
 import trident
 import triton
 import triton.language as tl
-from trident.core import ir, passmanager
 
 
 def prune_copy(configs, named_args, **kwargs):
@@ -42,7 +40,6 @@ def copy_wrapper(x):
 
 class MultibranchLaunchTest(unittest.TestCase):
     def test_pruned_copy_both_orders(self):
-        snapshots = []
         for order in ((16, 4096, 16, 4096), (4096, 16, 4096, 16)):
             compiled = trident.jit(copy_wrapper)
             for index, n in enumerate(order):
@@ -50,57 +47,58 @@ class MultibranchLaunchTest(unittest.TestCase):
                 y, marker = compiled(x)
                 torch.testing.assert_close(y, x)
                 self.assertEqual(marker.item(), 16 if n <= 32 else 128)
-                if index < 2:
-                    source = str(compiled._sub_modules[0])
-                    self.assertIn("tvm_ffi_api.triton_dispatch", source)
-                    self.assertIn("@main_0", source)
-                    self.assertNotIn("PlanTable", source)
-                    self.assertNotIn("get_key", source)
-                    self.assertEqual(len(compiled._dispatch_sites[0].cases), index + 1)
-                    with compiled.ctx:
-                        lowered = compiled._sub_modules[0].operation.clone().opview
-                        for op in lowered.body.operations:
-                            if op.operation.name == "tvm_ffi_api.func":
-                                op.operation.attributes["sym_visibility"] = (
-                                    ir.StringAttr.get("public")
-                                )
-                        passmanager.PassManager.parse(
-                            "builtin.module(trident-lowering-pipeline)"
-                        ).run(lowered.operation)
-                        lowered_text = str(lowered)
-                        self.assertIn("main_0", lowered_text)
-                        self.assertNotIn("tvm_ffi_api.triton_dispatch", lowered_text)
-                        self.assertNotIn("get_key", lowered_text)
-                        snapshots.append(
-                            f"order={order}, call={index + 1}\n{source}\nLOWERED\n{lowered}"
-                        )
+                site = compiled._dispatch_sites[0]
+                self.assertIs(site.source_tuner, copy_kernel)
+                self.assertIsNone(site.function_route_spec)
+                self.assertIsNone(site.active_function_version)
+                self.assertEqual(site.fallback_call_count, index)
+                self.assertIsNone(compiled._pending_dispatch_update)
+                source = str(compiled._sub_modules[0])
+                self.assertIn(site.fallback_name, source)
+                self.assertNotIn("tvm_ffi_api.triton_dispatch", source)
+                self.assertNotIn("gpu.binary", source)
             self.assertEqual(compiled._host_capture_count, 1)
-            self.assertEqual(compiled._host_jit_count, 2)
-            self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 1)
+            self.assertEqual(compiled._host_jit_count, 1)
             self.assertEqual(len(compiled._sub_modules), 1)
 
-        def readable_ir(text):
-            lines = []
-            for line in text.splitlines():
-                if "gpu.binary @" in line:
-                    line = line.split(" [", 1)[0] + " [<cubin bytes omitted>]"
-                elif "llvm.mlir.global" in line and len(line) > 2000:
-                    line = line[:150] + " <binary initializer omitted>"
-                lines.append(line)
-            return "\n".join(lines)
+    def test_one_config_pruned_tuner_stays_controlled(self):
+        from trident.triton_dispatch import _SOURCE_TUNERS
 
-        readable = [readable_ir(text) for text in snapshots]
-        diff = "\n".join(
-            difflib.unified_diff(
-                readable[0].splitlines(),
-                readable[1].splitlines(),
-                fromfile="first launch",
-                tofile="second launch",
-            )
-        )
-        Path("/tmp/trident_v2_ir_comparison.txt").write_text(
-            "\n\n".join(readable) + "\n\nDIFF\n" + diff
-        )
+        x = torch.arange(48, device="cuda", dtype=torch.float32)
+        # Model a Dynamo wrapper retaining one of two launch configurations
+        # with identical grid meta but different warp counts.
+        original = StableTuner(copy_kernel.fn)
+        original.configs.append(triton.Config({"BLOCK": 512}, num_warps=8))
+        _SOURCE_TUNERS[exact_copy] = original
+        try:
+            compiled = trident.jit(exact_wrapper)
+            compiled(x)
+            (site,) = compiled._dispatch_sites
+            self.assertIs(site.source_tuner, original)
+            self.assertEqual(len(site.configs), 1)
+            self.assertIsNone(site.function_route_spec)
+            with patch("trident.triton_dispatch.snapshot") as snapshot:
+                y, marker = compiled(x)
+                snapshot.assert_not_called()
+            torch.testing.assert_close(y, x)
+            self.assertEqual(marker.item(), 512)
+            self.assertEqual(site.fallback_call_count, 1)
+            self.assertNotIn("gpu.binary", str(compiled._sub_modules[0]))
+        finally:
+            del _SOURCE_TUNERS[exact_copy]
+
+    def test_missing_seed_runs_once_per_call(self):
+        compiled = trident.jit(routed_increment_wrapper)
+        x = torch.zeros(48, device="cuda")
+        with patch("trident.triton_dispatch.snapshot", return_value=None) as snapshot:
+            for count in range(1, 4):
+                compiled(x)
+                torch.testing.assert_close(x, torch.full_like(x, count))
+            snapshot.assert_called_once()
+        (site,) = compiled._dispatch_sites
+        self.assertIsNone(site.function_route_spec)
+        self.assertEqual(site.fallback_call_count, 2)
+        self.assertEqual(compiled._host_jit_count, 1)
 
     def test_callback_exception(self):
         compiled = trident.jit(copy_wrapper)
@@ -129,7 +127,7 @@ class MultibranchLaunchTest(unittest.TestCase):
         torch.testing.assert_close(y, x)
         self.assertEqual(marker.item(), 16)
         self.assertEqual(compiled._host_jit_count, 1)
-        self.assertEqual(site.fallback_call_count, 1)
+        self.assertEqual(site.fallback_call_count, 2)
 
 
 def align32(value):
@@ -233,19 +231,13 @@ def annotated_tiles_wrapper(x):
 class DispatchCacheTest(unittest.TestCase):
     def test_annotated_equal_to_one(self):
         compiled = trident.jit(annotated_tiles_wrapper)
-        for n_tiles, fallback_count in ((1, 0), (1, 0), (2, 1), (3, 1), (1, 1)):
-            with self.subTest(n_tiles=n_tiles, fallback_count=fallback_count):
+        for n_tiles in (1, 1, 2, 3, 1):
+            with self.subTest(n_tiles=n_tiles):
                 x = torch.arange(n_tiles + 1, device="cuda", dtype=torch.float32)
                 expected = x + n_tiles
                 expected[-1] = n_tiles
                 torch.testing.assert_close(compiled(x), expected)
-                site = compiled._dispatch_sites[0]
-                self.assertEqual(site.fallback_call_count, fallback_count)
-                self.assertEqual(len(site.cases), fallback_count + 1)
-        self.assertEqual(site.cases[0].specializations[2][0], "variable_const")
-        generic = dict(site.cases[1].specializations[2][1])
-        self.assertTrue(generic["exclude_one"])
-        self.assertEqual(generic["not_divisible"], 16)
+                self.assertEqual(compiled._dispatch_sites, [])
 
     def check_copy(self, compiled, n):
         x = torch.arange(n, device="cuda", dtype=torch.float32)
@@ -256,6 +248,14 @@ class DispatchCacheTest(unittest.TestCase):
     def test_bucket_and_jit_classes(self):
         compiled = trident.jit(stable_wrapper)
         self.check_copy(compiled, 48)
+        route = compiled._dispatch_sites[0].function_route_spec
+        self.assertEqual(
+            [f.strategy for f in route.fields], ["align32"] + ["ptr_align16"] * 3
+        )
+        self.assertEqual(
+            [c for c in route.fixed_contract if c[0] == "dtype"],
+            [("dtype", 0, 2, 32, 1), ("dtype", 1, 2, 32, 1), ("dtype", 2, 0, 32, 1)],
+        )
         benchmarks = stable_copy.benchmark_count
         self.check_copy(compiled, 64)
         self.assertEqual(compiled._host_jit_count, 1)
@@ -265,7 +265,6 @@ class DispatchCacheTest(unittest.TestCase):
         self.check_copy(compiled, 50)
         self.assertEqual(compiled._host_jit_count, 1)
         self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 1)
-        self.assertEqual(len(compiled._dispatch_sites[0].cases), 0)
 
     def test_exact_key_body_sharing(self):
         compiled = trident.jit(exact_wrapper)
@@ -273,7 +272,6 @@ class DispatchCacheTest(unittest.TestCase):
             self.check_copy(compiled, n)
         site = compiled._dispatch_sites[0]
         self.assertEqual(site.fallback_call_count, 1)
-        self.assertEqual(site.cases, [])
         self.assertEqual(site.function_route_spec.fields[0].strategy, "exact")
         version = site.active_function_version
         self.assertEqual(len(version.routes), 2)
@@ -303,48 +301,38 @@ class DispatchCacheTest(unittest.TestCase):
         self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 1)
         self.assertEqual(compiled._host_jit_count, 1)
 
-    def test_side_effects_and_alignment(self):
-        compiled = trident.jit(increment_wrapper)
-        for n in (16, 17, 16, 17):
-            x = torch.zeros(n, device="cuda")
-            compiled(x)
-            torch.testing.assert_close(x, torch.ones_like(x))
-        aligned = torch.zeros(17, device="cuda")
-        compiled(aligned[:16])
-        before = compiled._dispatch_sites[0].fallback_call_count
-        compiled(aligned[1:17])
-        torch.testing.assert_close(
-            aligned,
-            torch.tensor([1] + [2] * 15 + [1], device="cuda", dtype=aligned.dtype),
-        )
-        self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, before + 1)
+    def test_static_alignment(self):
+        for offset in (0, 1):
+            compiled = trident.jit(increment_wrapper)
+            x = torch.zeros(17, device="cuda")[offset : offset + 16]
+            for count in (1, 2):
+                compiled(x)
+                torch.testing.assert_close(x, torch.full_like(x, count))
+            self.assertEqual(compiled._dispatch_sites, [])
+            source = str(compiled._sub_modules[0])
+            self.assertIn("gpu.binary", source)
+            self.assertIn("tvm_ffi_api.kernel_launch", source)
+            self.assertNotIn("tvm_ffi_api.triton_dispatch", source)
+            if not offset:
+                other = torch.zeros(17, device="cuda")[1:]
+                with self.assertRaisesRegex(RuntimeError, "GuardMatch"):
+                    compiled(other)
+                torch.testing.assert_close(other, torch.zeros_like(other))
+
+    def test_tuned_alignment(self):
+        compiled = trident.jit(stable_wrapper)
+        unaligned = torch.arange(49, device="cuda", dtype=torch.float32)[1:]
+        for x, calls in ((unaligned.clone(), 0), (unaligned, 1), (unaligned, 1)):
+            y, _ = compiled(x)
+            torch.testing.assert_close(y, x)
+            site = compiled._dispatch_sites[0]
+            self.assertIs(site.source_tuner, stable_copy)
+            self.assertIsNotNone(site.function_route_spec)
+            self.assertEqual(site.fallback_call_count, calls)
+            self.assertEqual(compiled._host_jit_count, 1)
 
 
 class DispatchTransactionTest(unittest.TestCase):
-    def test_failed_rebuild_keeps_result_and_executor(self):
-        from unittest.mock import patch
-
-        compiled = trident.jit(increment_wrapper)
-        first = torch.zeros(16, device="cuda")
-        compiled(first)
-        old_module = compiled._sub_modules[0]
-        old_executor = compiled.executor
-        value = torch.zeros(17, device="cuda")
-        with patch.object(
-            compiled,
-            "_compile_host_module",
-            side_effect=RuntimeError("trial JIT failure"),
-        ):
-            with self.assertWarnsRegex(RuntimeWarning, "trial JIT failure"):
-                compiled(value)
-        torch.testing.assert_close(value, torch.ones_like(value))
-        self.assertIs(compiled._sub_modules[0], old_module)
-        self.assertIs(compiled.executor, old_executor)
-        self.assertIsNone(compiled._pending_dispatch_update)
-        self.assertIsNone(compiled._pending_fallback_error)
-        compiled(first)
-        torch.testing.assert_close(first, torch.full_like(first, 2))
-
     def test_callback_cuda_cleanup(self):
         from test.support.cuda import assert_no_cuda_leak
 
@@ -462,12 +450,12 @@ class Issue22MatmulTest(unittest.TestCase):
                 torch.cuda.synchronize()
                 latency = (time.perf_counter() - start) / 20
                 print(
-                    f"Issue #22 order={order} M={m}: {'capture' if index == 0 else 'branch update'}={elapsed * 1000:.3f} ms; host JIT={compiled._last_host_jit_seconds * 1000:.3f} ms; steady={latency * 1e6:.3f} us",
+                    f"Issue #22 order={order} M={m}: {'capture' if index == 0 else 'controlled call'}={elapsed * 1000:.3f} ms; host JIT={compiled._last_host_jit_seconds * 1000:.3f} ms; steady={latency * 1e6:.3f} us",
                     flush=True,
                 )
             self.assertEqual(compiled._host_capture_count, 1)
-            self.assertEqual(compiled._host_jit_count, 2)
-            self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 1)
+            self.assertEqual(compiled._host_jit_count, 1)
+            self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 47)
 
 
 if __name__ == "__main__":

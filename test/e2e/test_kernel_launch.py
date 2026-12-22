@@ -27,7 +27,66 @@ def shift_kernel(value: tl.tensor, BLOCK: tl.constexpr, MODE: tl.constexpr) -> N
     tl.store(value + offsets, tl.load(value + offsets) + delta)
 
 
+@triton.jit
+def store_unsigned(output, value: tl.uint8):
+    tl.store(output, value)
+
+
+@triton.jit
+def store_inferred(output, value):
+    tl.store(output, value)
+
+
 class KernelLaunchTest(unittest.TestCase):
+    def test_inferred_i64_rejects_i32(self):
+        @trident.jit
+        def compiled(x):
+            output = torch.empty_like(x)
+            store_inferred[(1,)](output, x.numel() * (1 << 29))
+            return output
+
+        # Both values are divisible by 16. Only the inferred width changes.
+        wide = torch.empty(6, dtype=torch.int64, device="cuda")
+        self.assertEqual(compiled(wide)[0].item(), 6 << 29)
+        self.assertIn("exclude_i32 = true", str(compiled._sub_modules[0]))
+        with self.assertRaisesRegex(RuntimeError, "GuardMatch"):
+            compiled(wide[:2])
+        self.assertEqual(len(compiled._sub_modules), 1)
+
+    def test_default_dtype_intermediate(self):
+        @trident.jit
+        def compiled(x):
+            output = torch.empty((1,), device=x.device)
+            store_unsigned[(1,)](output, x.numel())
+            return output
+
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        torch.set_default_dtype(torch.float32)
+        x = torch.empty(8, device="cuda")
+        self.assertEqual(compiled(x).item(), 8)
+        self.assertEqual(compiled(x).item(), 8)
+        self.assertIn(
+            "dtype_code = 2, dtype_bits = 32, dtype_lanes = 1",
+            str(compiled._sub_modules[0]),
+        )
+        torch.set_default_dtype(torch.float64)
+        with self.assertRaisesRegex(RuntimeError, "GuardMatch"):
+            compiled(x)
+
+    def test_unsigned_scalar(self):
+        @trident.jit
+        def compiled(x):
+            output = torch.empty_like(x)
+            store_unsigned[(1,)](output, x.numel() - 3)
+            return output
+
+        for value in (8, 200):
+            x = torch.empty(value + 3, device="cuda")
+            self.assertEqual(compiled(x)[0].item(), value)
+        self.assertIn("is_unsigned = true", str(compiled._sub_modules[0]))
+        with self.assertRaisesRegex(RuntimeError, "GuardMatch"):
+            compiled(torch.empty(2, device="cuda"))
+
     def test_cleanup_after_rejection(self) -> None:
         @trident.jit
         def compiled(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

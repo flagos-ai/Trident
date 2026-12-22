@@ -68,14 +68,18 @@ def compile_host(
         indices = range(len(route.fields))
         types = ["!tvm_ffi_abi.int"] * len(route.fields)
         for field in route.fields:
-            if field.strategy == "ptr_align16":
+            if field.strategy in (
+                "ptr_align16",
+                "tensor_dtype",
+                "tensor_dtype_align16",
+            ):
                 types[field.operand_index] = "!tvm_ffi_abi.tensor"
         module = ir.Module.parse(
             Template("""
         module {
           tvm_ffi_api.func @host($args) -> !tvm_ffi_api.any {
             %r = tvm_ffi_api.triton_dispatch ($operands) : ($types)
-              cases = [] function_route = $attribute -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+              function_route = $attribute -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
             ^bb0(%learn: i1, $words):
               %l = tvm_ffi_abi.to %learn : i1 -> !tvm_ffi_abi.bool
               $boxing
@@ -141,8 +145,6 @@ def compile_host(
             dispatch = tvm_ffi.api.TritonDispatchOp(
                 original.result.type,
                 original.operands,
-                ir.ArrayAttr.get([]),
-                2,
                 functionRoute=function_route_attr(route),
             )
         original.regions[0].blocks[0].append_to(dispatch.regions[0])
@@ -307,18 +309,36 @@ class FunctionMapRuntimeTest(unittest.TestCase):
                 True,
             )
 
+    def test_new_modes_native_parity(self):
+        lo, hi = -(1 << 63), (1 << 63) - 1
+        for field, values in (
+            (RouteFieldSpec(0, 0, 0, "singleton", "none"), (0, 1, 999)),
+            (
+                RouteFieldSpec(0, 0, 0, "tensor_dtype", "none"),
+                (torch.empty(4), torch.empty(4, dtype=torch.int32)),
+            ),
+            (
+                RouteFieldSpec(0, lo, hi, "jit_only", "one_only", abi_class=True),
+                (lo, -(1 << 31) - 1, -(1 << 31), 0, 1, 2, (1 << 31) - 1, 1 << 31, hi),
+            ),
+        ):
+            route = FunctionRouteSpec("cpu_site", (field,))
+            misses = []
+            (host, _, _), _ = compile_host(
+                lambda *args: misses.append(args), route=route
+            )
+            for value in values:
+                host(value)
+                self.assertEqual(
+                    misses[-1], (True, *compute_route_key(route, (value,)))
+                )
+
     def test_exact_and_tensor_alignment_share_host(self):
         route = FunctionRouteSpec(
             "cpu_site",
             (
                 RouteFieldSpec(1, -(1 << 31), (1 << 31) - 1, "exact", "align16"),
-                RouteFieldSpec(0, 0, 0, "ptr_align16", "align16"),
-            ),
-            (),
-            (
-                "#tvm_ffi_api.operand_guard<index = 0, guard = "
-                "#tvm_ffi_api.variable_specialization<kind = !llvm.ptr, "
-                "dtype_code = 2, dtype_bits = 32, dtype_lanes = 1>>",
+                RouteFieldSpec(0, 0, 0, "tensor_dtype_align16", "align16"),
             ),
         )
         misses, hits = [], []
@@ -340,7 +360,9 @@ class FunctionMapRuntimeTest(unittest.TestCase):
             self.assertEqual(hits[-1], compute_route_key(route, (x, -16))[1] + 1)
         self.assertEqual(len(misses), 2)
         self.assertIsNone(host(aligned.half(), -16))
-        self.assertEqual(misses[-1], (False, 0, 0))
+        self.assertEqual(
+            misses[-1], (True, *compute_route_key(route, (aligned.half(), -16)))
+        )
 
     def test_two_field_route_executes_and_learns_independently(self):
         route = FunctionRouteSpec(
@@ -371,6 +393,21 @@ class FunctionMapRuntimeTest(unittest.TestCase):
             host(*values)
             self.assertEqual(misses[-1], (False, 0, 0))
         self.assertIsNone(clear())
+
+    def test_more_than_sixteen_words(self):
+        values = tuple(range(20))
+        route = FunctionRouteSpec(
+            "cpu_site",
+            tuple(RouteFieldSpec(i, 0, 1024, "exact", "none") for i in values),
+        )
+        calls = []
+        (host, install, _), _ = compile_host(
+            lambda *args: calls.append(args), route=route
+        )
+        self.assertIsNone(host(*values))
+        self.assertIsNone(install(*values, payload()))
+        self.assertIsNone(host(*values))
+        self.assertEqual(calls, [(True, *values)])
 
     def test_full_width_words_survive_fallback_and_install(self):
         maximum = (1 << 63) - 1
@@ -482,6 +519,23 @@ class FunctionMapRuntimeTest(unittest.TestCase):
             self.assertIsNone(clear())
             self.assertEqual(use_count(record), refs)
 
+    def test_zero_grid_skips_launch_and_releases(self):
+        calls = []
+        one = ("const", 1)
+        (host, install, clear), _ = compile_host(
+            lambda *args: calls.append(args),
+            grids=((("const", 0), one, one),),
+            on_launch=lambda *args: calls.append(args),
+        )
+        record = payload()
+        count = runtime.get_global_func("testing.object_use_count")
+        refs = count(record)
+        install(91, record)
+        self.assertIsNone(host(1264))
+        clear()
+        self.assertEqual(count(record), refs)
+        self.assertEqual(calls, [])
+
     def test_unknown_ids_are_terminal(self):
         misses, hits = [], []
         (host, install, clear), _ = compile_host(
@@ -493,7 +547,7 @@ class FunctionMapRuntimeTest(unittest.TestCase):
             clear()
         self.assertEqual((misses, hits), ([], []))
 
-    def test_constant_guard_and_indexed_i64_share_one_host(self):
+    def test_hit_trusts_installed_key_and_materializes_indexed_i64(self):
         hits, misses = [], []
         route = FunctionRouteSpec(
             "cpu_site",
@@ -522,9 +576,11 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         wide = (1 << 40) + 5
         install(wide, payload(2, 0, -1, (1,), 4))
         self.assertIsNone(host(1))
-        self.assertEqual(host(2).get_kind(), "GuardMatch")
+        # The fake installer deliberately maps a second key to the direct
+        # layout. No seed == 1 predicate remains on a native hit.
+        self.assertIsNone(host(2))
         self.assertIsNone(host(wide))
-        self.assertEqual(hits, [(1, None), (2, wide)])
+        self.assertEqual(hits, [(1, None), (1, None), (2, wide)])
         self.assertFalse(misses)
 
     def test_selected_grid_and_indexed_width(self):

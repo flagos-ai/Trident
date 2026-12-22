@@ -54,6 +54,24 @@ class ThreeBodyTuner(StableTuner):
         return super().run(*args, **kwargs)
 
 
+@triton.jit
+def config_kernel(Y, N, VALUE: tl.uint8, BLOCK: tl.constexpr):
+    tl.store(Y, VALUE + N)
+
+
+config_tuner = ThreeBodyTuner(config_kernel)
+config_tuner.configs = [
+    triton.Config({"BLOCK": 512, "VALUE": 200}),
+    triton.Config({"BLOCK": 256, "VALUE": 201}),
+]
+
+
+def config_wrapper(x):
+    y = torch.empty_like(x)
+    config_tuner[(1,)](y, x.numel())
+    return y
+
+
 three_copy = ThreeBodyTuner(copy_kernel.fn)
 three_increment = ThreeBodyTuner(increment_dynamic)
 dynamic_increment = StableTuner(increment_dynamic, align32, block=16)
@@ -282,9 +300,29 @@ class FunctionMapLaunchTest(unittest.TestCase):
         site = compiled._dispatch_sites[index]
         self.assertIsNotNone(site.function_route_spec)
         self.assertIsNotNone(site.active_function_version)
-        self.assertEqual(site.cases, [])
         self.assertEqual(site.active_function_version.schema, site.arg_schema)
         return site
+
+    def test_unsigned_config_direct_and_indexed(self):
+        compiled = trident.jit(config_wrapper)
+        for n, value, misses in (
+            (48, 200, 0),
+            (48, 200, 0),
+            (2048, 201, 1),
+            (2048, 201, 1),
+        ):
+            x = torch.empty(n, device="cuda", dtype=torch.int32)
+            self.assertEqual(compiled(x)[0].item(), n + value)
+            self.assertEqual(self.routed_site(compiled).fallback_call_count, misses)
+
+        version = self.routed_site(compiled).active_function_version
+        self.assertEqual(
+            {
+                version.layout_catalog.resolve(record.layout)[0]
+                for record in version.routes.values()
+            },
+            {0, -1},
+        )
 
     def test_host_ir_and_callable_exports(self):
         import trident.backend as backend
@@ -304,10 +342,11 @@ class FunctionMapLaunchTest(unittest.TestCase):
         site = self.routed_site(compiled)
         source = str(compiled._sub_modules[0])
         self.assertIn("function_route", source)
-        self.assertIn("cases = []", source)
         self.assertNotIn("gpu.binary", source)
         self.assertIn("dynamic_kernel_launch", source)
         self.assertIn("dynamic_indexed_kernel_launch", source)
+        self.assertNotIn("dtype_code", source)
+        self.assertNotIn("constant_specialization", source)
         [host] = captured
         for symbol in (
             "trident_route_lookup_v3",
@@ -316,6 +355,10 @@ class FunctionMapLaunchTest(unittest.TestCase):
             "mgpuLaunchKernel",
         ):
             self.assertIn(f"@{symbol}", host)
+        # Private main_i is called only from the successful SCM leaf. The
+        # packed inliner and symbol DCE remove the stand-alone function.
+        self.assertIn("private @main_0", source)
+        self.assertNotIn("__tvm_ffi_main_0", host)
         self.assertNotIn("__tvm_ffi_launcher_", host)
         self.assertIn("__tvm_ffi_install_", host)
         for forbidden in (
@@ -519,6 +562,48 @@ class FunctionMapLaunchTest(unittest.TestCase):
         )
         self.assertEqual(opted_out._host_jit_count, 1)
 
+    def test_one_guard_tuple_per_capture(self):
+        import trident.backend as backend
+
+        compiled = trident.jit(stable_wrapper)
+        captured = []
+        parse = backend.parse_guards
+
+        def record(gs):
+            codes = parse(gs)
+            captured.append(codes)
+            return codes
+
+        with (
+            patch.object(backend, "parse_guards", side_effect=record),
+            patch.object(
+                compiled._dispatcher, "add", wraps=compiled._dispatcher.add
+            ) as add,
+        ):
+            for dtype in (torch.float32, torch.float16, torch.float32):
+                self.check_copy(compiled, 64, dtype=dtype)
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(compiled._dispatcher.symbols(), ["main_0", "main_1"])
+        for codes, added in zip(captured, add.call_args_list, strict=True):
+            self.assertIs(codes, added.args[0])
+
+    def test_copy_unknown_intermediate(self):
+        def intermediate(x):
+            return stable_wrapper(x + x)
+
+        compiled = trident.jit(intermediate)
+        for n in (33, 48, 48):
+            x = torch.arange(n, device="cuda", dtype=torch.float32)
+            y, _ = compiled(x)
+            torch.testing.assert_close(y, x + x)
+        site = self.routed_site(compiled)
+        self.assertEqual(
+            [f.strategy for f in site.function_route_spec.fields],
+            ["align32", "tensor_dtype_align16", "tensor_dtype_align16", "ptr_align16"],
+        )
+        self.assertEqual(site.fallback_call_count, 1)
+        self.assertEqual(compiled._host_jit_count, 1)
+
     def test_offset_learns_once_and_dtype_creates_host(self):
         compiled = trident.jit(stable_wrapper)
         self.check_copy(compiled, 48)
@@ -540,11 +625,20 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.assertIs(site.active_function_version, version)
         self.assertEqual(compiled._host_jit_count, 1)
         self.assertEqual(set(version.routes), {(15, 1, 1, 1), (15, 0, 1, 1)})
+        self.assertEqual(
+            [f.strategy for f in site.function_route_spec.fields],
+            ["align32"] + ["ptr_align16"] * 3,
+        )
+        self.assertFalse(site.function_route_spec.fields[0].lower_proven)
+        self.assertEqual(dict(site.seed_spec.signature)["X"], "*fp32")
         before = dict(version.routes)
         self.check_copy(compiled, 48, dtype=torch.float16)
         self.assertEqual(len(compiled._sub_modules), 2)
         self.assertIn("main_1", str(compiled._sub_modules[1]))
         self.assertEqual(site.active_function_version.routes, before)
+        self.assertEqual(
+            dict(compiled._dispatch_sites[-1].seed_spec.signature)["X"], "*fp16"
+        )
 
     def test_joint_classes_do_not_form_cartesian_product(self):
         compiled = trident.jit(stable_wrapper)
@@ -553,6 +647,35 @@ class FunctionMapLaunchTest(unittest.TestCase):
             site = self.routed_site(compiled)
             self.assertEqual(site.fallback_call_count, fallbacks)
         self.assertEqual(len(site.active_function_version.routes), 3)
+
+    def test_unsupported_capture_preserves_native_routes(self):
+        from trident.triton_dispatch import snapshot
+
+        compiled = trident.jit(stable_wrapper)
+        self.check_copy(compiled, 48)
+        site = self.routed_site(compiled)
+        version = site.active_function_version
+        routes = dict(version.routes)
+        self.assertTrue(routes)
+
+        def unsupported_snapshot(*args):
+            return replace(snapshot(*args), requires_scratch=True)
+
+        with (
+            patch("trident.triton_dispatch.snapshot", side_effect=unsupported_snapshot),
+            patch.object(
+                compiled,
+                "_commit_function_route_update",
+                wraps=compiled._commit_function_route_update,
+            ) as commit,
+        ):
+            self.check_copy(compiled, 65)
+        commit.assert_not_called()
+        self.assertFalse(version.disabled)
+        self.assertEqual(version.routes, routes)
+        self.assertEqual(site.fallback_call_count, 1)
+        self.check_copy(compiled, 48)
+        self.assertEqual(site.fallback_call_count, 1)
 
     def test_first_miss_hit_and_failed_install_execute_once(self):
         compiled = trident.jit(three_increment_wrapper)
@@ -734,7 +857,28 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
                 compiled(a, b), torch.bmm(a, b), atol=0.03, rtol=0.01
             )
             site = self.routed_site(compiled)
-            self.assertGreater(len(site.function_route_spec.fields), 1)
+            fields = site.function_route_spec.fields
+            self.assertEqual(
+                [site.names[f.operand_index] for f in fields],
+                [
+                    "N",
+                    "K",
+                    "stride_am",
+                    "stride_bk",
+                    "stride_ab",
+                    "stride_bb",
+                    "A",
+                    "B",
+                    "C",
+                ],
+            )
+            self.assertEqual(
+                [f.strategy for f in fields],
+                ["log"] * 2 + ["align32"] * 2 + ["jit_only"] * 2 + ["ptr_align16"] * 3,
+            )
+            self.assertEqual([f.jit_mode for f in fields[4:6]], ["align16_one"] * 2)
+            self.assertFalse(any(f.lower_proven or f.upper_proven for f in fields))
+            self.assertEqual(site.seed_key, (15, 17, 17, 15, 2, 2, 1, 1, 1))
             self.assertEqual(compiled._host_jit_count, 1)
         fallbacks = site.fallback_call_count
         self.assertGreater(fallbacks, 0)
@@ -744,6 +888,28 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
             )
         self.assertEqual(site.fallback_call_count, fallbacks)
         self.assertEqual(compiled._host_jit_count, 1)
+
+    def test_matrix_offset_learns_and_replays(self):
+        for wrapper, shape, reference in (
+            (flattened_linear, (3, 16, 32), torch.matmul),
+            (gems_bmm_wrapper, (2, 1, 80), torch.bmm),
+        ):
+            compiled = trident.jit(wrapper)
+            base = torch.randn(
+                (*shape[:-1], shape[-1] + 1), device="cuda", dtype=torch.float16
+            ).flatten()
+            bshape = (32, 32) if wrapper is flattened_linear else (2, 80, 64)
+            b = torch.randn(bshape, device="cuda", dtype=torch.float16)
+            for offset in (0, 1, 1):
+                a = base.narrow(0, offset, shape[0] * shape[1] * shape[2]).view(shape)
+                result = compiled(a, b)
+                torch.testing.assert_close(
+                    result, reference(a, b), atol=0.03, rtol=0.01
+                )
+                self.assertFalse(torch._C._is_alias_of(result, a))
+                self.assertFalse(torch._C._is_alias_of(result, b))
+            self.assertEqual(compiled._host_jit_count, 1)
+            self.assertEqual(self.routed_site(compiled).fallback_call_count, 1)
 
     def test_real_config_cache_and_binder_joint_boundaries(self):
         compiled = trident.jit(gems_copy_wrapper)
@@ -755,7 +921,7 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
         x = torch.empty(80, device="cuda")
         y = torch.empty_like(x)
         marker = torch.empty((), device="cuda", dtype=torch.int32)
-        values = (0, 1, 2, 3, 4, 5, 8, 16, 17, 32, 33, 48, 64, 65)
+        values = (0, 1, 2, 3, 4, 5, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65)
         classifications = {}
         for n in (*values, -1, 2**31):
             args = dict(X=x, Y=y, Marker=marker, N=n)
@@ -795,13 +961,16 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
             out = compiled(a, b)
             torch.testing.assert_close(out, a @ b, atol=0.03, rtol=0.01)
             site = self.routed_site(compiled)
-            self.assertIn(
-                "M",
-                [
-                    site.names[field.operand_index]
-                    for field in site.function_route_spec.fields
-                ],
+            fields = site.function_route_spec.fields
+            self.assertEqual(
+                [site.names[f.operand_index] for f in fields],
+                ["M", "N", "K", "A", "B", "C", "Marker"],
             )
+            self.assertEqual(
+                [f.strategy for f in fields], ["align32"] * 3 + ["ptr_align16"] * 4
+            )
+            self.assertFalse(any(f.lower_proven or f.upper_proven for f in fields))
+            self.assertEqual(site.seed_key, (15, 13, 13, 1, 1, 1, 1))
             self.assertIn(
                 compute_route_key(
                     site.function_route_spec,

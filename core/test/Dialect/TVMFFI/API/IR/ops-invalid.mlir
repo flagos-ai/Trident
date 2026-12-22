@@ -279,3 +279,39 @@ func.func @global_result_result() {
   %result = tvm_ffi_api.global.call "test.identity"() : () -> !tvm_ffi_monad.result<!tvm_ffi_abi.int>
   return
 }
+
+// -----
+
+#invalid = #tvm_ffi_api.constant_specialization<value = 7 : i64>
+!result = !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+func.func @invalid_indexed(%lease: !llvm.ptr, %fn: !llvm.ptr, %x: i64) -> !result {
+  %one = arith.constant 1 : i64
+  // expected-error@+1 {{indexed slots require physical-only variable specializations}}
+  %r = tvm_ffi_api.dynamic_indexed_kernel_launch %lease, %fn, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %x
+    {specializations = [#invalid]} : (!llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> !result
+  return %r : !result
+}
+
+// -----
+
+#invalid = #tvm_ffi_api.variable_specialization<kind = i64, divisibility = 16>
+!result = !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+func.func @invalid_indexed(%lease: !llvm.ptr, %fn: !llvm.ptr, %x: i64) -> !result {
+  %one = arith.constant 1 : i64
+  // expected-error@+1 {{indexed slots require physical-only variable specializations}}
+  %r = tvm_ffi_api.dynamic_indexed_kernel_launch %lease, %fn, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %x
+    {specializations = [#invalid]} : (!llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> !result
+  return %r : !result
+}
+
+// -----
+
+#narrow = #tvm_ffi_api.variable_specialization<kind = i32>
+!result = !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+func.func @unpacked_indexed_slot(%lease: !llvm.ptr, %fn: !llvm.ptr, %x: i64) -> !result {
+  %one = arith.constant 1 : i64
+  // expected-error@+1 {{indexed integer slot requires a pre-packed operand of type 'i32', got 'i64'}}
+  %r = tvm_ffi_api.dynamic_indexed_kernel_launch %lease, %fn, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %x
+    {specializations = [#narrow]} : (!llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> !result
+  return %r : !result
+}

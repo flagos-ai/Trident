@@ -45,25 +45,13 @@ def TVMFFIAPI_VariableSpecializationAttr
       DefaultValuedParameter<"bool", "false">:$excludeOne,
       DefaultValuedParameter<"uint64_t", "1">:$notDivisible,
       DefaultValuedParameter<"bool", "false">:$excludeI32);
+  let extraClassDeclaration = [{
+    bool isPhysicalOnly() const {
+      return getDivisibility() == 1 && getNotDivisible() == 1 &&
+             getDtypeCode() < 0 && !getExcludeOne() && !getExcludeI32();
+    }
+  }];
   let hasCustomAssemblyFormat = 1;
-  let genVerifyDecl = 1;
-}
-
-def TVMFFIAPI_IntRangeGuardAttr
-    : AttrDef<TVMFFIAPI_Dialect, "IntRangeGuard",
-              [DeclareAttrInterfaceMethods<
-                  TVMFFIAPI_SpecializationAttrInterface>]> {
-  let mnemonic = "int_range_guard";
-  let parameters = (ins "int64_t":$lower, "int64_t":$upper);
-  let assemblyFormat = "`<` `lower` `=` $lower `,` `upper` `=` $upper `>`";
-  let genVerifyDecl = 1;
-}
-
-def TVMFFIAPI_OperandGuardAttr : AttrDef<TVMFFIAPI_Dialect, "OperandGuard"> {
-  let mnemonic = "operand_guard";
-  let parameters = (ins "int64_t":$index,
-      "::trident::tvm_ffi::api::SpecializationAttrInterface":$guard);
-  let assemblyFormat = "`<` `index` `=` $index `,` `guard` `=` $guard `>`";
   let genVerifyDecl = 1;
 }
 
@@ -71,7 +59,10 @@ def TVMFFIAPI_RouteFieldAttr : AttrDef<TVMFFIAPI_Dialect, "RouteField"> {
   let mnemonic = "route_field";
   let parameters = (ins "int64_t":$operand_index, "int64_t":$min_value,
       "int64_t":$max_value, "mlir::StringAttr":$strategy,
-      "mlir::StringAttr":$jit_mode);
+      "mlir::StringAttr":$jit_mode,
+      DefaultValuedParameter<"bool", "false">:$lower_proven,
+      DefaultValuedParameter<"bool", "false">:$upper_proven,
+      DefaultValuedParameter<"bool", "false">:$abi_class);
   let assemblyFormat = "`<` struct(params) `>`";
   let genVerifyDecl = 1;
 }
@@ -79,8 +70,7 @@ def TVMFFIAPI_RouteFieldAttr : AttrDef<TVMFFIAPI_Dialect, "RouteField"> {
 def TVMFFIAPI_FunctionRouteAttr : AttrDef<TVMFFIAPI_Dialect, "FunctionRoute"> {
   let mnemonic = "function_route";
   let summary = "Ordered route fields for dynamic launch record lookup";
-  let parameters = (ins "mlir::StringAttr":$site, "mlir::ArrayAttr":$fields,
-      "mlir::ArrayAttr":$residual_guards);
+  let parameters = (ins "mlir::StringAttr":$site, "mlir::ArrayAttr":$fields);
   let assemblyFormat = "`<` struct(params) `>`";
   let genVerifyDecl = 1;
 }

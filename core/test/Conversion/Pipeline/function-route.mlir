@@ -14,7 +14,7 @@
 module {
   func.func @host(%m: !tvm_ffi_abi.int, %n: !tvm_ffi_abi.int) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> {
     %r = tvm_ffi_api.triton_dispatch (%m, %n) : (!tvm_ffi_abi.int, !tvm_ffi_abi.int)
-      cases = [] function_route = #tvm_ffi_api.function_route<site = "pipeline_functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 2147483647, strategy = "align32", jit_mode = "align16">, #tvm_ffi_api.route_field<operand_index = 1, min_value = 0, max_value = 9223372036854775807, strategy = "exact", jit_mode = "none">], residual_guards = []> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+      function_route = #tvm_ffi_api.function_route<site = "pipeline_functions", fields = [#tvm_ffi_api.route_field<operand_index = 0, min_value = 0, max_value = 2147483647, strategy = "align32", jit_mode = "align16">, #tvm_ffi_api.route_field<operand_index = 1, min_value = 0, max_value = 9223372036854775807, strategy = "exact", jit_mode = "none">]> -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
     ^bb0(%learn: i1, %w0: i64, %w1: i64):
       %learn_arg = tvm_ffi_abi.to %learn : i1 -> !tvm_ffi_abi.bool
       %arg0 = tvm_ffi_abi.to %w0 : i64 -> !tvm_ffi_abi.int
