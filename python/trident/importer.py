@@ -14,7 +14,7 @@ import operator
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import cached_property, reduce
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, cast
 
 import sympy
 import torch
@@ -115,114 +115,6 @@ def _power(base: ir.Value, exponent: int) -> ir.Value:
             if exponent:
                 base = tvm_ffi.arith.mul(base, base)
     return result
-
-
-def is_triton_launch(node: torch.fx.Node) -> bool:
-    return getattr(node.target, "__name__", "") in (
-        "triton_kernel_wrapper_functional",
-        "triton_kernel_wrapper_mutation",
-    )
-
-
-def _triton_constant_args(node):
-    table = torch._higher_order_ops.triton_kernel_wrap.kernel_side_table
-    return table.get_constant_args(node.kwargs["constant_args_idx"])
-
-
-def _triton_kernel(node):
-    table = torch._higher_order_ops.triton_kernel_wrap.kernel_side_table
-    return table.get_kernel(node.kwargs["kernel_idx"])
-
-
-def _resolve_triton_kernel(node, arguments, warmup=None):
-    constant_args = _triton_constant_args(node)
-    function = _triton_kernel(node)
-    device = triton.runtime.driver.active.get_current_device()
-    configs = getattr(function, "configs", ())
-    best_config = getattr(function, "best_config", None)
-    while not isinstance(function, triton.JITFunction):
-        function = function.fn
-    kernel_cache, key_cache, _, _, binder = function.device_caches[device]
-    # MockTensor assumes alignment and can select a different cached cubin.
-    if warmup is not None:
-        binder_args = {**warmup, **constant_args}
-    else:
-        binder_values = {**arguments, **constant_args}
-        binder_args = {
-            param.name: _resolve_triton_binder_value(
-                param.name, binder_values[param.name]
-            )
-            for param in function.params
-            if param.name in binder_values
-        }
-    config_kwargs = {} if best_config is None else best_config.all_kwargs()
-    bound_arguments, specialization, options = binder(
-        **{
-            **binder_args,
-            **config_kwargs,
-            "debug": binder_args.get("debug", function.debug)
-            or triton.knobs.runtime.debug,
-            "instrumentation_mode": triton.knobs.compilation.instrumentation_mode,
-        }
-    )
-    key = triton.runtime.jit.compute_cache_key(key_cache, specialization, options)
-    kernel = kernel_cache.get(key)
-    assert kernel is not None, f"failed to get compiled Triton kernel for {node.name}"
-    grids = node.kwargs["grid"]
-    if len(grids) > 1 and configs and best_config is not None:
-        grid = grids[configs.index(best_config)]
-    else:
-        [grid] = grids
-    return function, kernel, specialization, bound_arguments, grid
-
-
-_TRITON_ABI_TYPES = {
-    f"{prefix}{width}": f"i{width}"
-    for prefix in ("i", "u")
-    for width in (1, 8, 16, 32, 64)
-}
-_TRITON_ABI_TYPES.update(fp32="f32", fp64="f64")
-
-
-def _triton_specialization(name, triton_type, descriptor) -> ir.Attribute:
-    if triton_type == "constexpr":
-        value = _constant_value_attribute(descriptor, name)
-        return ir.Attribute.parse(
-            f"#tvm_ffi_api.constant_specialization<value = {value}>"
-        )
-    if triton_type.startswith("*"):
-        abi_type = "!llvm.ptr"
-    elif (abi_type := _TRITON_ABI_TYPES.get(triton_type)) is None:
-        raise RuntimeError(f"unsupported Triton argument type: {triton_type}")
-    divisibility = ", divisibility = 16" if descriptor == "D" else ""
-    return ir.Attribute.parse(
-        f"#tvm_ffi_api.variable_specialization<kind = {abi_type}{divisibility}>"
-    )
-
-
-def _triton_operand_specs(
-    function, specialization, signature, arguments, bound_arguments
-):
-    specifications = {}
-    entries = zip(function.params, specialization, signature.items(), strict=True)
-    for param, (triton_type, descriptor), compiled in entries:
-        name = param.name
-        expected = (name, triton_type)
-        assert compiled == expected, (
-            "compiled Triton signature does not match its source parameter order: "
-            f"expected {expected!r}, got {compiled!r}"
-        )
-        attribute = _triton_specialization(name, triton_type, descriptor)
-        if name in arguments:
-            operand = arguments[name]
-        elif name in bound_arguments:
-            operand = bound_arguments[name]
-        else:
-            raise RuntimeError(
-                f"missing runtime argument for {name} of type {triton_type}"
-            )
-        specifications[name] = (attribute, operand)
-    return specifications
 
 
 def _resolve_triton_binder_value(
@@ -419,15 +311,27 @@ class TridentFxImporter:
         input_paths: Mapping[str, list[int | str]],
     ) -> tvm_ffi.api.FuncOp:
         """Build execution with the original signature and bind FX inputs locally."""
-        launch_count = sum(is_triton_launch(node) for node in program.graph.nodes)
+        launches = [
+            n
+            for n in program.graph.nodes
+            if getattr(n.target, "__name__", "")
+            in ("triton_kernel_wrapper_functional", "triton_kernel_wrapper_mutation")
+        ]
         nested_launch = any(
             isinstance(module, torch.fx.GraphModule)
             and module is not program.graph_module
-            and any(is_triton_launch(node) for node in module.graph.nodes)
+            and any(
+                getattr(n.target, "__name__", "")
+                in (
+                    "triton_kernel_wrapper_functional",
+                    "triton_kernel_wrapper_mutation",
+                )
+                for n in module.graph.nodes
+            )
             for module in program.graph_module.modules()
         )
         self.dispatch_enabled = (
-            self.owner is not None and launch_count == 1 and not nested_launch
+            self.owner is not None and len(launches) == 1 and not nested_launch
         )
         producers: dict[str, torch.fx.Node] = {
             node.name: node for node in program.graph.nodes
@@ -517,7 +421,8 @@ class TridentFxImporter:
                 with BindScope(
                     [packed_result_type], initialization_results
                 ) as packed_outputs:
-                    packed_values = packed_outputs.arguments
+                    packed_outputs_arguments = packed_outputs.arguments
+                    packed_values = packed_outputs_arguments
                     if len(packed_values) == 1:
                         [packed_payload] = packed_values
                     else:
@@ -578,114 +483,9 @@ class TridentFxImporter:
                             )
                         scf.yield_(tls_branch.results)
                     scf.yield_(exc_branch.results)
-                tvm_ffi.api.return_(*packed_outcome.results)
+                packed_return = packed_outcome.results
+                tvm_ffi.api.return_(*packed_return)
         return function
-
-    def _build_static_triton_launch(self, node, kernel, dimensions, operands, loc):
-        cubin = kernel.asm["cubin"]
-        binary_name = f"_trident_s{self.specialization_id}_{node.name}"
-        self.module.operation.attributes["gpu.container_module"] = ir.UnitAttr.get()
-        if all(
-            not isinstance(op, gpu.BinaryOp) or op.sym_name != binary_name
-            for op in self.module.body.operations
-        ):
-            from .triton_dispatch import emit_gpu_binary
-
-            emit_gpu_binary(
-                self.module, binary_name, kernel.metadata.target.arch, cubin, loc=loc
-            )
-        symbol = ir.Attribute.parse(f"@{binary_name}::@{kernel.metadata.name}")
-        return tvm_ffi.api.kernel_launch(
-            tvm_ffi.monad.ResultType.get(tvm_ffi.abi.NoneType.get()),
-            symbol,
-            *(native(value) for value in dimensions),
-            native(constant(kernel.metadata.num_warps * kernel.metadata.warp_size)),
-            native(constant(1)),
-            native(constant(1)),
-            [value for _, value in operands],
-            ir.ArrayAttr.get([attribute for attribute, _ in operands]),
-            dynamic_shared_memory_size=arith.trunci(
-                ir.IntegerType.get_signless(32),
-                native(constant(kernel.metadata.shared)),
-                loc=loc,
-            ),
-            loc=loc,
-        )
-
-    def _visit_triton_launch(self, node: torch.fx.Node) -> ImportedValue:
-        loc = ir.Location.current
-        arguments = node.kwargs["kwargs"]
-        plain = False
-        if self.dispatch_enabled:
-            from . import triton_dispatch as td
-
-            wrapped = _triton_kernel(node)
-            source = td._SOURCE_TUNERS.get(wrapped, wrapped)
-            plain = (
-                isinstance(source, triton.JITFunction)
-                and len(getattr(wrapped, "configs", ())) <= 1
-            )
-        function, kernel, specialization, bound_arguments, grid = (
-            _resolve_triton_kernel(
-                node, arguments, self.warmup_values[node.name] if plain else None
-            )
-        )
-        output_names = node.kwargs.get("tensors_to_clone", [])
-        specifications = _triton_operand_specs(
-            function, specialization, kernel.src.signature, arguments, bound_arguments
-        )
-        result_types = _make_result_types(
-            tvm_ffi.api.TensorType.get() for _ in output_names
-        )
-        values = self.build_arguments([value for _, value in specifications.values()])
-        with BindScope(result_types, values) as scope:
-            payloads = scope.arguments
-            operands = {
-                name: (attribute, value)
-                for (name, (attribute, _)), value in zip(
-                    specifications.items(),
-                    payloads if specifications else (),
-                    strict=True,
-                )
-            }
-            with ScopeStack() as stack:
-                for name in output_names:
-                    attribute, value = operands[name]
-                    clone = checked_call(
-                        "trident.aten.clone",
-                        [value, constant(None)],
-                        tvm_ffi.api.TensorType.get(),
-                    )
-                    [tensor] = stack.bind(result_types, clone)
-                    operands[name] = (attribute, tensor)
-                if self.dispatch_enabled:
-                    launched = self.build_triton_dispatch(
-                        node,
-                        operands,
-                        specifications,
-                        bound_arguments,
-                        function,
-                        kernel if plain else None,
-                        loc,
-                        stack,
-                        result_types,
-                    )
-                else:
-                    dimensions = stack.bind(result_types, self.build_arguments(grid))
-                    launched = self._build_static_triton_launch(
-                        node, kernel, dimensions, operands.values(), loc
-                    )
-                stack.bind(result_types, [launched])
-                outputs = [operands[name][1] for name in output_names]
-                yielded = stack.yield_(
-                    [pure(value) for value in outputs or [constant(None)]]
-                )
-            scope.yield_(yielded)
-            results = scope.results
-        if output_names:
-            return dict(zip(output_names, results, strict=True))
-        [result] = results
-        return result
 
     def build_triton_dispatch(
         self,
@@ -694,30 +494,53 @@ class TridentFxImporter:
         specifications,
         bound_arguments,
         jit_fn,
-        static_kernel,
         loc,
         launch_stack,
         launch_result_types,
     ):
-        from . import triton_dispatch as td
+        from .triton_dispatch import (
+            _SOURCE_TUNERS,
+            DispatchSite,
+            ArgSchema,
+            GridCatalog,
+            LayoutCatalog,
+            supported_launch,
+            emit_dynamic_hit_region,
+            build_function_route_spec,
+            function_route_attr,
+            emit_function_route_fallback,
+            build_grid_expr,
+            clause_attr,
+            emit_case,
+            emit_fallback,
+            insert_binary,
+            policy_fingerprint,
+            register_fallback,
+            snapshot,
+        )
 
-        wrapped = _triton_kernel(node)
-        source = td._SOURCE_TUNERS.get(wrapped, wrapped)
+        wrapped = (
+            torch._higher_order_ops.triton_kernel_wrap.kernel_side_table.get_kernel(
+                node.kwargs["kernel_idx"]
+            )
+        )
+        source = _SOURCE_TUNERS.get(wrapped, wrapped)
         tuner = (
             source if isinstance(source, triton.runtime.autotuner.Autotuner) else None
         )
         configs = tuple(getattr(wrapped, "configs", ()))
-        grids = node.kwargs["grid"]
-        if len(grids) not in (1, len(configs) or 1):
+        if len(node.kwargs["grid"]) not in (1, len(configs) or 1):
             raise RuntimeError("unpruned configs and symbolic grids do not correspond")
         names = tuple(operands)
         fx_operands = [v for _, v in specifications.values()]
         grids = tuple(
-            tuple(td.build_grid_expr(v, fx_operands) for v in grid) for grid in grids
+            tuple(build_grid_expr(v, fx_operands) for v in grid)
+            for grid in node.kwargs["grid"]
         )
         if len(grids) == 1 and configs:
             grids *= len(configs)
         extras = fx_operands[len(operands) :]
+        runtime_values = self.warmup_values[node.name]
         dispatch_values = [v for _, v in operands.values()]
         for value in extras:
             [extra] = launch_stack.bind(
@@ -727,11 +550,18 @@ class TridentFxImporter:
             if isinstance(extra.type, tvm_ffi.monad.ResultType):
                 raise RuntimeError("grid scalar must be bound outside dispatch")
             dispatch_values.append(extra)
+        values = [runtime_values.get(name, bound_arguments.get(name)) for name in names]
+        for extra in extras:
+            values.append(_resolve_triton_binder_value("grid", extra))
         call_indices = tuple(
             (name, names.index(name)) for name in node.kwargs["kwargs"]
         )
-        constants = dict(_triton_constant_args(node))
-        site = td.DispatchSite(
+        constants = dict(
+            torch._higher_order_ops.triton_kernel_wrap.kernel_side_table.get_constant_args(
+                node.kwargs["constant_args_idx"]
+            )
+        )
+        site = DispatchSite(
             weakref.ref(self.owner),
             self.specialization_id,
             tuner,
@@ -742,114 +572,92 @@ class TridentFxImporter:
             call_indices,
             constants,
             f"trident.dispatch.{id(self.owner)}.{self.specialization_id}",
-            td.policy_fingerprint(tuner),
+            policy_fingerprint(tuner),
         )
-
-        def publish(result):
-            td.register_fallback(site, self.owner)
-            self.owner._dispatch_sites.append(site)
-            return result
-
-        def fallback():
-            return publish(td.emit_fallback_call(dispatch_values, site.fallback_name))
-
-        kinds = td.function_route_strategies(site)
-        if not kinds and static_kernel is None:
-            return fallback()
-        runtime_values = self.warmup_values[node.name]
-        values = [runtime_values.get(name, bound_arguments.get(name)) for name in names]
-        for extra in extras:
-            values.append(_resolve_triton_binder_value("grid", extra))
         best = getattr(wrapped, "best_config", None)
         config_idx = configs.index(best) if configs and best is not None else 0
-        spec = td.snapshot(site, values, config_idx, kernel=static_kernel)
-        if spec is None or not td.supported_launch(spec):
-            return fallback()
-
-        if static_kernel is not None:
-            if jit_fn.pre_run_hooks or td.launch_kind(spec):
-                return fallback()
-            guarded = []
-            for (_, value), guard in zip(
-                operands.values(), spec.specializations, strict=True
-            ):
-                if guard[0] != "constant":
-                    kind = dict(guard[1])["kind"]
-                    if kind not in td._native_kinds(str(value.type)):
-                        return fallback()
-                guarded.append((td.specialization_attr(guard), value))
-                if guard[0] == "variable_const":
-                    # Check equality without adding another kernel ABI argument.
-                    check = td.specialization_attr(("constant", guard[2]))
-                    guarded.append((check, value))
-            dimensions = launch_stack.bind(
-                launch_result_types, self.build_arguments(node.kwargs["grid"][0])
+        spec = snapshot(site, values, config_idx)
+        if spec is not None and not supported_launch(spec):
+            # Neither Host launch op supplies scratch or cooperative/PDL flags.
+            # Leave the ordinary dispatch with only its Python fallback.
+            logging.getLogger(__name__).debug(
+                "Unsupported launch metadata for %s", node.name
             )
-            launched = self._build_static_triton_launch(
-                node, static_kernel, dimensions, guarded, loc
-            )
-            self.owner._static_jit_fns.add(jit_fn)
-            # Static launch failure means specialization rejected before launch.
-            success, _ = tvm_ffi.monad.unpack(launched)
-            branch = scf.IfOp(success, [launched.type], has_else=True)
-            with ir.InsertionPoint(branch.then_block):
-                scf.yield_([launched])
-            with ir.InsertionPoint(branch.else_block):
-                scf.yield_([fallback()])
-            return branch.results[0]
-
-        config_indices = tuple(spec.config_indices)
-        indices = tuple(
-            i for i in range(len(dispatch_values)) if i not in config_indices
-        )
-        schema = td.ArgSchema(
-            indices,
-            tuple(
-                names[i] if i < len(names) else f"grid_{i - len(names)}"
-                for i in indices
-            ),
-            tuple(str(dispatch_values[i].type) for i in indices),
-            config_indices,
-        )
-        route_info = td.build_function_route_spec(
-            site,
-            spec,
-            dispatch_values,
-            values,
-            kinds,
-            site_name=f"s_{id(self.owner)}_{self.specialization_id}_{len(self.owner._dispatch_sites) + 1}",
-            fx_operands=fx_operands,
-        )
-        if route_info is None:
-            return fallback()
-        site.arg_schema = schema
-        site.seed_spec = spec
-        try:
-            grid_catalog = td.GridCatalog(site)
-            layout_catalog = td.LayoutCatalog(site)
-        except ValueError as exc:
-            logging.getLogger(__name__).debug("Cannot route %s: %s", node.name, exc)
-            site.arg_schema = site.seed_spec = None
-            return fallback()
-
-        route, site.seed_key = route_info
-        site.function_route_spec = route
-        site.grid_catalog = grid_catalog
-        site.layout_catalog = layout_catalog
+            spec = None
         site.device = triton.runtime.driver.active.get_current_device()
+        register_fallback(site, self.owner)
+        self.owner._dispatch_sites.append(site)
+        if spec is not None:
+            config_indices = tuple(spec.config_indices)
+            indices = tuple(
+                i for i in range(len(dispatch_values)) if i not in config_indices
+            )
+            schema = ArgSchema(
+                indices,
+                tuple(
+                    names[i] if i < len(names) else f"grid_{i - len(names)}"
+                    for i in indices
+                ),
+                tuple(str(dispatch_values[i].type) for i in indices),
+                config_indices,
+            )
+            route_info = build_function_route_spec(
+                site,
+                spec,
+                dispatch_values,
+                values,
+                site_name=f"s_{id(self.owner)}_{self.specialization_id}_{len(self.owner._dispatch_sites)}",
+                fx_operands=fx_operands,
+            )
+            if route_info is not None:
+                site.arg_schema = schema
+                site.seed_spec = spec
+                try:
+                    grid_catalog = GridCatalog(site)
+                    layout_catalog = LayoutCatalog(site)
+                except ValueError as exc:
+                    logging.getLogger(__name__).debug(
+                        "Cannot route %s: %s", node.name, exc
+                    )
+                    site.arg_schema = site.seed_spec = None
+                    route_info = None
+            if route_info is not None:
+                route, key = route_info
+                site.function_route_spec = route
+                site.grid_catalog = grid_catalog
+                site.layout_catalog = layout_catalog
+                site.seed_key = key
+                dispatch = tvm_ffi.api.TritonDispatchOp(
+                    tvm_ffi.monad.ResultType.get(tvm_ffi.abi.NoneType.get()),
+                    dispatch_values,
+                    ir.ArrayAttr.get([]),
+                    2,
+                    functionRoute=function_route_attr(route),
+                    loc=loc,
+                )
+                emit_function_route_fallback(
+                    dispatch, dispatch_values, site.fallback_name, len(route.fields)
+                )
+                emit_dynamic_hit_region(
+                    dispatch, dispatch_values, site, grid_catalog, layout_catalog
+                )
+                return dispatch.result
+            site.cases.append(spec)
+            insert_binary(self.module, spec)
+        cases = ir.ArrayAttr.get(
+            [ir.ArrayAttr.get([clause_attr(spec)])] if spec is not None else []
+        )
         dispatch = tvm_ffi.api.TritonDispatchOp(
             tvm_ffi.monad.ResultType.get(tvm_ffi.abi.NoneType.get()),
             dispatch_values,
-            td.function_route_attr(route),
+            cases,
+            len(site.cases) + 1,
             loc=loc,
         )
-        td.emit_function_route_fallback(
-            dispatch, dispatch_values, site.fallback_name, len(route.fields)
-        )
-        td.emit_dynamic_hit_region(
-            dispatch, dispatch_values, site, grid_catalog, layout_catalog
-        )
-        return publish(dispatch.result)
+        if spec is not None:
+            emit_case(dispatch, 0, dispatch_values, spec)
+        emit_fallback(dispatch, dispatch_values, site.fallback_name)
+        return dispatch.result
 
     def symbolic(self, expression: sympy.Basic) -> ir.Value:
         operations: dict[
@@ -1103,8 +911,301 @@ class TridentFxImporter:
                             else:
                                 value = tuple(bound_results)
                     elif isinstance(target, torch._ops.HigherOrderOperator):
-                        if is_triton_launch(node):
-                            value = self._visit_triton_launch(node)
+                        if target.__name__ in (
+                            "triton_kernel_wrapper_functional",
+                            "triton_kernel_wrapper_mutation",
+                        ):
+                            loc = ir.Location.current
+                            knodes = cast(dict[str, Any], node.kwargs["kwargs"])
+                            constant_args_idx: int = node.kwargs["constant_args_idx"]
+                            constant_args = cast(
+                                dict[str, Any],
+                                torch._higher_order_ops.triton_kernel_wrap.kernel_side_table.get_constant_args(
+                                    constant_args_idx
+                                ),
+                            )
+                            kernel_idx: int = node.kwargs["kernel_idx"]
+                            function: triton.KernelInterface = torch._higher_order_ops.triton_kernel_wrap.kernel_side_table.get_kernel(
+                                kernel_idx
+                            )
+                            device = triton.runtime.driver.active.get_current_device()
+                            configs: list[triton.Config] = getattr(
+                                function, "configs", []
+                            )
+                            best_config: triton.Config | None = getattr(
+                                function, "best_config", None
+                            )
+                            while not isinstance(function, triton.JITFunction):
+                                function = function.fn
+                            (
+                                kernel_cache,
+                                kernel_key_cache,
+                                _,
+                                _,
+                                binder,
+                            ) = function.device_caches[device]
+                            binder_values = {
+                                **knodes,
+                                **constant_args,
+                            }
+                            binder_args = {
+                                parameter.name: _resolve_triton_binder_value(
+                                    parameter.name,
+                                    binder_values[parameter.name],
+                                )
+                                for parameter in function.params
+                                if parameter.name in binder_values
+                            }
+                            config_kwargs = (
+                                {} if best_config is None else best_config.all_kwargs()
+                            )
+                            runtime_kwargs = {
+                                "debug": binder_args.get("debug", function.debug)
+                                or triton.knobs.runtime.debug,
+                                "instrumentation_mode": triton.knobs.compilation.instrumentation_mode,
+                            }
+                            (
+                                bound_arguments,
+                                specialization,
+                                options,
+                            ) = binder(
+                                **binder_args,
+                                **config_kwargs,
+                                **runtime_kwargs,
+                            )
+                            key: str = triton.runtime.jit.compute_cache_key(
+                                kernel_key_cache,
+                                specialization,
+                                options,
+                            )
+                            kernel: triton.compiler.CompiledKernel | None = (
+                                kernel_cache.get(key)
+                            )
+                            assert kernel is not None, (
+                                f"failed to get compiled Triton kernel for {node.name}"
+                            )
+                            grids = node.kwargs["grid"]
+                            if len(grids) > 1 and configs and best_config is not None:
+                                grid = grids[configs.index(best_config)]
+                            else:
+                                [grid] = grids
+                            arguments = cast(dict[str, Any], node.kwargs["kwargs"])
+                            output_names: list[str] = node.kwargs.get(
+                                "tensors_to_clone", []
+                            )
+                            specifications: dict[str, tuple[ir.Attribute, Any]] = {}
+                            for parameter, (
+                                triton_type,
+                                descriptor,
+                            ), (
+                                compiled_name,
+                                compiled_type,
+                            ) in zip(
+                                function.params,
+                                specialization,
+                                kernel.src.signature.items(),
+                                strict=True,
+                            ):
+                                name = parameter.name
+                                assert (compiled_name, compiled_type) == (
+                                    name,
+                                    triton_type,
+                                ), (
+                                    f"compiled Triton signature does not match its source parameter order: expected {(name, triton_type)!r}, got {(compiled_name, compiled_type)!r}"
+                                )
+                                if triton_type == "constexpr":
+                                    constexpr_value = _constant_value_attribute(
+                                        descriptor, name
+                                    )
+                                    specialization_attr = ir.Attribute.parse(
+                                        f"#tvm_ffi_api.constant_specialization<value = {constexpr_value}>"
+                                    )
+                                else:
+                                    if triton_type.startswith("*"):
+                                        abi_type = "!llvm.ptr"
+                                    elif triton_type in {
+                                        "i1",
+                                        "i16",
+                                        "i32",
+                                        "i64",
+                                        "i8",
+                                        "u1",
+                                        "u16",
+                                        "u32",
+                                        "u64",
+                                        "u8",
+                                    }:
+                                        abi_type = f"i{triton_type.removeprefix('i').removeprefix('u')}"
+                                    elif triton_type in {"fp32", "fp64"}:
+                                        abi_type = f"f{triton_type.removeprefix('fp')}"
+                                    else:
+                                        raise RuntimeError(
+                                            f"unsupported Triton argument type: {triton_type}"
+                                        )
+                                    divisibility = (
+                                        ", divisibility = 16"
+                                        if descriptor == "D"
+                                        else ""
+                                    )
+                                    specialization_attr = ir.Attribute.parse(
+                                        f"#tvm_ffi_api.variable_specialization<kind = {abi_type}{divisibility}>"
+                                    )
+                                if name in arguments:
+                                    operand = arguments[name]
+                                elif name in bound_arguments:
+                                    operand = bound_arguments[name]
+                                else:
+                                    raise RuntimeError(
+                                        f"missing runtime argument for {name} of type {triton_type}"
+                                    )
+                                specifications[name] = (
+                                    specialization_attr,
+                                    operand,
+                                )
+
+                            kernel_result_types = _make_result_types(
+                                tvm_ffi.api.TensorType.get() for _ in output_names
+                            )
+                            with BindScope(
+                                kernel_result_types,
+                                self.build_arguments(
+                                    [value for _, value in specifications.values()]
+                                ),
+                            ) as scope:
+                                payloads = scope.arguments
+                                operands = {
+                                    name: (attribute, value)
+                                    for (
+                                        name,
+                                        (attribute, _),
+                                    ), value in zip(
+                                        specifications.items(),
+                                        payloads if specifications else (),
+                                        strict=True,
+                                    )
+                                }
+                                launch_result_types = _make_result_types(
+                                    tvm_ffi.api.TensorType.get() for _ in output_names
+                                )
+                                operands = {**operands}
+                                with ScopeStack() as launch_stack:
+                                    for name in output_names:
+                                        attribute, value = operands[name]
+                                        [tensor] = launch_stack.bind(
+                                            launch_result_types,
+                                            checked_call(
+                                                "trident.aten.clone",
+                                                [value, constant(None)],
+                                                tvm_ffi.api.TensorType.get(),
+                                            ),
+                                        )
+                                        operands[name] = (
+                                            attribute,
+                                            tensor,
+                                        )
+                                    if self.dispatch_enabled:
+                                        launched = self.build_triton_dispatch(
+                                            node,
+                                            operands,
+                                            specifications,
+                                            bound_arguments,
+                                            function,
+                                            loc,
+                                            launch_stack,
+                                            launch_result_types,
+                                        )
+                                    else:
+                                        dimensions = launch_stack.bind(
+                                            launch_result_types,
+                                            self.build_arguments(grid),
+                                        )
+                                        cubin = kernel.asm["cubin"]
+                                        binary_name = f"_trident_s{self.specialization_id}_{node.name}"
+                                        module_op = self.module.operation
+                                        module_op.attributes["gpu.container_module"] = (
+                                            ir.UnitAttr.get()
+                                        )
+                                        if all(
+                                            not isinstance(op, gpu.BinaryOp)
+                                            or op.sym_name != binary_name
+                                            for op in self.module.body.operations
+                                        ):
+                                            cubin_mlir: str = "".join(
+                                                f"\\{byte:02X}" for byte in cubin
+                                            )
+                                            gpu_object = ir.Attribute.parse(
+                                                f'#gpu.object<#nvvm.target<chip = "sm_{kernel.metadata.target.arch}">, '
+                                                f'"{cubin_mlir}">'
+                                            )
+                                            with ir.InsertionPoint(self.module.body):
+                                                gpu.binary(
+                                                    binary_name,
+                                                    ir.ArrayAttr.get([gpu_object]),
+                                                    offloading_handler=ir.Attribute.parse(
+                                                        "#gpu.select_object"
+                                                    ),
+                                                    loc=loc,
+                                                )
+                                        symbol = ir.Attribute.parse(
+                                            f"@{binary_name}::@{kernel.metadata.name}"
+                                        )
+                                        launched = tvm_ffi.api.kernel_launch(
+                                            tvm_ffi.monad.ResultType.get(
+                                                tvm_ffi.abi.NoneType.get()
+                                            ),
+                                            symbol,
+                                            *(native(value) for value in dimensions),
+                                            native(
+                                                constant(
+                                                    kernel.metadata.num_warps
+                                                    * kernel.metadata.warp_size
+                                                )
+                                            ),
+                                            native(constant(1)),
+                                            native(constant(1)),
+                                            [value for _, value in operands.values()],
+                                            ir.ArrayAttr.get(
+                                                [
+                                                    attribute
+                                                    for attribute, _ in operands.values()
+                                                ]
+                                            ),
+                                            dynamic_shared_memory_size=arith.trunci(
+                                                ir.IntegerType.get_signless(32),
+                                                native(
+                                                    constant(kernel.metadata.shared)
+                                                ),
+                                                loc=loc,
+                                            ),
+                                            loc=loc,
+                                        )
+                                    launch_stack.bind(launch_result_types, [launched])
+                                    launch_outputs = [
+                                        value
+                                        for _, value in (
+                                            operands[name] for name in output_names
+                                        )
+                                    ]
+                                    yielded = launch_stack.yield_(
+                                        [
+                                            pure(value)
+                                            for value in launch_outputs
+                                            or [constant(None)]
+                                        ]
+                                    )
+                                scope.yield_(yielded)
+                                bound_results = scope.results
+                            if output_names:
+                                value = dict(
+                                    zip(
+                                        output_names,
+                                        bound_results,
+                                        strict=True,
+                                    )
+                                )
+                            else:
+                                [result] = bound_results
+                                value = result
                         elif target.__name__ == "cond":
                             (
                                 predicate,

@@ -1,7 +1,7 @@
 # Part of the Trident project, under the MIT License.
 # SPDX-License-Identifier: MIT
 
-"""CPU regressions for launch route publication, ownership, and fallback."""
+"""CPU regressions for function route publication, ownership, and fallback."""
 
 import gc
 import weakref
@@ -38,7 +38,6 @@ from trident.triton_dispatch import (
     build_function_route_spec,
     _operand_jit_compatible,
     function_route_attr,
-    function_route_strategies,
     build_tuner_guard,
     canonical_body_key,
     eligible,
@@ -104,7 +103,7 @@ def record_for(site, spec):
     )
 
 
-class LaunchRouteUnitTest(unittest.TestCase):
+class FunctionMapUnitTest(unittest.TestCase):
     def build_route(
         self,
         strategies,
@@ -152,14 +151,7 @@ class LaunchRouteUnitTest(unittest.TestCase):
         with ir.Context() as ctx:
             register_all_dialects(ctx)
             with patch("trident.triton_dispatch.eligible", return_value=True):
-                info = build_function_route_spec(
-                    site,
-                    spec,
-                    dynamic,
-                    observed,
-                    function_route_strategies(site),
-                    "unit",
-                )
+                info = build_function_route_spec(site, spec, dynamic, observed, "unit")
         return site, spec, info
 
     def test_grid_catalog_preserves_recipes_and_grid_only_slots(self):
@@ -377,9 +369,7 @@ class LaunchRouteUnitTest(unittest.TestCase):
                 (),
             )
             self.assertEqual(route.sanitized_site, "encoded.736974652d6e616d65")
-            attr = str(function_route_attr(route))
-            self.assertIn('site = "site-name"', attr)
-            self.assertIn("residual_guards = []>", attr)
+            self.assertIn("residual_guards = []>", str(function_route_attr(route)))
 
     def test_integer_abi_limits_tuner_and_jit_fields(self):
         specializations = (
@@ -642,7 +632,6 @@ class LaunchRouteUnitTest(unittest.TestCase):
                         spec,
                         [dynamic] * 3,
                         observed,
-                        function_route_strategies(site),
                         "unit",
                         fx_operands=fx_operands,
                     )
@@ -684,14 +673,14 @@ class LaunchRouteUnitTest(unittest.TestCase):
         site.arg_schema = replace(site.arg_schema, dispatch_indices=(1,))
         assert key != canonical_body_key(site, spec)
 
-    def fallback_site(self, route):
+    def test_residual_fallback_does_not_capture_or_set_pending(self):
         gm = TridentGraphModule(lambda x: x)
         launch = Mock(return_value=None)
         entry = Mock()
         entry.__getitem__ = Mock(return_value=launch)
         site = SimpleNamespace(
             fallback_call_count=0,
-            function_route_spec=route,
+            function_route_spec=make_site().function_route_spec,
             call_indices=(("x", 0),),
             call_constants={},
             source_tuner=None,
@@ -699,19 +688,6 @@ class LaunchRouteUnitTest(unittest.TestCase):
             configs=(),
             owner=weakref.ref(gm),
         )
-        return gm, site, launch
-
-    def test_unrouted_fallback_never_learns(self):
-        gm, site, launch = self.fallback_site(None)
-        with patch("trident.triton_dispatch.snapshot") as capture:
-            execute_fallback(site, 42)
-        launch.assert_called_once_with(x=42)
-        capture.assert_not_called()
-        self.assertIsNone(gm._pending_dispatch_update)
-        self.assertEqual(site.fallback_call_count, 1)
-
-    def test_residual_fallback_does_not_capture_or_set_pending(self):
-        gm, site, launch = self.fallback_site(make_site().function_route_spec)
         with patch("trident.triton_dispatch.snapshot") as capture:
             execute_fallback(site, 42, False, 0)
             launch.assert_called_once_with(x=42)
@@ -737,7 +713,7 @@ class LaunchRouteUnitTest(unittest.TestCase):
         version.installer.assert_called_once_with(91, record.payload)
         assert version.routes == {(90,): record, (91,): record}
 
-    def test_conflict_clears_routes_and_disables_future_installs(self):
+    def test_conflict_clears_map_and_disables_future_installs(self):
         gm, site, spec = TridentGraphModule(lambda x: x), make_site(), make_spec()
         version = site.active_function_version
         record = record_for(site, spec)
@@ -976,7 +952,7 @@ class LaunchRouteUnitTest(unittest.TestCase):
                 gm.executor = gm.compile
                 gc.collect()
                 assert old() is keep_alive_object
-                gm._pending_dispatch_update = (None,) * 5
+                gm._pending_dispatch_update = (None, None, None)
                 return value
 
             return execute
@@ -996,13 +972,13 @@ class LaunchRouteUnitTest(unittest.TestCase):
             patch("trident.backend.runtime", fake_runtime),
         ):
             gm.stub_compile()
-        with patch.object(gm, "_commit_function_route_update", side_effect=commit):
+        with patch.object(gm, "_commit_dispatch_update", side_effect=commit):
             assert gm(42) == 42
         gc.collect()
         assert events == ["committed", "destroyed"]
         assert gm._pending_dispatch_update is None
 
-    def check_partial_host_initialization_clears_unpublished_routes(self, failure):
+    def check_partial_host_initialization_clears_unpublished_map(self, failure):
         gm, site, spec = TridentGraphModule(lambda x: x), make_site(), make_spec()
         site.host_id = 0
         site.function_route_spec = FunctionRouteSpec(
@@ -1048,10 +1024,10 @@ class LaunchRouteUnitTest(unittest.TestCase):
         self.check_failed_update_does_not_publish_or_execute_again("install")
 
     def test_partial_host_seed_failure(self):
-        self.check_partial_host_initialization_clears_unpublished_routes("seed")
+        self.check_partial_host_initialization_clears_unpublished_map("seed")
 
     def test_partial_host_symbol_failure(self):
-        self.check_partial_host_initialization_clears_unpublished_routes("symbol")
+        self.check_partial_host_initialization_clears_unpublished_map("symbol")
 
     def test_retained_init_traceback_does_not_pin_unpublished_engines(self):
         gm, site, spec = TridentGraphModule(lambda x: x), make_site(), make_spec()

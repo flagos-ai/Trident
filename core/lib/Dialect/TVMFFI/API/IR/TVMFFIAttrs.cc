@@ -231,24 +231,23 @@ mlir::Attribute VariableSpecializationAttr::parse(mlir::AsmParser &parser,
 }
 
 void VariableSpecializationAttr::print(mlir::AsmPrinter &printer) const {
-  auto printInteger = [&](llvm::StringRef name, auto value,
-                          decltype(value) defaultValue) {
-    if (value != defaultValue)
-      printer << ", " << name << " = " << value;
-  };
-  auto printFlag = [&](llvm::StringRef name, bool enabled) {
-    if (enabled)
-      printer << ", " << name << " = true";
-  };
   printer << "<kind = " << getKind();
-  printInteger("divisibility", getDivisibility(), 1);
-  printFlag("is_unsigned", getIsUnsigned());
-  printInteger("dtype_code", getDtypeCode(), -1);
-  printInteger("dtype_bits", getDtypeBits(), 0);
-  printInteger("dtype_lanes", getDtypeLanes(), 0);
-  printFlag("exclude_one", getExcludeOne());
-  printInteger("not_divisible", getNotDivisible(), 1);
-  printFlag("exclude_i32", getExcludeI32());
+  if (getDivisibility() != 1)
+    printer << ", divisibility = " << getDivisibility();
+  if (getIsUnsigned())
+    printer << ", is_unsigned = true";
+  if (getDtypeCode() != -1)
+    printer << ", dtype_code = " << getDtypeCode();
+  if (getDtypeBits() != 0)
+    printer << ", dtype_bits = " << getDtypeBits();
+  if (getDtypeLanes() != 0)
+    printer << ", dtype_lanes = " << getDtypeLanes();
+  if (getExcludeOne())
+    printer << ", exclude_one = true";
+  if (getNotDivisible() != 1)
+    printer << ", not_divisible = " << getNotDivisible();
+  if (getExcludeI32())
+    printer << ", exclude_i32 = true";
   printer << ">";
 }
 
@@ -288,11 +287,8 @@ mlir::Value VariableSpecializationAttr::buildCheck(mlir::OpBuilder &builder,
                                                    mlir::Value source) const {
   if (mlir::isa<mlir::FloatType, tvm_ffi::abi::FloatType>(source.getType()))
     return {};
-  const uint64_t divisibility = getDivisibility();
-  const uint64_t notDivisible = getNotDivisible();
-  const bool checkDivisibility = divisibility != 1 || notDivisible != 1;
   if (mlir::isa<mlir::LLVM::LLVMPointerType>(source.getType()) &&
-      !checkDivisibility)
+      getDivisibility() == 1 && getNotDivisible() == 1)
     return {};
   mlir::Value condition;
   auto combine = [&](mlir::Value check) {
@@ -301,14 +297,18 @@ mlir::Value VariableSpecializationAttr::buildCheck(mlir::OpBuilder &builder,
                         .getResult()
                   : check;
   };
-  auto compare = [&](mlir::Value value, mlir::arith::CmpIPredicate predicate,
-                     int64_t bound, unsigned width = 64) -> mlir::Value {
-    auto c = mlir::arith::ConstantIntOp::create(builder, loc, bound, width);
-    return mlir::arith::CmpIOp::create(builder, loc, predicate, value, c);
+  auto constant = [&](int64_t value) -> mlir::Value {
+    return mlir::arith::ConstantIntOp::create(builder, loc, value, 64);
   };
+  auto compare = [&](mlir::Value value, mlir::arith::CmpIPredicate predicate,
+                     int64_t bound) -> mlir::Value {
+    return mlir::arith::CmpIOp::create(builder, loc, predicate, value,
+                                       constant(bound));
+  };
+  bool pointer = false;
   mlir::Value value = source;
   if (mlir::isa<TensorType, tvm_ffi::abi::TensorType>(source.getType())) {
-    if (getDtypeBits() == 0 && !checkDivisibility)
+    if (getDtypeBits() == 0 && getDivisibility() == 1 && getNotDivisible() == 1)
       return {};
     auto objectType = tvm_ffi::abi::ObjectType::get(builder.getContext());
     mlir::Value object =
@@ -325,19 +325,21 @@ mlir::Value VariableSpecializationAttr::buildCheck(mlir::OpBuilder &builder,
                                   getDtypeLanes()};
       for (auto [field, expected] :
            llvm::zip(dtype.getResults(), expectedFields)) {
-        combine(
-            compare(field, mlir::arith::CmpIPredicate::eq, expected,
-                    mlir::cast<mlir::IntegerType>(field.getType()).getWidth()));
+        auto c = mlir::arith::ConstantIntOp::create(
+            builder, loc, expected,
+            mlir::cast<mlir::IntegerType>(field.getType()).getWidth());
+        combine(mlir::arith::CmpIOp::create(
+            builder, loc, mlir::arith::CmpIPredicate::eq, field, c));
       }
     }
-    if (!checkDivisibility)
+    if (getDivisibility() == 1 && getNotDivisible() == 1)
       return condition;
     value = dlpack::TensorDataOp::create(
         builder, loc, mlir::LLVM::LLVMPointerType::get(builder.getContext()),
         tensor);
   }
-  const bool pointer = mlir::isa<mlir::LLVM::LLVMPointerType>(value.getType());
-  if (pointer) {
+  if (mlir::isa<mlir::LLVM::LLVMPointerType>(value.getType())) {
+    pointer = true;
     value = mlir::LLVM::PtrToIntOp::create(builder, loc, builder.getI64Type(),
                                            value);
   } else {
@@ -346,14 +348,14 @@ mlir::Value VariableSpecializationAttr::buildCheck(mlir::OpBuilder &builder,
       return {};
     bool wasBool = value.getType().isInteger(1);
     if (wasBool) {
-      if (getExcludeOne() || divisibility > 1 || notDivisible > 1)
+      if (getExcludeOne() || getDivisibility() > 1 || getNotDivisible() > 1)
         value = mlir::arith::ExtUIOp::create(builder, loc, builder.getI64Type(),
                                              value);
       else
         return {};
     }
     if (value.getType().isInteger(64)) {
-      if (auto kind = mlir::dyn_cast<mlir::IntegerType>(getTargetType());
+      if (auto kind = mlir::dyn_cast<mlir::IntegerType>(getKind().getValue());
           kind && !wasBool) {
         unsigned width = kind.getWidth();
         if (getIsUnsigned()) {
@@ -379,8 +381,8 @@ mlir::Value VariableSpecializationAttr::buildCheck(mlir::OpBuilder &builder,
   }
   for (auto [divisor, predicate] :
        {std::pair<uint64_t, mlir::arith::CmpIPredicate>{
-            divisibility, mlir::arith::CmpIPredicate::eq},
-        {notDivisible, mlir::arith::CmpIPredicate::ne}}) {
+            getDivisibility(), mlir::arith::CmpIPredicate::eq},
+        {getNotDivisible(), mlir::arith::CmpIPredicate::ne}}) {
     if (divisor <= 1)
       continue;
     // A positive uint64 divisor outside the signed range cannot be passed
@@ -398,13 +400,13 @@ mlir::Value VariableSpecializationAttr::buildCheck(mlir::OpBuilder &builder,
       combine(divisible);
       continue;
     }
-    auto divisorValue = mlir::arith::ConstantIntOp::create(
-        builder, loc, static_cast<int64_t>(divisor), 64);
     mlir::Value remainder =
         pointer
-            ? mlir::arith::RemUIOp::create(builder, loc, value, divisorValue)
+            ? mlir::arith::RemUIOp::create(
+                  builder, loc, value, constant(static_cast<int64_t>(divisor)))
                   .getResult()
-            : mlir::arith::RemSIOp::create(builder, loc, value, divisorValue)
+            : mlir::arith::RemSIOp::create(
+                  builder, loc, value, constant(static_cast<int64_t>(divisor)))
                   .getResult();
     combine(compare(remainder, predicate, 0));
   }

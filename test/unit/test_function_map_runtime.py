@@ -1,6 +1,6 @@
 # Part of the Trident project, under the MIT License.
 # SPDX-License-Identifier: MIT
-"""CPU execution of lowered launch routes and packed installer ABI."""
+"""CPU execution of lowered function routes and packed installer ABI."""
 
 import ctypes
 import gc
@@ -52,7 +52,7 @@ def compile_host(
     seed_specs=None,
 ):
     """Build a CPU Host through the same lowering used by CUDA Hosts."""
-    name = f"test.launch_routes.{id(fallback)}"
+    name = f"test.function_map.{id(fallback)}"
     runtime.register_global_func(name, fallback, override=True)
     ctx = ir.Context()
     register_all_dialects(ctx)
@@ -75,7 +75,7 @@ def compile_host(
         module {
           tvm_ffi_api.func @host($args) -> !tvm_ffi_api.any {
             %r = tvm_ffi_api.triton_dispatch ($operands) : ($types)
-              function_route = $attribute -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
+              cases = [] function_route = $attribute -> !tvm_ffi_monad.result<!tvm_ffi_abi.none> regions {
             ^bb0(%learn: i1, $words):
               %l = tvm_ffi_abi.to %learn : i1 -> !tvm_ffi_abi.bool
               $boxing
@@ -141,7 +141,9 @@ def compile_host(
             dispatch = tvm_ffi.api.TritonDispatchOp(
                 original.result.type,
                 original.operands,
-                function_route_attr(route),
+                ir.ArrayAttr.get([]),
+                2,
+                functionRoute=function_route_attr(route),
             )
         original.regions[0].blocks[0].append_to(dispatch.regions[0])
         original.result.replace_all_uses_with(dispatch.result)
@@ -193,15 +195,13 @@ def compile_host(
         if on_destroy is not None:
             lowered, count = re.subn(
                 r"(llvm.call @trident_route_destroy\([^\n]+)",
-                r"\1\n    llvm.call @test_launch_routes_destroyed() : () -> ()",
+                r"\1\n    llvm.call @test_function_map_destroyed() : () -> ()",
                 lowered,
             )
             assert count == 1
             module = ir.Module.parse(
                 lowered.replace(
-                    "module {",
-                    "module {\n llvm.func @test_launch_routes_destroyed()",
-                    1,
+                    "module {", "module {\n llvm.func @test_function_map_destroyed()", 1
                 )
             )
 
@@ -236,7 +236,7 @@ def compile_host(
         )
         if on_destroy is not None:
             engine.raw_register_runtime(
-                "test_launch_routes_destroyed", ctypes.cast(on_destroy, ctypes.c_void_p)
+                "test_function_map_destroyed", ctypes.cast(on_destroy, ctypes.c_void_p)
             )
         engine.raw_register_runtime("test_launch", ctypes.cast(launch, ctypes.c_void_p))
         engine.raw_register_runtime("test_device", ctypes.cast(device, ctypes.c_void_p))
@@ -251,7 +251,7 @@ def compile_host(
     return functions, lowered
 
 
-class LaunchRouteRuntimeTest(unittest.TestCase):
+class FunctionMapRuntimeTest(unittest.TestCase):
     def test_python_native_word_parity_boundaries_and_random(self):
         lo, hi = -(1 << 31), (1 << 31) - 1
         route = FunctionRouteSpec(
