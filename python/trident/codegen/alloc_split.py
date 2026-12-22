@@ -1,0 +1,327 @@
+# Part of the Trident project, under the MIT License.
+# SPDX-License-Identifier: MIT
+
+"""Split ``torch.empty`` into an eager public wrapper plus a Trident kernel."""
+
+from __future__ import annotations
+
+import ast
+import copy
+import inspect
+import sys
+import json
+import os
+import textwrap
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final
+
+ALLOC_CALL_WHITELIST: Final[frozenset[tuple[tuple[str, ...], str]]] = frozenset(
+    {
+        (("torch",), "empty"),
+        (("torch",), "empty_like"),
+        (("torch",), "new_empty"),
+    }
+)
+
+DEVICE_SCOPE_WHITELIST: Final[frozenset[tuple[tuple[str, ...], str]]] = frozenset(
+    {
+        (("torch_device_fn",), "device"),
+    }
+)
+
+DEVICE_ARG_NAMES: Final[frozenset[str]] = frozenset({"device"})
+
+
+def alloc_split_enabled() -> bool:
+    raw = os.environ.get("TRIDENT_ALLOC_SPLIT", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def codegen_dump_dir() -> Path | None:
+    raw = os.environ.get("TRIDENT_CODEGEN_DUMP_DIR", "").strip()
+    if not raw:
+        return None
+    return Path(raw).expanduser().resolve()
+
+
+def _attr_chain(node: ast.AST) -> tuple[str, ...] | None:
+    parts: list[str] = []
+    current: ast.AST | None = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+        return tuple(reversed(parts))
+    return None
+
+
+def _call_whitelist_key(func: ast.AST) -> tuple[tuple[str, ...], str] | None:
+    if isinstance(func, ast.Attribute):
+        chain = _attr_chain(func)
+        if chain is None:
+            return None
+        *module, name = chain
+        return (tuple(module), name)
+    if isinstance(func, ast.Name):
+        return ((), func.id)
+    return None
+
+
+def _is_whitelisted_alloc(call: ast.Call) -> bool:
+    key = _call_whitelist_key(call.func)
+    return key is not None and key in ALLOC_CALL_WHITELIST
+
+
+@dataclass(frozen=True)
+class _AllocSite:
+    out_name: str
+    empty_call: ast.Call
+    index: int
+
+
+def _find_alloc_site(body: Sequence[ast.stmt]) -> _AllocSite | None:
+    for index, statement in enumerate(body):
+        if not isinstance(statement, ast.Assign):
+            continue
+        if len(statement.targets) != 1 or not isinstance(statement.targets[0], ast.Name):
+            continue
+        if not isinstance(statement.value, ast.Call):
+            continue
+        if not _is_whitelisted_alloc(statement.value):
+            continue
+        return _AllocSite(
+            out_name=statement.targets[0].id,
+            empty_call=copy.deepcopy(statement.value),
+            index=index,
+        )
+    return None
+
+
+class _NameUseCollector(ast.NodeVisitor):
+    def __init__(self, skip: frozenset[str]) -> None:
+        self.names: set[str] = set()
+        self._skip = skip
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Load) and node.id not in self._skip:
+            self.names.add(node.id)
+
+
+def _names_read_in_body(body: Sequence[ast.stmt], skip: frozenset[str]) -> set[str]:
+    collector = _NameUseCollector(skip)
+    for statement in body:
+        collector.visit(statement)
+    return collector.names
+
+
+class _DeviceScopeRewriter(ast.NodeTransformer):
+    def __init__(self, out_name: str) -> None:
+        self._out_name = out_name
+
+    def visit_With(self, node: ast.With) -> ast.AST:
+        self.generic_visit(node)
+        for item in node.items:
+            call = item.context_expr
+            if not isinstance(call, ast.Call):
+                continue
+            key = _call_whitelist_key(call.func)
+            if key is None or key not in DEVICE_SCOPE_WHITELIST:
+                continue
+            new_args: list[ast.expr] = []
+            for argument in call.args:
+                if isinstance(argument, ast.Name) and argument.id in DEVICE_ARG_NAMES:
+                    new_args.append(self._out_device_expr())
+                else:
+                    new_args.append(argument)
+            call.args = new_args
+        return node
+
+    def _out_device_expr(self) -> ast.Attribute:
+        return ast.Attribute(
+            value=ast.Name(id=self._out_name, ctx=ast.Load()),
+            attr="device",
+            ctx=ast.Load(),
+        )
+
+
+def _make_function_def(
+    *,
+    name: str,
+    args: ast.arguments,
+    body: list[ast.stmt],
+    decorator_list: list[ast.expr] | None = None,
+    returns: ast.expr | None = None,
+    type_params: list[Any] | None = None,
+) -> ast.FunctionDef:
+    fields: dict[str, Any] = {
+        "name": name,
+        "args": args,
+        "body": body,
+        "decorator_list": decorator_list or [],
+        "returns": returns,
+    }
+    if sys.version_info >= (3, 12):
+        fields["type_params"] = type_params or []
+    return ast.FunctionDef(**fields)
+
+
+def _param_names(func_def: ast.FunctionDef) -> list[str]:
+    args = func_def.args
+    names: list[str] = []
+    names.extend(arg.arg for arg in args.posonlyargs)
+    names.extend(arg.arg for arg in args.args)
+    names.extend(arg.arg for arg in args.kwonlyargs)
+    return names
+
+
+def _build_kernel_def(
+    func_def: ast.FunctionDef,
+    *,
+    site: _AllocSite,
+    kernel_name: str,
+) -> ast.FunctionDef:
+    kernel_tail = copy.deepcopy(func_def.body[site.index + 1 :])
+    rewriter = _DeviceScopeRewriter(site.out_name)
+    kernel_body = rewriter.visit(ast.Module(body=kernel_tail, type_ignores=[])).body  # type: ignore[union-attr]
+    used = _names_read_in_body(kernel_body, frozenset({site.out_name}))
+    ordered = [name for name in _param_names(func_def) if name in used]
+    arg_names = [*ordered, site.out_name]
+    return _make_function_def(
+        name=kernel_name,
+        args=ast.arguments(
+            posonlyargs=[],
+            args=[ast.arg(arg=name) for name in arg_names],
+            kwonlyargs=[],
+            kw_defaults=[],
+            defaults=[],
+            vararg=None,
+            kwarg=None,
+        ),
+        body=kernel_body,
+    )
+
+
+def _build_public_def(
+    func_def: ast.FunctionDef,
+    *,
+    site: _AllocSite,
+    kernel_name: str,
+    kernel_arg_names: Sequence[str],
+) -> ast.FunctionDef:
+    prelude = copy.deepcopy(func_def.body[: site.index])
+    empty_stmt = ast.Assign(
+        targets=[ast.Name(id=site.out_name, ctx=ast.Store())],
+        value=copy.deepcopy(site.empty_call),
+    )
+    call = ast.Call(
+        func=ast.Name(id=kernel_name, ctx=ast.Load()),
+        args=[ast.Name(id=name, ctx=ast.Load()) for name in kernel_arg_names],
+        keywords=[],
+    )
+    return _make_function_def(
+        name=func_def.name,
+        args=copy.deepcopy(func_def.args),
+        body=[*prelude, empty_stmt, ast.Return(value=call)],
+        returns=func_def.returns,
+        type_params=getattr(func_def, "type_params", None),
+    )
+
+
+def _compile_function(
+    func_def: ast.FunctionDef,
+    *,
+    globals_: dict[str, Any],
+) -> Callable[..., Any]:
+    module = ast.Module(body=[func_def], type_ignores=[])
+    ast.fix_missing_locations(module)
+    code = compile(module, "<trident-codegen>", "exec")
+    namespace: dict[str, Any] = dict(globals_)
+    exec(code, namespace)  # noqa: S102
+    return namespace[func_def.name]
+
+
+@dataclass(frozen=True)
+class AllocSplitResult:
+    original_name: str
+    public_name: str
+    kernel_name: str
+    public_fn: Callable[..., Any]
+    kernel_fn: Callable[..., Any]
+    public_source: str
+    kernel_source: str
+
+    def to_manifest(self) -> dict[str, Any]:
+        return {
+            "kernel_name": self.kernel_name,
+            "original_name": self.original_name,
+            "public_name": self.public_name,
+        }
+
+
+def try_alloc_split_codegen(fn: Callable[..., Any]) -> AllocSplitResult | None:
+    try:
+        raw_source = inspect.getsource(fn)
+    except (OSError, TypeError):
+        return None
+    source = textwrap.dedent(raw_source)
+    tree = ast.parse(source)
+    func_def = next(
+        (node for node in tree.body if isinstance(node, ast.FunctionDef)),
+        None,
+    )
+    if func_def is None:
+        return None
+    site = _find_alloc_site(func_def.body)
+    if site is None:
+        return None
+
+    kernel_name = f"_trident_{func_def.name}_kernel"
+    kernel_def = _build_kernel_def(func_def, site=site, kernel_name=kernel_name)
+    kernel_arg_names = [arg.arg for arg in kernel_def.args.args]
+
+    public_def = _build_public_def(
+        func_def,
+        site=site,
+        kernel_name=kernel_name,
+        kernel_arg_names=kernel_arg_names,
+    )
+
+    public_module = ast.Module(body=[public_def], type_ignores=[])
+    kernel_module = ast.Module(body=[kernel_def], type_ignores=[])
+    ast.fix_missing_locations(public_module)
+    ast.fix_missing_locations(kernel_module)
+    public_source = ast.unparse(public_module) + "\n"
+    kernel_source = ast.unparse(kernel_module) + "\n"
+
+    globals_ = dict(fn.__globals__)
+    kernel_fn = _compile_function(kernel_def, globals_=globals_)
+    globals_[kernel_name] = kernel_fn
+    public_fn = _compile_function(public_def, globals_=globals_)
+
+    return AllocSplitResult(
+        original_name=func_def.name,
+        public_name=func_def.name,
+        kernel_name=kernel_name,
+        public_fn=public_fn,
+        kernel_fn=kernel_fn,
+        public_source=public_source,
+        kernel_source=kernel_source,
+    )
+
+
+def dump_alloc_split(result: AllocSplitResult, root: Path | None = None) -> Path:
+    dump_root = root or codegen_dump_dir()
+    if dump_root is None:
+        raise ValueError("TRIDENT_CODEGEN_DUMP_DIR is not set")
+    target = dump_root / result.original_name
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "public.py").write_text(result.public_source, encoding="utf-8")
+    (target / "kernel.py").write_text(result.kernel_source, encoding="utf-8")
+    (target / "manifest.json").write_text(
+        json.dumps(result.to_manifest(), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return target

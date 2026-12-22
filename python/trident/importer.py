@@ -487,7 +487,10 @@ class TridentFxImporter:
                         initialization_arguments if initial_values else (),
                         strict=True,
                     ):
-                        self._bind(producers[spec.arg.name], value)
+                        arg_name = spec.arg.name
+                        if arg_name not in producers:
+                            continue
+                        self._bind(producers[arg_name], value)
                     yielded = self.visit(
                         iter(program.graph.nodes),
                         program.graph_module,

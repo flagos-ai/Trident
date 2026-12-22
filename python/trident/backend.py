@@ -70,6 +70,12 @@ def _compiling() -> Iterator[None]:
             delattr(_compilation_state, "depth")
 
 
+def _collapse_singleton_tuples(value: Any) -> Any:
+    while isinstance(value, tuple) and len(value) == 1:
+        value = value[0]
+    return value
+
+
 def _map_containers(value: Any, convert: Callable[[Any], Any]) -> Any:
     """Convert leaves while preserving Python containers and unpacking FFI Arrays."""
     if isinstance(value, (runtime.Array, list)):
@@ -120,7 +126,24 @@ class TridentGraphModule:
         register_all_passes()
         self._sub_modules: list[ir.Module] = []
         self._dispatcher: Root = Root()
+        self._output_spec: pytree.TreeSpec | None = None
         self.executor: Callable[..., Any] = self.compile
+
+    def _pack_user_output(self, result: Any) -> Any:
+        result = _collapse_singleton_tuples(result)
+        assert self._output_spec is not None
+        if pytree.tree_structure(result) == self._output_spec:
+            return result
+        count = self._output_spec.num_leaves
+        if count == 0:
+            leaves: list[Any] = []
+        elif count == 1:
+            leaves = [result]
+        elif isinstance(result, (list, tuple)):
+            leaves = list(result)
+        else:
+            leaves = pytree.tree_leaves(result)
+        return pytree.tree_unflatten(leaves, self._output_spec)
 
     def compile(self, *args: Any, **kwargs: Any) -> Any:
         """Export and import one specialization, then rebuild its dispatcher."""
@@ -213,11 +236,17 @@ class TridentGraphModule:
             dynamic_shapes=dynamic_shapes,
             strict=False,
         )
-        warmup_result = torch.fx.Interpreter(exported_program.module()).run(
-            *pytree.tree_leaves(exported_program.example_inputs)
+        warmup_gm = torch.fx.GraphModule(
+            exported_program.graph_module,
+            exported_program.graph,
+        )
+        warmup_result = _collapse_singleton_tuples(
+            torch.fx.Interpreter(warmup_gm).run(
+                *pytree.tree_leaves(exported_program.example_inputs)
+            )
         )
 
-        self._output_spec: pytree.TreeSpec = pytree.tree_structure(warmup_result)
+        self._output_spec = pytree.tree_structure(warmup_result)
 
         importer = TridentFxImporter(context=self.ctx, specialization_id=index)
         main_func_name = f"main_{index}"
@@ -310,8 +339,12 @@ class TridentGraphModule:
         Called after each export to include the new specialization.
         """
         # Merge cloned sub-modules so repeated compilation preserves the originals.
-        fn_file: str = inspect.getfile(self.fn)
-        _, fn_line = inspect.getsourcelines(self.fn)
+        try:
+            fn_file = inspect.getfile(self.fn)
+            _, fn_line = inspect.getsourcelines(self.fn)
+        except OSError:
+            fn_file = "<trident-codegen>"
+            fn_line = 1
         combined: ir.Module = ir.Module.create(
             loc=ir.Location.file(fn_file, fn_line, col=0, context=self.ctx)
         )
@@ -394,11 +427,7 @@ class TridentGraphModule:
                 if kind != "GuardMiss":
                     raise RuntimeError(f"Compiled execution failed: {kind}")
                 return result
-            count = self._output_spec.num_leaves
-            leaves: list[Any] = (
-                [] if count == 0 else [result] if count == 1 else list(result)
-            )
-            return pytree.tree_unflatten(leaves, self._output_spec)
+            return self._pack_user_output(result)
 
         return runtime_utils.kwargs_wrapper.make_kwargs_wrapper_from_signature(
             invoke, self._signature
