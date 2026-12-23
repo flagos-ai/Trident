@@ -1,7 +1,14 @@
 # Part of the Trident project, under the MIT License.
 # SPDX-License-Identifier: MIT
 
-"""Split ``torch.empty`` into an eager public wrapper plus a Trident kernel."""
+"""Split ``torch.empty`` into an eager public wrapper plus a Trident kernel.
+
+Only **factory-style** ops split automatically: before ``torch.empty`` the
+function may only log (``logger.debug``) and fill default ``dtype`` / ``device``
+(and similar) when the argument is ``None``.  Anything else—metadata such as
+``M`` / ``N``, ``contiguous``, ``assert``, etc.—keeps a single ``@trident.jit``
+body so performance matches ``TRIDENT_ALLOC_SPLIT=0``.
+"""
 
 from __future__ import annotations
 
@@ -31,6 +38,30 @@ DEVICE_SCOPE_WHITELIST: Final[frozenset[tuple[tuple[str, ...], str]]] = frozense
 )
 
 DEVICE_ARG_NAMES: Final[frozenset[str]] = frozenset({"device"})
+
+# Prelude work that must run only in the eager public wrapper (not again in the kernel).
+_FACTORY_DEFAULT_PARAMS: Final[frozenset[str]] = frozenset(
+    {
+        "dtype",
+        "device",
+        "layout",
+        "pin_memory",
+        "memory_format",
+        "out_dtype",
+    }
+)
+
+PRELUDE_SKIP_METHODS: Final[frozenset[str]] = frozenset(
+    {
+        "contiguous",
+        "clone",
+        "copy_",
+        "detach",
+        "detach_",
+        "numpy",
+        "tolist",
+    }
+)
 
 
 def alloc_split_enabled() -> bool:
@@ -116,6 +147,147 @@ def _names_read_in_body(body: Sequence[ast.stmt], skip: frozenset[str]) -> set[s
     return collector.names
 
 
+def _names_defined_by_stmt(stmt: ast.stmt) -> set[str]:
+    names: set[str] = set()
+    if isinstance(stmt, ast.Assign):
+        for target in stmt.targets:
+            if isinstance(target, ast.Name):
+                names.add(target.id)
+            elif isinstance(target, ast.Tuple):
+                for element in target.elts:
+                    if isinstance(element, ast.Name):
+                        names.add(element.id)
+    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        names.add(stmt.target.id)
+    elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+        names.add(stmt.target.id)
+    return names
+
+
+def _call_method_name(call: ast.Call) -> str | None:
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return None
+
+
+def _prelude_stmt_for_kernel_body(
+    stmt: ast.stmt,
+    *,
+    param_names: frozenset[str],
+) -> bool:
+    if isinstance(stmt, ast.Assert):
+        return False
+    if (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute)
+        and stmt.value.func.attr == "debug"
+    ):
+        return False
+    if not isinstance(stmt, ast.Assign):
+        return False
+    defined = _names_defined_by_stmt(stmt)
+    if not defined:
+        return False
+    if isinstance(stmt.value, ast.Call):
+        method = _call_method_name(stmt.value)
+        if method in PRELUDE_SKIP_METHODS:
+            return False
+    if defined <= param_names:
+        return False
+    return True
+
+
+def _is_logger_debug_stmt(stmt: ast.stmt) -> bool:
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute)
+        and stmt.value.func.attr == "debug"
+    )
+
+
+def _is_allowed_factory_default_rhs(value: ast.expr) -> bool:
+    if isinstance(value, ast.Call):
+        key = _call_whitelist_key(value.func)
+        return key in (
+            (("torch",), "get_default_dtype"),
+            (("torch",), "device"),
+        )
+    return isinstance(value, (ast.Name, ast.Attribute))
+
+
+def _is_default_value_if(stmt: ast.If) -> bool:
+    if stmt.orelse:
+        return False
+    if len(stmt.body) != 1 or not isinstance(stmt.body[0], ast.Assign):
+        return False
+    assign = stmt.body[0]
+    if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
+        return False
+    name = assign.targets[0].id
+    if name not in _FACTORY_DEFAULT_PARAMS:
+        return False
+    test = stmt.test
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1:
+        return False
+    if not isinstance(test.left, ast.Name) or test.left.id != name:
+        return False
+    if not (
+        len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value is None
+    ):
+        return False
+    return _is_allowed_factory_default_rhs(assign.value)
+
+
+def _prelude_allows_alloc_split(prelude: Sequence[ast.stmt]) -> bool:
+    """Whether ``empty`` is preceded only by factory-style defaulting (zeros-like)."""
+    for stmt in prelude:
+        if _is_logger_debug_stmt(stmt):
+            continue
+        if isinstance(stmt, ast.If) and _is_default_value_if(stmt):
+            continue
+        return False
+    return True
+
+
+def _prelude_kernel_stmts(
+    prelude: Sequence[ast.stmt],
+    kernel_tail: Sequence[ast.stmt],
+    *,
+    param_names: frozenset[str],
+    out_name: str,
+) -> list[ast.stmt]:
+    skip = frozenset({out_name}) | param_names
+    selected: list[ast.stmt] = []
+    for index in _selected_prelude_stmt_indices(prelude, kernel_tail, skip=skip):
+        stmt = prelude[index]
+        if _prelude_stmt_for_kernel_body(stmt, param_names=param_names):
+            selected.append(copy.deepcopy(stmt))
+    return selected
+
+
+def _selected_prelude_stmt_indices(
+    prelude: Sequence[ast.stmt],
+    kernel_tail: Sequence[ast.stmt],
+    *,
+    skip: frozenset[str],
+) -> list[int]:
+    needed = _names_read_in_body(kernel_tail, skip)
+    indices: list[int] = []
+    for index in range(len(prelude) - 1, -1, -1):
+        stmt = prelude[index]
+        defined = _names_defined_by_stmt(stmt)
+        if not (defined & needed):
+            continue
+        indices.append(index)
+        needed = (needed - defined) | _names_read_in_body([stmt], skip)
+    indices.reverse()
+    return indices
+
+
 class _DeviceScopeRewriter(ast.NodeTransformer):
     def __init__(self, out_name: str) -> None:
         self._out_name = out_name
@@ -182,9 +354,20 @@ def _build_kernel_def(
     site: _AllocSite,
     kernel_name: str,
 ) -> ast.FunctionDef:
+    prelude = func_def.body[: site.index]
     kernel_tail = copy.deepcopy(func_def.body[site.index + 1 :])
+    param_names = frozenset(_param_names(func_def))
+    kernel_prelude = _prelude_kernel_stmts(
+        prelude,
+        kernel_tail,
+        param_names=param_names,
+        out_name=site.out_name,
+    )
     rewriter = _DeviceScopeRewriter(site.out_name)
-    kernel_body = rewriter.visit(ast.Module(body=kernel_tail, type_ignores=[])).body  # type: ignore[union-attr]
+    kernel_tail_body = rewriter.visit(  # type: ignore[union-attr]
+        ast.Module(body=kernel_tail, type_ignores=[])
+    ).body
+    kernel_body = [*kernel_prelude, *kernel_tail_body]
     used = _names_read_in_body(kernel_body, frozenset({site.out_name}))
     ordered = [name for name in _param_names(func_def) if name in used]
     arg_names = [*ordered, site.out_name]
@@ -272,6 +455,9 @@ def try_alloc_split_codegen(fn: Callable[..., Any]) -> AllocSplitResult | None:
     site = _find_alloc_site(func_def.body)
     if site is None:
         return None
+    prelude = func_def.body[: site.index]
+    if not _prelude_allows_alloc_split(prelude):
+        return None
 
     kernel_name = f"_trident_{func_def.name}"
     kernel_def = _build_kernel_def(func_def, site=site, kernel_name=kernel_name)
@@ -305,6 +491,19 @@ def try_alloc_split_codegen(fn: Callable[..., Any]) -> AllocSplitResult | None:
         public_source=public_source,
         kernel_source=kernel_source,
     )
+
+
+ALLOC_SPLIT_NA_MARKER: Final[str] = "# TRIDENT_ALLOC_SPLIT N/A\n"
+
+
+def dump_alloc_split_unavailable(op_name: str, root: Path | None = None) -> Path:
+    dump_root = root or codegen_dump_dir()
+    if dump_root is None:
+        raise ValueError("TRIDENT_CODEGEN_DUMP_DIR is not set")
+    dump_root.mkdir(parents=True, exist_ok=True)
+    path = dump_root / f"{op_name}.py"
+    path.write_text(ALLOC_SPLIT_NA_MARKER, encoding="utf-8")
+    return path
 
 
 def dump_alloc_split(result: AllocSplitResult, root: Path | None = None) -> Path:

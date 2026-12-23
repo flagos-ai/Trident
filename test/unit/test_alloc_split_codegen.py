@@ -10,7 +10,9 @@ from pathlib import Path
 import torch
 
 from trident.codegen import (
+    ALLOC_SPLIT_NA_MARKER,
     dump_alloc_split,
+    dump_alloc_split_unavailable,
     try_alloc_split_codegen,
 )
 
@@ -52,6 +54,36 @@ class AllocSplitCodegenTest(unittest.TestCase):
             kernel_body, public_body = text.split("\n\n", maxsplit=1)
             self.assertNotIn("torch.empty", kernel_body)
             self.assertIn("torch.empty", public_body)
+
+    def test_skips_split_when_prelude_computes_metadata_before_empty(self) -> None:
+        def _embedding_like(weight, indices):
+            m = indices.numel()
+            n = weight.shape[-1]
+            out = torch.empty((m, n), device=indices.device, dtype=weight.dtype)
+            return out
+
+        self.assertIsNone(try_alloc_split_codegen(_embedding_like))
+
+    def test_skips_split_when_prelude_uses_contiguous(self) -> None:
+        def _with_contiguous(weight, indices):
+            indices = indices.contiguous()
+            out = torch.empty(indices.shape[0], device=indices.device, dtype=weight.dtype)
+            return out + 0
+
+        self.assertIsNone(try_alloc_split_codegen(_with_contiguous))
+
+    def test_skips_split_on_assert_in_prelude(self) -> None:
+        def _with_assert(x):
+            assert x is not None
+            out = torch.empty(1, device=x.device, dtype=x.dtype)
+            return out
+
+        self.assertIsNone(try_alloc_split_codegen(_with_assert))
+
+    def test_dump_unavailable_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = dump_alloc_split_unavailable("embedding", Path(tmp))
+            self.assertEqual(path.read_text(encoding="utf-8"), ALLOC_SPLIT_NA_MARKER)
 
 
 if __name__ == "__main__":
