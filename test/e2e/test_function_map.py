@@ -279,7 +279,6 @@ class FunctionMapIdentityTest(unittest.TestCase):
             {
                 "body_key",
                 "cubin",
-                "schema",
                 "payload",
                 "layout",
                 "grid",
@@ -320,7 +319,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
         version = self.routed_site(compiled).active_function_version
         self.assertEqual(
             {
-                version.layout_catalog.resolve(record.layout)[0]
+                version.site.layout_catalog.resolve(record.layout)[0]
                 for record in version.routes.values()
             },
             {0, -1},
@@ -805,6 +804,8 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.assertIsNot(new.engine, old.engine)
         self.assertIsNot(new.installer, old.installer)
         self.assertEqual(new.routes, routes)
+        for words, record in routes.items():
+            self.assertIs(new.routes[words], record)
         # Clearing the old holder must not clear the newly replayed holder.
         self.assertIsNone(old.clearer())
         for n in sizes:

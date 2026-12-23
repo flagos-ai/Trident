@@ -607,7 +607,6 @@ class TridentFxImporter:
             build_grid_expr,
             check_pruned_configs,
             emit_fallback,
-            policy_fingerprint,
             resolve_kernel_spec,
             _runtime_kwargs,
         )
@@ -682,7 +681,6 @@ class TridentFxImporter:
             call_indices,
             constants,
             f"trident.dispatch.{id(self.owner)}.{self.specialization_id}.{site_index}",
-            policy_fingerprint(tuner),
             fixed_indices=frozenset(
                 i for i, source in enumerate(fx_operands) if fixed_source(source)
             ),

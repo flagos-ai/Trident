@@ -13,7 +13,6 @@ import re
 import sys
 import weakref
 from contextlib import contextmanager
-from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import patch
@@ -219,21 +218,6 @@ def strategy_name(tuner, strat):
             if strat is getattr(module, attribute, None):
                 return name
     return None
-
-
-def policy_fingerprint(tuner):
-    if tuner is None:
-        return ()
-    strategies = getattr(tuner, "strategy", None)
-    if not isinstance(strategies, (tuple, list)):
-        strategies = [strategies] * len(tuner.keys)
-    return (
-        tuple(tuner.keys),
-        tuple(map(id, strategies)),
-        tuple(str(c) for c in tuner.configs),
-        id(getattr(tuner, "early_config_prune", None)),
-        id(getattr(tuner, "perf_model", None)),
-    )
 
 
 def dtype_fields(value):
@@ -460,7 +444,7 @@ def _candidate_bindings(site):
 
 
 class GridCatalog:
-    """Host-local IDs for structural grid recipes in original dispatch slots."""
+    """Site-local IDs for structural grid recipes in original dispatch slots."""
 
     def __init__(self, site):
         self.schema = site.arg_schema
@@ -476,7 +460,6 @@ class GridCatalog:
             ids.setdefault(normalized, len(ids))
         self.entries = tuple(ids)
         self._ids = ids
-        self.fingerprint = (self.schema.schema_version, self.entries)
         if self.resolve(site.seed_spec.grid, site.seed_spec) is None:
             raise ValueError("seed grid cannot be bound to a Host recipe")
 
@@ -511,12 +494,9 @@ class GridCatalog:
 
     def resolve(self, grid, spec):
         try:
-            return self.resolve_normalized(self._normalize(grid, _config_values(spec)))
+            return self._ids.get(self._normalize(grid, _config_values(spec)))
         except ValueError:
             return None
-
-    def resolve_normalized(self, grid):
-        return self._ids.get(grid)
 
 
 @dataclass(frozen=True)
@@ -623,7 +603,6 @@ class LayoutCatalog:
         if len(self.candidate_specs) > 65536:
             raise ValueError("too many native slots")
         self._slots = {item: i for i, item in enumerate(self.candidate_specs)}
-        self.fingerprint = (self.entries, self.candidate_specs)
 
     def resolve(self, layout):
         if layout == self.entries[0]:
@@ -697,7 +676,6 @@ def canonical_body_key(site, spec):
 class KernelRecord:
     body_key: BodyKey
     cubin: bytes
-    schema: ArgSchema
     payload: Any
     layout: LaunchLayout
     grid: tuple
@@ -713,25 +691,17 @@ class FunctionRouteVersion:
     engine: Any
     installer: runtime.Function
     clearer: runtime.Function
-    semantic_epoch: tuple
     routes: dict[RouteKey, KernelRecord] = field(default_factory=dict)
     bodies: dict[BodyKey, KernelRecord] = field(default_factory=dict)
     resources: dict[tuple, Any] = field(default_factory=dict)
     resource_cubins: dict[tuple, bytes] = field(default_factory=dict)
-    grid_catalog: GridCatalog = field(init=False)
-    layout_catalog: LayoutCatalog = field(init=False)
     device: int = field(init=False)
     disabled: bool = False
     schema: ArgSchema = field(init=False)
-    route_spec: FunctionRouteSpec = field(init=False)
 
     def __post_init__(self):
         self.device = self.site.device
-        # Catalogs contain mutable lookup tables. Keep them local to this Host.
-        self.grid_catalog = deepcopy(self.site.grid_catalog)
-        self.layout_catalog = deepcopy(self.site.layout_catalog)
         self.schema = self.site.arg_schema
-        self.route_spec = self.site.function_route_spec
 
     def invalidate(self):
         self.disabled = True
@@ -781,11 +751,6 @@ class FunctionRouteSpec:
     site: str
     fields: tuple[Classification, ...]
     fixed_contract: tuple = ()
-    binding_rules: tuple = ()
-
-    @property
-    def fingerprint(self):
-        return (4, self.fields, self.fixed_contract, self.binding_rules)
 
     @property
     def sanitized_site(self):
@@ -942,12 +907,6 @@ def _bound_signature_matches(site, spec, values):
         or spec.arch != site.seed_spec.arch
     ):
         return False
-    version = site.active_function_version
-    if version is not None and (
-        version.semantic_epoch != site.semantic_epoch()
-        or version.route_spec.fingerprint != site.function_route_spec.fingerprint
-    ):
-        return False
     if tuple(i for i, _ in spec.config_values) != spec.config_indices:
         return False
     binder = site.jit_fn.device_caches[site.device][-1]
@@ -1020,6 +979,10 @@ def _validated_route_key(route, site, spec, observed_values):
 
 @dataclass
 class DispatchSite:
+    """One imported launch. Tuning policy, configs and catalogs are fixed
+    by its Host IR. A different policy requires a fresh capture.
+    """
+
     owner: Any
     host_id: int
     source_tuner: Any
@@ -1030,7 +993,6 @@ class DispatchSite:
     call_indices: tuple
     call_constants: dict
     fallback_name: str
-    fingerprint: tuple
     # Original slots with a fixed scalar value or a fixed tensor dtype.
     fixed_indices: frozenset[int] = frozenset()
     fallback_call_count: int = 0
@@ -1044,13 +1006,6 @@ class DispatchSite:
     kernel_load_count: int = 0
     grid_catalog: GridCatalog | None = None
     layout_catalog: LayoutCatalog | None = None
-
-    def semantic_epoch(self):
-        return (
-            policy_fingerprint(self.source_tuner),
-            self.device,
-            self.arg_schema.schema_version if self.arg_schema else None,
-        )
 
     def is_eligible_on_current_device(self) -> bool:
         return eligible(self) and (
@@ -1076,10 +1031,7 @@ def eligible(site):
     hook = getattr(tuner, "shared_config_pre_hook", None)
     if hook and getattr(hook, "calls", [True]):
         return False
-    fn = tuner.fn
-    while not isinstance(fn, triton.JITFunction):
-        return False  # Dynamic heuristics are not provably invariant.
-    return policy_fingerprint(tuner) == site.fingerprint
+    return isinstance(tuner.fn, triton.JITFunction)
 
 
 def _pure_constant(value):
@@ -1209,11 +1161,10 @@ def _safe_remove_global_func(name):
 
 @dataclass(frozen=True)
 class RouteUpdate:
-    site: DispatchSite
+    version: FunctionRouteVersion
     spec: KernelLaunchSpec
     observed_key: RouteKey | None
     caller_key: RouteKey
-    capture_epoch: tuple
 
 
 def register_fallback(site, owner):
@@ -1260,6 +1211,7 @@ def execute_fallback(site, *ffi_args) -> RouteUpdate | None:
             learn, caller_key = False, None
     else:
         learn, caller_key = False, None
+    version = site.active_function_version if learn else None
     values = tuple(map(restore, ffi_args))
     call_kwargs = {name: values[idx] for name, idx in site.call_indices}
     call_kwargs.update(site.call_constants)
@@ -1306,7 +1258,7 @@ def execute_fallback(site, *ffi_args) -> RouteUpdate | None:
                     "cannot identify this call's config including launch options"
                 )
             last[0] = matches[0]
-        if not learn:
+        if version is None:
             return None
         spec = resolve_kernel_spec(
             site,
@@ -1317,11 +1269,10 @@ def execute_fallback(site, *ffi_args) -> RouteUpdate | None:
         # Unsupported launches say nothing about the validity of installed keys.
         if spec is not None and supported_launch(spec):
             return RouteUpdate(
-                site,
+                version,
                 spec,
                 route_key_for_capture(site, spec, values),
                 caller_key,
-                site.semantic_epoch(),
             )
         return None
     finally:
@@ -1502,17 +1453,7 @@ def build_function_route_spec(
         if not dispatch_values:
             return reject("?", "singleton", "no placeholder operand")
         fields = (SingletonClassification(0),)
-    rules = tuple(
-        (
-            strategies.get(i),
-            getattr(p, "annotation_type", None),
-            getattr(p, "is_constexpr", False),
-            p.do_not_specialize,
-            p.do_not_specialize_on_alignment,
-        )
-        for i, p in enumerate(site.jit_fn.params)
-    )
-    route = FunctionRouteSpec(site_name, fields, tuple(fixed), rules)
+    route = FunctionRouteSpec(site_name, fields, tuple(fixed))
     key = _validated_route_key(route, site, spec, observed_values)
     if key is None:
         for field in fields:
@@ -1522,9 +1463,7 @@ def build_function_route_spec(
                     type(field).__name__,
                     "seed outside encoding domain",
                 )
-        return reject(
-            "?", "install contract", "seed signature, config or epoch changed"
-        )
+        return reject("?", "install contract", "seed signature or config mismatch")
     return route, key
 
 
