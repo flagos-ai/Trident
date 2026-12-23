@@ -24,7 +24,6 @@ from trident.triton_dispatch import (
     eligible,
     emit_grid_expr,
     eval_grid_expr,
-    policy_fingerprint,
     register_fallback,
     specialization_attr,
 )
@@ -278,7 +277,6 @@ class TritonDispatchUnitTest(unittest.TestCase):
             (),
             {},
             "trident.test.callback_lifetime",
-            (),
         )
         owner.site = site
         register_fallback(site, owner)
@@ -328,14 +326,10 @@ class TritonDispatchUnitTest(unittest.TestCase):
         )
         self.assertIsInstance(copy_kernel, triton.runtime.autotuner.Autotuner)
 
-    def test_policy_fingerprint(self):
+    def test_non_normal_tuner_mode_is_ineligible(self):
         source = tuner(["N"], [align])
-        before = policy_fingerprint(source)
-        source.strategy = [exact]
-        self.assertNotEqual(before, policy_fingerprint(source))
-        source.fn = object()
-        site = SimpleNamespace(
-            source_tuner=source, fingerprint=policy_fingerprint(source)
-        )
+        source.fn = annotated_int_kernel
+        site = SimpleNamespace(source_tuner=source)
+        self.assertTrue(eligible(site))
         source._run_mode = "train"
         self.assertFalse(eligible(site))

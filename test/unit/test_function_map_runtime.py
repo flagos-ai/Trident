@@ -65,7 +65,6 @@ def compile_host(
                 "cpu_site",
                 (IntegerClassification(0, "align32", 0, 2147483647, divisibility=16),),
                 (),
-                (),
             )
         indices = range(len(route.fields))
         types = ["!tvm_ffi_abi.int"] * len(route.fields)
@@ -266,7 +265,6 @@ class FunctionMapRuntimeTest(unittest.TestCase):
                 TensorClassification(4, divisibility=16),
             ),
             (),
-            (),
         )
         misses = []
         (host, _, _), _ = compile_host(lambda *args: misses.append(args), route=route)
@@ -383,7 +381,6 @@ class FunctionMapRuntimeTest(unittest.TestCase):
                 ),
             ),
             (),
-            (),
         )
         misses, hits = [], []
         (host, install, clear), _ = compile_host(
@@ -426,7 +423,6 @@ class FunctionMapRuntimeTest(unittest.TestCase):
             "cpu_site",
             tuple(IntegerClassification(i, "exact", 0, maximum) for i in range(3)),
             (),
-            (),
         )
         misses, hits = [], []
         (host, install, _), _ = compile_host(
@@ -448,7 +444,6 @@ class FunctionMapRuntimeTest(unittest.TestCase):
             tuple(
                 IntegerClassification(i, "exact", 0, (1 << 63) - 1) for i in range(2)
             ),
-            (),
             (),
         )
         misses, hits = [], []
@@ -563,7 +558,6 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         route = FunctionRouteSpec(
             "cpu_site",
             (IntegerClassification(0, "exact", 0, (1 << 63) - 1),),
-            (),
             (),
         )
 

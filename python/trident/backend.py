@@ -11,7 +11,6 @@ import time
 import traceback
 import warnings
 from collections.abc import Callable
-from dataclasses import replace
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Final
 
@@ -86,9 +85,9 @@ def _resource_key(key):
     return key.device, key.arch, key.kernel_name, key.cubin_sha256, key.cubin_len
 
 
-def _launch_payload(version, key, entry, grid_id, resolved):
+def _launch_payload(site, key, entry, grid_id, resolved):
     abi_id, slots = resolved
-    extra = (slots, len(version.layout_catalog.candidate_specs)) if abi_id == -1 else ()
+    extra = (slots, len(site.layout_catalog.candidate_specs)) if abi_id == -1 else ()
     return runtime.get_global_func("trident.runtime.make_launch_record")(
         entry,
         grid_id,
@@ -108,15 +107,15 @@ def prepare_record(version, spec):
         raise ValueError("Triton dispatch schema or device changed")
     if (
         not supported_launch(spec)
-        or len(spec.specializations) != version.layout_catalog.arity
+        or len(spec.specializations) != site.layout_catalog.arity
     ):
         raise ValueError("Unsupported Triton launch metadata")
-    grid_id = version.grid_catalog.resolve(spec.grid, spec)
+    grid_id = site.grid_catalog.resolve(spec.grid, spec)
     if grid_id is None:
         raise ValueError("Unknown Triton dispatch grid")
-    grid = version.grid_catalog.entries[grid_id]
+    grid = site.grid_catalog.entries[grid_id]
     layout = make_launch_layout(site, spec)
-    resolved = version.layout_catalog.resolve(layout)
+    resolved = site.layout_catalog.resolve(layout)
     if resolved is None:
         raise ValueError("Unsupported Triton launch layout")
 
@@ -139,8 +138,8 @@ def prepare_record(version, spec):
             owner._kernel_load_count += 1
     elif version.resource_cubins[resource] != spec.cubin:
         raise RuntimeError("Triton dispatch cubin collision")
-    payload = _launch_payload(version, key, entry, grid_id, resolved)
-    return KernelRecord(key, spec.cubin, version.schema, payload, layout, grid, entry)
+    payload = _launch_payload(site, key, entry, grid_id, resolved)
+    return KernelRecord(key, spec.cubin, payload, layout, grid, entry)
 
 
 def _publish_record(version, words, record):
@@ -180,38 +179,6 @@ def install_observation(version, words, spec):
     _publish_record(version, words, prepare_record(version, spec))
 
 
-def _replay_routes(version, old):
-    """Resolve local IDs for the whole table before publishing its first route."""
-    if old.route_spec.fingerprint != version.route_spec.fingerprint:
-        return False
-    remapped = {}
-    for record in old.routes.values():
-        key = record.body_key
-        if key in remapped:
-            continue
-        grid_id = version.grid_catalog.resolve_normalized(record.grid)
-        resolved = version.layout_catalog.resolve(record.layout)
-        if grid_id is None or resolved is None:
-            return False
-        if (
-            grid_id != old.grid_catalog.resolve_normalized(record.grid)
-            or resolved != old.layout_catalog.resolve(record.layout)
-            or (
-                resolved[0] == -1
-                and version.layout_catalog.candidate_specs
-                != old.layout_catalog.candidate_specs
-            )
-        ):
-            payload = _launch_payload(
-                version, key, record.kernel_entry, grid_id, resolved
-            )
-            record = replace(record, payload=payload)
-        remapped[key] = record
-    for words, record in old.routes.items():
-        _publish_record(version, words, remapped[record.body_key])
-    return True
-
-
 class TridentGraphModule:
     """Imports a Torch FX graph into MLIR and executes through TVM FFI.
 
@@ -242,22 +209,18 @@ class TridentGraphModule:
 
     def _commit_function_route_update(self, update: RouteUpdate):
         """Install one completed capture without rebuilding or replaying its launch."""
-        site = update.site
-        version = site.active_function_version
-        if version is None or version.disabled:
+        version = update.version
+        site = version.site
+        if version is not site.active_function_version or version.disabled:
             return
         try:
-            if (
-                not site.is_eligible_on_current_device()
-                or site.semantic_epoch() != version.semantic_epoch
-            ):
+            if not site.is_eligible_on_current_device():
                 version.invalidate()
                 warnings.warn(
-                    "Triton dispatch semantic epoch changed; function routes cleared",
+                    "Triton dispatch site no longer eligible on current device; "
+                    "function routes cleared",
                     RuntimeWarning,
                 )
-                return
-            if update.capture_epoch != version.semantic_epoch:
                 return
             if update.observed_key is None or update.observed_key != update.caller_key:
                 version.invalidate()
@@ -583,26 +546,20 @@ class TridentGraphModule:
                     engine=engine,
                     installer=installer,
                     clearer=clearer,
-                    semantic_epoch=site.semantic_epoch(),
                 )
                 function_versions.append(version)
                 old = site.active_function_version
-                if not eligible(site):
+                if not eligible(site) or (old is not None and old.disabled):
                     version.disabled = True
-                    continue
-                if (
-                    old is not None
-                    and old.semantic_epoch == version.semantic_epoch
-                    and old.schema == version.schema
-                    and old.device == version.device
-                    and old.layout_catalog.arity == version.layout_catalog.arity
-                ):
-                    version.disabled = (
-                        old.disabled and old.route_spec.fingerprint == route.fingerprint
-                    )
-                    if version.disabled or _replay_routes(version, old):
-                        continue
-                install_observation(version, site.seed_key, site.seed_spec)
+                elif old is None:
+                    install_observation(version, site.seed_key, site.seed_spec)
+                elif old.device != version.device or old.schema != version.schema:
+                    raise ValueError("Triton dispatch schema or device changed")
+                else:
+                    # Recompilation clones this site's IR, including grid and ABI IDs.
+                    # Only the engine's native route map needs repopulating.
+                    for words, record in old.routes.items():
+                        _publish_record(version, words, record)
 
             symbol = f"__tvm_ffi_{self.fn.__name__}"
             ptr = engine.raw_lookup(symbol)
