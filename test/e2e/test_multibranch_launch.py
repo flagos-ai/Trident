@@ -250,7 +250,9 @@ class DispatchCacheTest(unittest.TestCase):
         compiled = trident.jit(stable_wrapper)
         self.check_copy(compiled, 48)
         site = compiled._dispatch_sites[0]
-        aligned, unaligned = (15, 1, 1, 1), (14, 1, 1, 1)
+        f32 = ((2 | (32 << 8) | (1 << 16)) << 1) | 1
+        i32 = ((0 | (32 << 8) | (1 << 16)) << 1) | 1
+        aligned, unaligned = (15, f32, f32, i32), (14, f32, f32, i32)
         self.assertEqual(site.seed_key, aligned)
         self.assertEqual(set(site.active_function_version.routes), {aligned})
         route = site.function_route_spec
@@ -259,8 +261,8 @@ class DispatchCacheTest(unittest.TestCase):
         self.assertEqual(
             tensors,
             [
-                TensorClassification(i, include_dtype=include, divisibility=16)
-                for i, include in enumerate((False, False, False))
+                TensorClassification(i, include_dtype=True, divisibility=16)
+                for i in range(3)
             ],
         )
         benchmarks = stable_copy.benchmark_count

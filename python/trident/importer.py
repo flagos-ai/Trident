@@ -25,7 +25,6 @@ from torch.export.graph_signature import (
     ConstantArgument,
     InputKind,
     OutputKind,
-    TensorArgument,
 )
 from torch.utils import _pytree as pytree
 
@@ -200,51 +199,6 @@ def _scalar(node: torch.fx.Node, values: Sequence[ir.Value]) -> ir.Value:
         raise NotImplementedError(f"unsupported FX call: {target}")
 
 
-def _known_dtype(node, known):
-    """Only propagate dtype, never the alignment of the source pointer."""
-    aten = torch.ops.aten
-    target = node.target
-    args = node.args
-    if target in (
-        aten.empty.memory_format,
-        aten.empty_strided.default,
-        aten.empty_like.default,
-        aten.new_empty.default,
-        aten.new_empty_strided.default,
-        aten._to_copy.default,
-        aten.to.dtype_layout,
-        aten.to.dtype,
-        aten.to.device,
-    ):
-        dtype = node.kwargs.get("dtype")
-        if target == aten.to.dtype and len(args) > 1:
-            dtype = args[1]
-        elif target == aten.to.device and len(args) > 2:
-            dtype = args[2]
-        if dtype is not None:
-            return isinstance(dtype, torch.dtype)
-        if target in (aten.empty.memory_format, aten.empty_strided.default):
-            return False
-    elif target not in (
-        aten.clone.default,
-        aten.reshape.default,
-        aten.view.default,
-        aten.transpose.int,
-        aten.contiguous.default,
-        aten.permute.default,
-        aten.t.default,
-        aten.detach.default,
-        aten.alias.default,
-        aten._unsafe_view.default,
-        aten.slice.Tensor,
-        aten.select.int,
-        aten.expand.default,
-    ):
-        return False
-    source = args[0] if args else node.kwargs.get("self")
-    return isinstance(source, torch.fx.Node) and source in known
-
-
 class TridentFxImporter:
     def __init__(
         self,
@@ -259,7 +213,6 @@ class TridentFxImporter:
         self.owner = owner
         self.warmup_values = warmup_values or {}
         self.dispatch_enabled = False
-        self._known_dtypes = set()
         with context, ir.Location.unknown(context):
             self.module: ir.Module = ir.Module.create()
         self.values: dict[torch.fx.Node, ImportedValue] = {}
@@ -410,22 +363,6 @@ class TridentFxImporter:
         producers: dict[str, torch.fx.Node] = {
             node.name: node for node in program.graph.nodes
         }
-        if self.dispatch_enabled:
-            from .backend import TridentGraphModule
-
-            if isinstance(self.owner, TridentGraphModule):
-                examples = pytree.tree_leaves(program.example_inputs)
-                for spec, example in zip(
-                    program.graph_signature.input_specs, examples, strict=True
-                ):
-                    if (
-                        spec.kind == InputKind.USER_INPUT
-                        and isinstance(spec.arg, TensorArgument)
-                        and input_paths.get(spec.arg.name)
-                        and type(example) is torch.Tensor
-                        and producers[spec.arg.name].op == "placeholder"
-                    ):
-                        self._known_dtypes.add(producers[spec.arg.name])
         outputs = [
             spec
             for spec in program.graph_signature.output_specs
@@ -663,8 +600,6 @@ class TridentFxImporter:
                 # The ABI is fixed, but a NaN cannot satisfy literal equality.
                 return False
             if isinstance(source, torch.fx.Node):
-                if source in self._known_dtypes:
-                    return True
                 source = self.values[source]
             if isinstance(source, ir.Value):
                 return getattr(source.owner, "name", "") in (
@@ -845,13 +780,6 @@ class TridentFxImporter:
                         value = self.argument(value)
                 elif node.op == "call_function":
                     target = node.target
-                    if self.dispatch_enabled:
-                        if getattr(
-                            getattr(target, "_schema", None), "is_mutable", False
-                        ):
-                            self._known_dtypes.clear()
-                        elif _known_dtype(node, self._known_dtypes):
-                            self._known_dtypes.add(node)
                     if target is operator.getitem:
                         aggregate, index = node.args
                         imported = self.values[aggregate]

@@ -165,12 +165,14 @@ def test_libtuner_eligibility(monkeypatch):
     source = Lib(kernel, kernel.arg_names, [], ["M"], None, None)
     source.strategy = [None]
     assert _is_supported_libtuner(source)
+    # Custom strategy callables are forwarded verbatim during rebuild.
+    with patch.object(source, "strategy", [int]):
+        assert _is_supported_libtuner(source)
     for name, value in (
         ("strict_early_config_prune", True),
         ("_run_mode", "pretune"),
         ("shared_config_pre_hook", SimpleNamespace(calls=[int])),
         ("configs", [triton.Config({}, pre_hook=int)]),
-        ("strategy", [int]),
         ("strategy", []),
     ):
         with patch.object(source, name, value, create=True):
