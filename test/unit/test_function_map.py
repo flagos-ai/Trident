@@ -808,7 +808,7 @@ class FunctionMapUnitTest(unittest.TestCase):
     def test_nonlearning_fallback_does_not_capture_or_set_pending(self):
         gm = TridentGraphModule(lambda x: x)
         launch = Mock(return_value=None)
-        entry = Mock()
+        entry = Mock(arg_names=["x"])
         entry.__getitem__ = Mock(return_value=launch)
         site = SimpleNamespace(
             fallback_call_count=0,
@@ -822,10 +822,10 @@ class FunctionMapUnitTest(unittest.TestCase):
         )
         with patch("trident.triton_dispatch.resolve_kernel_spec") as capture:
             self.assertIsNone(execute_fallback(site, 42, False, 0))
-            launch.assert_called_once_with(x=42)
+            launch.assert_called_once_with(42)
             launch.reset_mock()
             self.assertIsNone(execute_fallback(site, 42, True, False))
-            launch.assert_called_once_with(x=42)
+            launch.assert_called_once_with(42)
             with self.assertRaises(ValueError):
                 execute_fallback(site, 42)
         capture.assert_not_called()
@@ -838,7 +838,7 @@ class FunctionMapUnitTest(unittest.TestCase):
         site.fallback_call_count = 0
         site.call_indices = (("m", 0),)
         site.call_constants = {}
-        site.jit_fn = Mock()
+        site.jit_fn = Mock(arg_names=["m"])
         site.jit_fn.__getitem__ = Mock(return_value=Mock(return_value=None))
         with (
             patch(
