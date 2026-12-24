@@ -17,7 +17,6 @@ import tvm_ffi as runtime
 
 from trident.backend import TridentGraphModule, install_observation
 from trident.core import ir, register_all_dialects
-from trident.importer import _known_dtype
 from trident.triton_dispatch import (
     ArgSchema,
     DispatchSite,
@@ -476,35 +475,6 @@ class FunctionMapUnitTest(unittest.TestCase):
         )
         self.assertEqual(route.fields, (IntegerClassification(0, "exact", -128, 127),))
         self.assertEqual(key, (0,))
-
-    def test_dtype_sources(self):
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        aten = torch.ops.aten
-        known = set()
-        for target, args, kwargs in (
-            (aten.empty.memory_format, ([4],), {"dtype": torch.float32}),
-            (aten.to.dtype, (x, torch.float16), {}),
-            (aten._to_copy.default, (x,), {"dtype": torch.float16}),
-        ):
-            self.assertTrue(
-                _known_dtype(graph.call_function(target, args, kwargs), known)
-            )
-        for target, rest in (
-            (aten.empty_like.default, ()),
-            (aten.new_empty.default, ([4],)),
-            (aten.clone.default, ()),
-            (aten.reshape.default, ([2, 2],)),
-            (aten.view.default, ([4],)),
-            (aten.transpose.int, (0, 1)),
-            (aten.contiguous.default, ()),
-        ):
-            node = graph.call_function(target, (x, *rest))
-            self.assertFalse(_known_dtype(node, set()))
-            self.assertTrue(_known_dtype(node, {x}))
-        self.assertFalse(
-            _known_dtype(graph.call_function(aten.view.dtype, (x, torch.int32)), {x})
-        )
 
     def test_tensor_alignment_capture_preserves_dtype(self):
         base = torch.empty(17, dtype=torch.float32)

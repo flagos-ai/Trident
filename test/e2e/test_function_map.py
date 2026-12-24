@@ -471,9 +471,15 @@ class FunctionMapLaunchTest(unittest.TestCase):
                 for key, record in previous.items():
                     self.assertIs(version.routes[key], record)
                 previous = dict(version.routes)
-            self.assertIs(version.routes[(91, 1, 1, 1)], version.routes[(89, 1, 1, 1)])
+            f32 = ((2 | (32 << 8) | (1 << 16)) << 1) | 1
+            i32 = ((0 | (32 << 8) | (1 << 16)) << 1) | 1
+            self.assertIs(
+                version.routes[(91, f32, f32, i32)],
+                version.routes[(89, f32, f32, i32)],
+            )
             self.assertNotEqual(
-                version.routes[(90, 1, 1, 1)].cubin, version.routes[(89, 1, 1, 1)].cubin
+                version.routes[(90, f32, f32, i32)].cubin,
+                version.routes[(89, f32, f32, i32)].cubin,
             )
             for n in (1266, 1248, 1264, 2048):
                 self.check_copy(compiled, n, block=256 if n == 2048 else 512)
@@ -501,7 +507,9 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.assertEqual(fields_by_name["N"].bucket, "none")
         self.assertEqual(
             fields_by_name["X"],
-            TensorClassification(site.names.index("X"), divisibility=16),
+            TensorClassification(
+                site.names.index("X"), include_dtype=True, divisibility=16
+            ),
         )
         self.assertEqual(compiled._host_capture_count, 1)
         self.assertEqual(compiled._host_jit_count, 1)
@@ -603,8 +611,8 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.assertEqual(
             tensors,
             [
-                TensorClassification(i, include_dtype=include, divisibility=16)
-                for i, include in enumerate((True, True, False))
+                TensorClassification(i, include_dtype=True, divisibility=16)
+                for i in range(3)
             ],
         )
         self.assertEqual(site.fallback_call_count, 1)
@@ -630,14 +638,19 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.assertEqual(site.fallback_call_count, 1)
         self.assertIs(site.active_function_version, version)
         self.assertEqual(compiled._host_jit_count, 1)
-        self.assertEqual(set(version.routes), {(15, 1, 1, 1), (15, 0, 1, 1)})
+        f32 = (2 | (32 << 8) | (1 << 16)) << 1
+        i32 = ((0 | (32 << 8) | (1 << 16)) << 1) | 1
+        self.assertEqual(
+            set(version.routes),
+            {(15, f32 | 1, f32 | 1, i32), (15, f32, f32 | 1, i32)},
+        )
         integer, *tensors = site.function_route_spec.fields
         self.assertEqual((integer.operand_index, integer.bucket), (3, "align32"))
         self.assertEqual(
             tensors,
             [
-                TensorClassification(i, include_dtype=include, divisibility=16)
-                for i, include in enumerate((False, False, False))
+                TensorClassification(i, include_dtype=True, divisibility=16)
+                for i in range(3)
             ],
         )
         self.assertFalse(site.function_route_spec.fields[0].lower_proven)
@@ -787,7 +800,9 @@ class FunctionMapLaunchTest(unittest.TestCase):
         old = site.active_function_version
         routes = dict(old.routes)
         self.assertGreaterEqual(len(routes), 20)
-        self.assertIs(routes[(91, 1, 1, 1)], routes[(89, 1, 1, 1)])
+        f32 = ((2 | (32 << 8) | (1 << 16)) << 1) | 1
+        i32 = ((0 | (32 << 8) | (1 << 16)) << 1) | 1
+        self.assertIs(routes[(91, f32, f32, i32)], routes[(89, f32, f32, i32)])
         self.check_copy(compiled, 48, dtype=torch.float16)
         self.assertEqual(len(compiled._sub_modules), 2)
         self.assertEqual(site.active_function_version.routes, routes)
@@ -895,7 +910,9 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
             self.assertEqual(
                 fields[6:],
                 tuple(
-                    TensorClassification(site.names.index(name), divisibility=16)
+                    TensorClassification(
+                        site.names.index(name), include_dtype=True, divisibility=16
+                    )
                     for name in ("A", "B", "C")
                 ),
             )
@@ -910,7 +927,8 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
                     if isinstance(f, IntegerClassification)
                 )
             )
-            self.assertEqual(site.seed_key, (15, 17, 17, 15, 2, 2, 1, 1, 1))
+            f16 = ((2 | (16 << 8) | (1 << 16)) << 1) | 1
+            self.assertEqual(site.seed_key, (15, 17, 17, 15, 2, 2, f16, f16, f16))
             self.assertEqual(compiled._host_jit_count, 1)
         fallbacks = site.fallback_call_count
         self.assertGreater(fallbacks, 0)
@@ -1002,7 +1020,9 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
             self.assertEqual(
                 fields[3:],
                 tuple(
-                    TensorClassification(site.names.index(name), divisibility=16)
+                    TensorClassification(
+                        site.names.index(name), include_dtype=True, divisibility=16
+                    )
                     for name in ("A", "B", "C", "Marker")
                 ),
             )
@@ -1013,7 +1033,9 @@ class RealFlagGemsFunctionMapTest(unittest.TestCase):
                     if isinstance(f, IntegerClassification)
                 )
             )
-            self.assertEqual(site.seed_key, (15, 13, 13, 1, 1, 1, 1))
+            f16 = ((2 | (16 << 8) | (1 << 16)) << 1) | 1
+            i32 = ((0 | (32 << 8) | (1 << 16)) << 1) | 1
+            self.assertEqual(site.seed_key, (15, 13, 13, f16, f16, f16, i32))
             self.assertIn(
                 compute_route_key(
                     site.function_route_spec,

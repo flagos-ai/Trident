@@ -44,7 +44,6 @@ def _is_supported_libtuner(source):
         and not getattr(source, "strict_early_config_prune", False)
         and isinstance(strategies, (list, tuple))
         and len(strategies) == len(source.keys)
-        and all(strategy_name(source, s) is not None for s in strategies)
     )
 
 
