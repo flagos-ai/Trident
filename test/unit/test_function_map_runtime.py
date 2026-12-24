@@ -20,7 +20,6 @@ from trident.core.passmanager import PassManager
 from trident.ffi import Exception as TridentException
 from trident.triton_dispatch import (
     ArgSchema,
-    GridCatalog,
     LayoutCatalog,
     KernelLaunchSpec,
     emit_dynamic_hit_region,
@@ -30,6 +29,7 @@ from trident.triton_dispatch import (
     SingletonClassification,
     compute_route_key,
     function_route_attr,
+    validate_grids,
 )
 from trident.utils.runtime import find_runtime_libraries
 
@@ -64,7 +64,6 @@ def compile_host(
             route = FunctionRouteSpec(
                 "cpu_site",
                 (IntegerClassification(0, "align32", 0, 2147483647, divisibility=16),),
-                (),
             )
         indices = range(len(route.fields))
         types = ["!tvm_ffi_abi.int"] * len(route.fields)
@@ -171,7 +170,6 @@ def compile_host(
                 tuple(indices), tuple(map(str, indices)), tuple(types), ()
             ),
             seed_spec=KernelLaunchSpec(
-                tuner_guard=(),
                 specializations=seed_specs or specs,
                 cubin=b"",
                 arch=80,
@@ -183,9 +181,8 @@ def compile_host(
                 shared=0,
             ),
         )
-        emit_dynamic_hit_region(
-            dispatch, dispatch.operands, site, GridCatalog(site), LayoutCatalog(site)
-        )
+        validate_grids(site)
+        emit_dynamic_hit_region(dispatch, dispatch.operands, site, LayoutCatalog(site))
         module.operation.verify()
         PassManager.parse("builtin.module(trident-lowering-pipeline)").run(
             module.operation
@@ -264,7 +261,6 @@ class FunctionMapRuntimeTest(unittest.TestCase):
                 ),
                 TensorClassification(4, divisibility=16),
             ),
-            (),
         )
         misses = []
         (host, _, _), _ = compile_host(lambda *args: misses.append(args), route=route)
@@ -380,7 +376,6 @@ class FunctionMapRuntimeTest(unittest.TestCase):
                     divisibility=16,
                 ),
             ),
-            (),
         )
         misses, hits = [], []
         (host, install, clear), _ = compile_host(
@@ -422,7 +417,6 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         route = FunctionRouteSpec(
             "cpu_site",
             tuple(IntegerClassification(i, "exact", 0, maximum) for i in range(3)),
-            (),
         )
         misses, hits = [], []
         (host, install, _), _ = compile_host(
@@ -444,7 +438,6 @@ class FunctionMapRuntimeTest(unittest.TestCase):
             tuple(
                 IntegerClassification(i, "exact", 0, (1 << 63) - 1) for i in range(2)
             ),
-            (),
         )
         misses, hits = [], []
         (host, install, _), _ = compile_host(
@@ -558,7 +551,6 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         route = FunctionRouteSpec(
             "cpu_site",
             (IntegerClassification(0, "exact", 0, (1 << 63) - 1),),
-            (),
         )
 
         def record(handle, gx, args):
@@ -594,7 +586,7 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         hits = []
         (host, install, clear), _ = compile_host(
             lambda *args: self.fail("unexpected miss"),
-            grids=((("const", 0), one, one), (("op", "add", n, one), one, one)),
+            grids=((("const", 0), one, one), (n, one, one)),
             on_launch=lambda handle, gx, args: hits.append(
                 (gx, ctypes.c_int32.from_address(args[0]).value)
             ),
@@ -605,7 +597,7 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         clear()
         install(91, payload(1, 1, -1, (0,), 4))
         host(1264)
-        self.assertEqual(hits, [(1265, 1264)])
+        self.assertEqual(hits, [(1264, 1264)])
         clear()
 
     def test_fail_without_payload_returns_guard_match(self):

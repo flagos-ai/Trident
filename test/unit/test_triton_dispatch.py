@@ -4,7 +4,6 @@
 """Pure guard recipes, symbolic grids, and controlled callback lifetimes."""
 
 import gc
-import operator
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -16,14 +15,10 @@ import tvm_ffi as runtime
 from trident.core import ir, register_all_dialects
 from trident.triton_dispatch import (
     DispatchSite,
-    build_grid_expr,
     build_jit_guard,
-    build_tuner_guard,
     capture_triton_tuners,
     _SOURCE_TUNERS,
     eligible,
-    emit_grid_expr,
-    eval_grid_expr,
     register_fallback,
     specialization_attr,
 )
@@ -58,107 +53,6 @@ def tuner(keys, strategies):
 
 
 class TritonDispatchUnitTest(unittest.TestCase):
-    def test_buckets_cross_check(self):
-        for strategy in (exact, log, align):
-            source = tuner(["stride_am"], [strategy])
-            for value in ([0] if strategy is align else []) + [
-                1,
-                16,
-                17,
-                31,
-                32,
-                33,
-                48,
-                64,
-                65,
-            ]:
-                _, idx, lower, upper = build_tuner_guard(
-                    source, ["stride_am"], [value]
-                )[0]
-                self.assertEqual(idx, 0)
-                for candidate in range(0 if strategy is align else 1, 100):
-                    self.assertEqual(
-                        lower <= candidate <= upper,
-                        strategy(candidate) == strategy(value),
-                    )
-
-    def test_mixed_keys_and_dtypes(self):
-        source = tuner(["stride_bk", "M", "K"], [align, log, exact])
-        names = ["A", "M", "Output", "stride_bk", "K", "bias"]
-        values = [
-            torch.empty(1, dtype=torch.float16),
-            17,
-            torch.empty(1, dtype=torch.float32),
-            48,
-            16,
-            None,
-        ]
-        guards = build_tuner_guard(source, names, values)
-        self.assertEqual(
-            guards[:3],
-            (
-                ("int_range", 3, 33, 64),
-                ("int_range", 1, 17, 32),
-                ("int_range", 4, 16, 16),
-            ),
-        )
-        self.assertEqual([g[1] for g in guards if g[0] == "dtype"], [0, 2])
-        self.assertEqual(guards[-1], ("const", 5, None))
-
-    def test_exact_degradation_and_callable_identity(self):
-        def align32_strategy(value):
-            return value // 100
-
-        source = tuner(["N"], [align32_strategy])
-        self.assertEqual(
-            build_tuner_guard(source, ["N"], [48]), (("int_range", 0, 48, 48),)
-        )
-        source.strategy = [align]
-        source.early_config_prune = object()
-        self.assertEqual(
-            build_tuner_guard(source, ["N"], [48]), (("int_range", 0, 48, 48),)
-        )
-        source.early_config_prune = None
-        for value in (-5, -1, 0):
-            self.assertEqual(
-                build_tuner_guard(source, ["N"], [value]),
-                (("int_range", 0, value, value),),
-            )
-        with self.assertRaises(ValueError):
-            build_tuner_guard(source, ["N"], [1 << 63])
-
-    def test_signed_grid_semantics_and_emission(self):
-        for a in range(-25, 26):
-            for b in (-7, -3, 2, 8):
-                operands = [a, b]
-                lhs, rhs = ("operand", 0), ("operand", 1)
-                self.assertEqual(
-                    eval_grid_expr(("op", "floordiv", lhs, rhs), operands), a // b
-                )
-                self.assertEqual(
-                    eval_grid_expr(("op", "mod", lhs, rhs), operands), a % b
-                )
-                self.assertEqual(
-                    eval_grid_expr(("op", "cdiv", lhs, rhs), operands), -(-a // b)
-                )
-        with ir.Context() as ctx:
-            register_all_dialects(ctx)
-            with ir.Location.unknown(), ir.InsertionPoint(ir.Module.create().body):
-                value = emit_grid_expr(
-                    ("op", "floordiv", ("const", -7), ("const", 3)), []
-                )
-                self.assertEqual(value.owner.name, "arith.floordivsi")
-
-    def test_fx_recipe_includes_scalar_leaves(self):
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        a = graph.call_function(operator.add, (x, 15))
-        b = graph.call_function(operator.floordiv, (a, 16))
-        operands = []
-        recipe = build_grid_expr(b, operands)
-        self.assertEqual(operands, [x])
-        self.assertEqual(eval_grid_expr(recipe, [49]), 4)
-
     def test_jit_specialization_classes(self):
         param = SimpleNamespace(
             do_not_specialize=False,

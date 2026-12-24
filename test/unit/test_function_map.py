@@ -30,7 +30,7 @@ from trident.triton_dispatch import (
     route_key_for_capture,
     FunctionRouteVersion,
     KernelRecord,
-    GridCatalog,
+    validate_grids,
     LayoutCatalog,
     make_launch_layout,
     launch_kind,
@@ -38,9 +38,7 @@ from trident.triton_dispatch import (
     KernelLaunchSpec,
     RouteUpdate,
     build_function_route_spec,
-    _operand_jit_compatible,
     function_route_attr,
-    build_tuner_guard,
     canonical_body_key,
     eligible,
     execute_fallback,
@@ -59,7 +57,6 @@ def make_site(names=("m",)):
                 IntegerClassification(i, "align32", 0, 1024, divisibility=16)
                 for i in indices
             ),
-            (),
         ),
         device=0,
         kernel_load_count=0,
@@ -71,7 +68,7 @@ def make_site(names=("m",)):
         source_tuner=None,
         is_eligible_on_current_device=lambda: True,
     )
-    site.grid_catalog = GridCatalog(site)
+    validate_grids(site)
     site.layout_catalog = LayoutCatalog(site)
     site.active_function_version = FunctionRouteVersion(
         site, object(), Mock(return_value=None), Mock()
@@ -81,7 +78,6 @@ def make_site(names=("m",)):
 
 def make_spec():
     return KernelLaunchSpec(
-        tuner_guard=(),
         specializations=(("constant", 1),),
         cubin=b"binary",
         arch=80,
@@ -146,7 +142,6 @@ class FunctionMapUnitTest(unittest.TestCase):
         )
         spec = replace(
             make_spec(),
-            tuner_guard=build_tuner_guard(source, names, observed, site.fixed_indices),
             specializations=specializations
             or (("variable", (("kind", "i32"),)),) * len(names),
         )
@@ -163,36 +158,30 @@ class FunctionMapUnitTest(unittest.TestCase):
     def test_grid_catalog_preserves_recipes_and_grid_only_slots(self):
         site = make_site()
         one = ("const", 1)
-        count = ("operand", 2)
-        formula = ("op", "cdiv", count, ("operand", 1))
-        grid = (formula, ("operand", 0), one)
+        g0 = (("operand", 2), ("operand", 0), one)
+        g1 = (("operand", 3), ("operand", 0), one)
+        g2 = (one, ("const", 64), one)
         site.names = ("m", "BLOCK")
         site.arg_schema = ArgSchema(
-            (0, 2), ("m", "grid_0"), ("!tvm_ffi_abi.int",) * 2, (1,)
+            (0, 2, 3), ("m", "grid_0", "grid_1"), ("!tvm_ffi_abi.int",) * 3, (1,)
         )
-        site.configs = tuple(triton.Config({"BLOCK": v}) for v in (16, 16, 32, 64))
+        site.configs = tuple(triton.Config({"BLOCK": v}) for v in (16, 32, 64))
         site.grid_config_kwargs = tuple(tuple(c.kwargs.items()) for c in site.configs)
-        # At count=1 both divisions and the literal produce one.
-        site.grids = (grid, grid, grid, (one, ("operand", 0), one))
+        # Keep Dynamo's per-config grid slots directly without value dedup.
+        site.grids = (g0, g1, g2)
         site.seed_spec = replace(
             make_spec(),
-            grid=grid,
+            grid=g0,
             specializations=(("constant", 1), ("constant", 16)),
             config_indices=(1,),
         )
-        catalog = GridCatalog(site)
-        self.assertEqual(catalog.entries, GridCatalog(site).entries)
-        self.assertEqual(len(catalog.entries), 3)
-        self.assertEqual(
-            catalog.entries[0], (("op", "cdiv", count, ("const", 16)), *grid[1:])
-        )
-        for block, expected in ((16, 0), (32, 1), (128, None)):
-            spec = replace(
-                site.seed_spec, specializations=(("constant", 1), ("constant", block))
-            )
-            self.assertEqual(catalog.resolve(grid, spec), expected)
-        self.assertEqual(catalog.resolve(site.grids[-1], site.seed_spec), 2)
-        self.assertIsNone(catalog.resolve((count, *grid[1:]), site.seed_spec))
+        validate_grids(site)
+        self.assertEqual(site.grids.index(g0), 0)
+        self.assertEqual(site.grids.index(g1), 1)
+        self.assertEqual(site.grids.index(g2), 2)
+        site.grids = ((("operand", 99), one, one),)
+        with self.assertRaises(ValueError):
+            validate_grids(site)
         self.assertEqual(make_launch_layout(site, site.seed_spec).params, ())
 
     def test_layout_catalog_materializes_only_native_parameters(self):
@@ -364,7 +353,6 @@ class FunctionMapUnitTest(unittest.TestCase):
             route = FunctionRouteSpec(
                 "site-name",
                 (IntegerClassification(0, "align32", 0, 1024, divisibility=16),),
-                (),
             )
             self.assertEqual(route.sanitized_site, "encoded.736974652d6e616d65")
             attr = str(function_route_attr(route))
@@ -443,7 +431,6 @@ class FunctionMapUnitTest(unittest.TestCase):
             observed = (1, 64, k, k, stride_bk, stride, 1, k, 1)
             captured = replace(
                 spec,
-                tuner_guard=build_tuner_guard(site.source_tuner, site.names, observed),
                 specializations=tuple(
                     ("constant", 1)
                     if v == 1
@@ -475,10 +462,8 @@ class FunctionMapUnitTest(unittest.TestCase):
         site.function_route_spec = route
         for n in (lo, -15, 0, 1, hi):
             values = (64, n)
-            guard = build_tuner_guard(site.source_tuner, site.names, values)
-            self.assertIn(("int_range", 1, n, n), guard)
             self.assertEqual(
-                route_key_for_capture(site, replace(spec, tuner_guard=guard), values),
+                route_key_for_capture(site, spec, values),
                 (key[0], 2 * (n - lo) + int(n % 16 == 0)),
             )
         for n in (lo - 1, hi + 1, True, 2.5, "3"):
@@ -549,7 +534,6 @@ class FunctionMapUnitTest(unittest.TestCase):
             dtype_word = 2 | (32 << 8) | (1 << 16)
             self.assertEqual(key, (15, 2, 2 * dtype_word + bit))
             self.assertIsNone(compute_field_code(route.fields[-1], x.data_ptr()))
-            self.assertNotIn(("dtype", 1, 2, 32, 1), route.fixed_contract)
             fixed_site, fixed_spec, (fixed, words) = self.build_route(
                 [align],
                 (64, x, 32),
@@ -558,9 +542,7 @@ class FunctionMapUnitTest(unittest.TestCase):
                 fixed_indices=frozenset({1}),
             )
             self.assertEqual(fixed.fields[-1], TensorClassification(1, divisibility=16))
-            self.assertIn(("dtype", 1, 2, 32, 1), fixed.fixed_contract)
             self.assertEqual(words, (15, 2, bit))
-            self.assertEqual(fixed_spec.tuner_guard, (("int_range", 0, 33, 64),))
             fixed_site.function_route_spec = fixed
             self.assertEqual(
                 route_key_for_capture(fixed_site, fixed_spec, (64, x, 32)), words
@@ -570,14 +552,10 @@ class FunctionMapUnitTest(unittest.TestCase):
                 compute_route_key(route, (64, half, 32)),
                 (15, 2, 2 * (2 | (16 << 8) | (1 << 16)) + 1),
             )
-            self.assertIsNone(
-                route_key_for_capture(fixed_site, fixed_spec, (64, half, 32))
-            )
             site.function_route_spec = route
             self.assertEqual(route_key_for_capture(site, spec, (64, x, 32)), key)
             other = offset if bit else aligned
             values = (64, other, 32)
-            self.assertIsNone(route_key_for_capture(site, spec, values))
             captured = replace(
                 spec, specializations=specs("not_divisible" if bit else "divisibility")
             )
@@ -585,8 +563,6 @@ class FunctionMapUnitTest(unittest.TestCase):
                 route_key_for_capture(site, captured, values),
                 (15, 2, 2 * dtype_word + 1 - bit),
             )
-            changed = replace(captured, tuner_guard=(("dtype", 1, 2, 16, 1),))
-            self.assertIsNone(route_key_for_capture(site, changed, values))
 
     def test_tensor_alignment_opt_out(self):
         x = torch.empty(16)
@@ -610,12 +586,8 @@ class FunctionMapUnitTest(unittest.TestCase):
                 specializations=(pointer, ("constant", None)),
                 fixed_indices={0, 1},
             )
-            self.assertEqual(spec.tuner_guard, ())
             self.assertEqual(route.fields, (SingletonClassification(0),))
             self.assertEqual(words, (0,))
-            self.assertIn(
-                ("constant", 1, None, ("constant", None)), route.fixed_contract
-            )
 
     def test_integer_jit_specialization_options_and_capture(self):
         _, _, (route, _) = self.build_route(
@@ -641,15 +613,10 @@ class FunctionMapUnitTest(unittest.TestCase):
             route_key_for_capture(site, one, (64, 1)),
             compute_route_key(route, (64, 1)),
         )
-        self.assertIsNone(route_key_for_capture(site, one, (64, 2)))
-        excluded = replace(
-            spec,
-            specializations=(
-                spec.specializations[0],
-                ("variable", (("kind", "i64"), ("exclude_i32", True))),
-            ),
+        self.assertNotEqual(
+            compute_route_key(route, (64, 1)),
+            compute_route_key(route, (64, 2)),
         )
-        self.assertIsNone(route_key_for_capture(site, excluded, (64, 64)))
 
     def test_nan_uses_float_abi_without_literal_equality(self):
         observed = (float("nan"),)
@@ -747,7 +714,6 @@ class FunctionMapUnitTest(unittest.TestCase):
         observed = (48, 64, torch.empty(4))
         spec = replace(
             make_spec(),
-            tuner_guard=build_tuner_guard(source, names, observed, site.fixed_indices),
             specializations=(("variable", (("kind", "i32"),)),) * 2
             + (("variable", (("kind", "!llvm.ptr"), ("divisibility", 16))),),
         )
@@ -793,8 +759,6 @@ class FunctionMapUnitTest(unittest.TestCase):
     def test_body_identity_includes_bindings_and_symbolic_grid(self):
         site, spec = make_site(), make_spec()
         key = canonical_body_key(site, spec)
-        self.assertTrue(_operand_jit_compatible(spec, 0, 1))
-        self.assertFalse(_operand_jit_compatible(spec, 0, 2))
         self.assertNotEqual(
             key, canonical_body_key(site, replace(spec, grid=(("const", 2),) * 3))
         )
@@ -1000,12 +964,11 @@ class FunctionMapUnitTest(unittest.TestCase):
             function_route_spec=FunctionRouteSpec(
                 "unit",
                 (IntegerClassification(0, "align32", 0, 1024, divisibility=16),),
-                (),
             ),
             seed_spec=make_spec(),
             seed_key=(90,),
         )
-        site.grid_catalog = GridCatalog(site)
+        validate_grids(site)
         site.layout_catalog = LayoutCatalog(site)
         gm._dispatch_sites = [site]
         with gm.ctx, ir.Location.unknown():
@@ -1121,7 +1084,6 @@ class FunctionMapUnitTest(unittest.TestCase):
         site.function_route_spec = FunctionRouteSpec(
             "unit",
             (IntegerClassification(0, "align32", 0, 1024, divisibility=16),),
-            (),
         )
         site.seed_spec, site.seed_key = spec, (90,)
         site.active_function_version = None
@@ -1171,7 +1133,6 @@ class FunctionMapUnitTest(unittest.TestCase):
         site.function_route_spec = FunctionRouteSpec(
             "unit",
             (IntegerClassification(0, "align32", 0, 1024, divisibility=16),),
-            (),
         )
         site.seed_spec, site.seed_key = spec, (90,)
         site.active_function_version = None

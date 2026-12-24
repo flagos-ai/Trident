@@ -248,7 +248,6 @@ def gems_bmm_wrapper(a, b):
 class FunctionMapIdentityTest(unittest.TestCase):
     def test_equal_binary_requires_equal_grid_and_argument_binding(self):
         spec = KernelLaunchSpec(
-            tuner_guard=(),
             specializations=(("variable", (("kind", "i32"),)),) * 2,
             cubin=b"identical cubin bytes",
             arch=80,
@@ -427,15 +426,10 @@ class FunctionMapLaunchTest(unittest.TestCase):
                 self.assertEqual(
                     len(site.active_function_version.routes), fallbacks + 1
                 )
-        # The same symbolic ceildiv must be evaluated using each call's M.
+        # Each candidate's symbolic ceildiv reuses the FX-lowered grid operand.
         spec = site.seed_spec
-        from trident.triton_dispatch import eval_grid_expr
-
-        for n, expected in ((48, 3), (64, 4), (49, 4), (50, 4)):
-            values = [None] * len(site.names)
-            values[site.names.index("N")] = n
-            values[site.names.index("BLOCK")] = 16
-            self.assertEqual(eval_grid_expr(spec.grid[0], values), expected)
+        self.assertEqual(spec.grid[0][0], "operand")
+        self.assertGreaterEqual(spec.grid[0][1], len(site.names))
 
     def test_old_body_new_key_then_new_body_preserves_all_routes(self):
         from trident.core.execution_engine import ExecutionEngine
