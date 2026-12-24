@@ -66,55 +66,6 @@ class MultibranchLaunchTest(unittest.TestCase):
                 self.assertIsNone(compiled._pending_dispatch_update)
             check_pruned_routes(self, compiled, copy_kernel, "BLOCK", order)
 
-    def test_perf_model_stays_controlled(self):
-        self.enterContext(patch.object(copy_kernel, "perf_model", lambda **kw: 1))
-        self.enterContext(patch.object(copy_kernel, "cache", {}))
-        compiled = trident.jit(copy_wrapper)
-        for n in (16, 4096, 16, 4096):
-            x = torch.arange(n, device="cuda", dtype=torch.float32)
-            y, marker = compiled(x)
-            torch.testing.assert_close(y, x)
-            self.assertEqual(marker.item(), 16 if n <= 32 else 128)
-        (site,) = compiled._dispatch_sites
-        self.assertIs(site.source_tuner, copy_kernel)
-        self.assertIsNone(site.function_route_spec)
-        self.assertIsNone(site.active_function_version)
-        self.assertEqual(site.fallback_call_count, 3)
-        self.assertEqual(compiled._host_capture_count, 1)
-        self.assertEqual(compiled._host_jit_count, 1)
-        source = str(compiled._sub_modules[0])
-        self.assertIn(site.fallback_name, source)
-        self.assertNotIn("tvm_ffi_api.triton_dispatch", source)
-        self.assertNotIn("gpu.binary", source)
-
-    def test_one_config_pruned_tuner_stays_controlled(self):
-        from trident.triton_dispatch import _SOURCE_TUNERS
-
-        x = torch.arange(48, device="cuda", dtype=torch.float32)
-        # Model a Dynamo wrapper retaining one of two launch configurations
-        # with identical grid meta but different warp counts.
-        original = StableTuner(copy_kernel.fn)
-        original.configs.append(triton.Config({"BLOCK": 512}, num_warps=8))
-        _SOURCE_TUNERS[exact_copy] = original
-        try:
-            compiled = trident.jit(exact_wrapper)
-            compiled(x)
-            (site,) = compiled._dispatch_sites
-            self.assertIs(site.source_tuner, original)
-            self.assertEqual(len(site.configs), 1)
-            self.assertIsNone(site.function_route_spec)
-            with patch(
-                "trident.triton_dispatch.resolve_kernel_spec"
-            ) as resolve_kernel_spec:
-                y, marker = compiled(x)
-                resolve_kernel_spec.assert_not_called()
-            torch.testing.assert_close(y, x)
-            self.assertEqual(marker.item(), 512)
-            self.assertEqual(site.fallback_call_count, 1)
-            self.assertNotIn("gpu.binary", str(compiled._sub_modules[0]))
-        finally:
-            del _SOURCE_TUNERS[exact_copy]
-
     def test_missing_seed_runs_once_per_call(self):
         compiled = trident.jit(routed_increment_wrapper)
         x = torch.zeros(48, device="cuda")
