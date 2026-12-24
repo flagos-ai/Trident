@@ -9,7 +9,6 @@ import hashlib
 import inspect
 import logging
 import math
-import operator
 import re
 import sys
 import weakref
@@ -167,114 +166,6 @@ def capture_triton_tuners():
         yield
 
 
-GridExpr = tuple
-_GRID_OPS = {
-    operator.add: "add",
-    operator.sub: "sub",
-    operator.mul: "mul",
-    operator.floordiv: "floordiv",
-    operator.truediv: "truediv",
-    operator.mod: "mod",
-    operator.neg: "neg",
-    max: "max",
-    min: "min",
-    torch.sym_max: "max",
-    torch.sym_min: "min",
-    math.ceil: "ceil",
-    triton.cdiv: "cdiv",
-    torch.sym_int: "int",
-}
-
-
-def build_grid_expr(value, operands):
-    """Build a tuple recipe, extending the explicit SSA operand list at leaves."""
-    if isinstance(value, int):
-        return ("const", value)
-    if isinstance(value, torch.fx.Node):
-        if value.op == "call_function" and value.target in _GRID_OPS:
-            return (
-                "op",
-                _GRID_OPS[value.target],
-                *(build_grid_expr(a, operands) for a in value.args),
-            )
-        if value not in operands:
-            operands.append(value)
-        return ("operand", operands.index(value))
-    raise TypeError(f"unsupported symbolic grid leaf: {value!r}")
-
-
-def eval_grid_expr(expr, runtime_operand_values):
-    if expr[0] == "const":
-        return expr[1]
-    if expr[0] == "operand":
-        return runtime_operand_values[expr[1]]
-    args = [eval_grid_expr(a, runtime_operand_values) for a in expr[2:]]
-    operations = {
-        "add": operator.add,
-        "sub": operator.sub,
-        "mul": operator.mul,
-        "floordiv": operator.floordiv,
-        "truediv": operator.truediv,
-        "mod": operator.mod,
-        "neg": operator.neg,
-        "max": max,
-        "min": min,
-        "ceil": math.ceil,
-        "int": int,
-        "cdiv": lambda a, b: -(-a // b),
-    }
-    return operations[expr[1]](*args)
-
-
-def emit_grid_expr(expr, dispatch_operands, loc=None):
-    if expr[0] == "const":
-        return native(constant(expr[1]))
-    if expr[0] == "operand":
-        value = dispatch_operands[expr[1]]
-        if isinstance(value.type, ir.IntegerType):
-            if value.type.width == 64:
-                return value
-            return arith.extsi(ir.IntegerType.get_signless(64), value, loc=loc)
-        return native(value)
-    name = expr[1]
-    # ceil(a / b) must avoid floating-point rounding and signed truncation.
-    if name == "ceil" and expr[2][:2] == ("op", "truediv"):
-        return emit_grid_expr(("op", "cdiv", *expr[2][2:]), dispatch_operands, loc)
-    if name == "int" and expr[2][:2] == ("op", "truediv"):
-        args = [emit_grid_expr(a, dispatch_operands, loc) for a in expr[2][2:]]
-        return arith.divsi(*args, loc=loc)
-    args = [emit_grid_expr(a, dispatch_operands, loc) for a in expr[2:]]
-    if name in ("int", "ceil"):
-        return args[0]
-    if name == "neg":
-        return arith.subi(native(constant(0)), args[0], loc=loc)
-    if name == "cdiv":
-        quotient = arith.floordivsi(*args, loc=loc)
-        remainder = arith.subi(args[0], arith.muli(quotient, args[1], loc=loc), loc=loc)
-        nonzero = arith.cmpi(
-            arith.CmpIPredicate.ne, remainder, native(constant(0)), loc=loc
-        )
-        increment = arith.extui(ir.IntegerType.get_signless(64), nonzero, loc=loc)
-        return arith.addi(quotient, increment, loc=loc)
-    if name == "mod":
-        quotient = arith.floordivsi(*args, loc=loc)
-        return arith.subi(args[0], arith.muli(quotient, args[1], loc=loc), loc=loc)
-    functions = {
-        "add": arith.addi,
-        "sub": arith.subi,
-        "mul": arith.muli,
-        "floordiv": arith.floordivsi,
-        "max": arith.maxsi,
-        "min": arith.minsi,
-    }
-    if name not in functions:
-        raise ValueError(f"grid operation cannot be emitted as i64: {name}")
-    result = args[0]
-    for rhs in args[1:]:
-        result = functions[name](result, rhs, loc=loc)
-    return result
-
-
 def strategy_name(tuner, strat):
     table = getattr(tuner, "_strategy_table", {})
     if strat is None:
@@ -297,55 +188,6 @@ def strategy_name(tuner, strat):
 def dtype_fields(value):
     dtype = runtime.convert(value.dtype)
     return (dtype.type_code, dtype.bits, dtype.lanes)
-
-
-def build_tuner_guard(tuner, names, values, fixed_indices=frozenset()):
-    if tuner is None:
-        return ()
-    strategies = getattr(tuner, "strategy", None)
-    if not isinstance(strategies, (list, tuple)):
-        strategies = [strategies] * len(tuner.keys)
-    kinds = [strategy_name(tuner, s) for s in strategies]
-    exact = (
-        any(k is None for k in kinds)
-        or getattr(tuner, "early_config_prune", None)
-        or getattr(tuner, "perf_model", None)
-    )
-    guards = []
-    for key, kind in zip(tuner.keys, kinds, strict=True):
-        idx = names.index(key)
-        value = values[idx]
-        if type(value) is int:
-            if not -(1 << 63) <= value < (1 << 63):
-                raise ValueError("tuning key is outside i64")
-            lower = upper = value
-            if not exact and kind in ("log", "align32") and value >= 1:
-                bucket = (
-                    (1 << (value - 1).bit_length())
-                    if kind == "log" or value <= 32
-                    else ((value + 31) // 32) * 32
-                )
-                lower = (
-                    1
-                    if bucket == 1
-                    else bucket // 2 + 1
-                    if kind == "log" or value <= 32
-                    else bucket - 31
-                )
-                upper = bucket
-                if upper >= 1 << 63:
-                    lower = upper = value
-            guards.append(("int_range", idx, lower, upper))
-        else:
-            guards.append(("const", idx, value))
-    for idx, value in enumerate(values):
-        if idx in fixed_indices:
-            continue
-        if isinstance(value, torch.Tensor):
-            guards.append(("dtype", idx, *dtype_fields(value)))
-        elif value is None:
-            guards.append(("const", idx, None))
-    return tuple(guards)
 
 
 def constant_attr(value):
@@ -435,7 +277,6 @@ def specialization_attr(spec):
 
 @dataclass(frozen=True)
 class KernelLaunchSpec:
-    tuner_guard: tuple
     specializations: tuple
     cubin: bytes
     arch: int
@@ -517,60 +358,26 @@ def _candidate_bindings(site):
         )
 
 
-class GridCatalog:
-    """Site-local IDs for structural grid recipes in original dispatch slots."""
-
-    def __init__(self, site):
-        self.schema = site.arg_schema
-        self.types = dict(
-            zip(self.schema.dispatch_indices, self.schema.mlir_types, strict=True)
+def validate_grids(site):
+    types = dict(
+        zip(
+            site.arg_schema.dispatch_indices,
+            site.arg_schema.mlir_types,
+            strict=True,
         )
-        ids = {}
-        for grid, values in _candidate_bindings(site):
-            try:
-                normalized = self._normalize(grid, values)
-            except ValueError:
-                continue
-            ids.setdefault(normalized, len(ids))
-        self.entries = tuple(ids)
-        self._ids = ids
-        if self.resolve(site.seed_spec.grid, site.seed_spec) is None:
-            raise ValueError("seed grid cannot be bound to a Host recipe")
-
-    def _normalize(self, grid, values):
-        def visit(expr, division=False):
-            match expr:
-                case ("operand", i) if i in self.schema.config_only_indices:
-                    return visit(("const", values.get(i)))
-                case ("operand", i) if self.types.get(i) in (
-                    "!tvm_ffi_abi.int",
-                    "i64",
-                    "i32",
-                ):
-                    return ("operand", i)
-                case ("const", v) if type(v) is int and -(2**63) <= v < 2**63:
-                    return ("const", v)
-                case ("op", op, *args) if op in _GRID_OPS.values():
-                    if op == "truediv" and not division:
-                        raise ValueError("unconverted grid division")
-                    arity = 1 if op in ("ceil", "int", "neg") else 2
-                    if len(args) == arity or (op in ("min", "max") and len(args) > 2):
-                        return (
-                            "op",
-                            op,
-                            *(visit(arg, op in ("ceil", "int")) for arg in args),
-                        )
-            raise ValueError("unsupported grid expression")
-
-        if len(grid) != 3:
-            raise ValueError("expected a 3D grid")
-        return tuple(map(visit, grid))
-
-    def resolve(self, grid, spec):
-        try:
-            return self._ids.get(self._normalize(grid, _config_values(spec)))
-        except ValueError:
-            return None
+    )
+    for grid in site.grids:
+        if len(grid) != 3 or not all(
+            (dim[0] == "const" and type(dim[1]) is int and -(2**63) <= dim[1] < 2**63)
+            or (
+                dim[0] == "operand"
+                and types.get(dim[1]) in ("!tvm_ffi_abi.int", "i64", "i32")
+            )
+            for dim in grid
+        ):
+            raise ValueError("unsupported grid slot")
+    if site.seed_spec.grid not in site.grids:
+        raise ValueError("seed grid cannot be bound to a Host slot")
 
 
 @dataclass(frozen=True)
@@ -616,10 +423,6 @@ def make_launch_layout(site, spec):
             if s[0] == "constant":
                 continue
             value = config.get(i)
-            if type(value) is int:
-                bounds = _specialization_int_bounds(s)
-                if not bounds or not bounds[0] <= value <= bounds[1]:
-                    raise ValueError("config value is outside parameter range")
             source = ("config", i, value)
             source_type = {int: "i64", bool: "i1", float: "f64"}.get(type(value))
         elif i in types:
@@ -633,20 +436,6 @@ def make_launch_layout(site, spec):
             source_type
         ):
             raise ValueError("unsupported kernel parameter type")
-        fields = dict(s[1])
-        if fields.get("is_unsigned") and not fields["kind"].startswith("i"):
-            raise ValueError("unsigned flag on non-integer parameter")
-        dtype = tuple(
-            fields.get(k) for k in ("dtype_code", "dtype_bits", "dtype_lanes")
-        )
-        if any(v is not None for v in dtype) and not (
-            fields["kind"] == "!llvm.ptr"
-            and all(type(v) is int for v in dtype)
-            and 0 <= dtype[0] < 256
-            and 0 < dtype[1] < 256
-            and 0 < dtype[2] < 65536
-        ):
-            raise ValueError("invalid tensor dtype")
         params.append((source, s))
     return LaunchLayout(tuple(params), tuple(guards))
 
@@ -824,7 +613,6 @@ Classification = IntegerClassification | TensorClassification | SingletonClassif
 class FunctionRouteSpec:
     site: str
     fields: tuple[Classification, ...]
-    fixed_contract: tuple = ()
 
     @property
     def sanitized_site(self):
@@ -913,48 +701,6 @@ def _compute_route_code(route, value: int | torch.Tensor) -> int | None:
     return (row << 1) | int((value & 15) == 0) if align else row
 
 
-def _operand_jit_compatible(spec, operand_index, observed_value):
-    s = spec.specializations[operand_index]
-    if s[0] == "constant":
-        return type(s[1]) is type(observed_value) and s[1] == observed_value
-    if s[0] == "variable_const" and (
-        type(s[2]) is not type(observed_value) or s[2] != observed_value
-    ):
-        return False
-    if s[0] not in ("variable", "variable_const"):
-        return False
-    fields = dict(s[1])
-    kind = fields.get("kind")
-    if isinstance(observed_value, torch.Tensor):
-        if kind != "!llvm.ptr":
-            return False
-        for key, val in zip(
-            ("dtype_code", "dtype_bits", "dtype_lanes"), dtype_fields(observed_value)
-        ):
-            if fields.get(key, val) != val:
-                return False
-        value = observed_value.data_ptr()
-    elif type(observed_value) is int:
-        bounds = _specialization_int_bounds(s)
-        value = observed_value
-        if not bounds or not bounds[0] <= value <= bounds[1]:
-            return False
-        if fields.get("exclude_i32") and _I32_MIN <= value <= _I32_MAX:
-            return False
-        if fields.get("exclude_one") and value == 1:
-            return False
-    else:
-        return (type(observed_value) is bool and kind == "i1") or (
-            type(observed_value) is float and kind in ("f32", "f64")
-        )
-    return (
-        fields.get("divisibility", 1) in (1, 16)
-        and fields.get("not_divisible", 1) in (1, 16)
-        and (fields.get("divisibility") != 16 or value % 16 == 0)
-        and (fields.get("not_divisible") != 16 or value % 16 != 0)
-    )
-
-
 def _specialization_int_bounds(specialization) -> tuple[int, int] | None:
     if specialization[0] == "constant" and type(specialization[1]) is int:
         # Unannotated equal-to-one specializations otherwise use i32.
@@ -971,81 +717,13 @@ def _specialization_int_bounds(specialization) -> tuple[int, int] | None:
     return -(1 << (width - 1)), (1 << (width - 1)) - 1
 
 
-def _bound_signature_matches(site, spec, values):
-    # Reconstruct the original call, including JIT defaults. The real binder
-    # distinguishes constexpr 1 from an annotated 1 occupying an ABI slot.
-    if not site.is_eligible_on_current_device() or not supported_launch(spec):
-        return False
-    if (
-        spec.config_indices != site.arg_schema.config_only_indices
-        or spec.arch != site.seed_spec.arch
-    ):
-        return False
-    if tuple(i for i, _ in spec.config_values) != spec.config_indices:
-        return False
-    binder = site.jit_fn.device_caches[site.device][-1]
-    kwargs = {name: values[i] for name, i in site.call_indices}
-    kwargs.update(site.call_constants)
-    params = site.jit_fn.params
-    for grid, config in zip(site.grids, site.configs, strict=True):
-        if grid != spec.grid:
-            continue
-        bound, signature, _ = binder(**{**kwargs, **config.all_kwargs()})
-        if any(
-            type(bound[params[i].name]) is not type(value)
-            or bound[params[i].name] != value
-            for i, value in spec.config_values
-        ):
-            continue
-        return (
-            spec.signature
-            == tuple((p.name, s[0]) for p, s in zip(params, signature, strict=True))
-            and spec.constexprs
-            == tuple(
-                (p.name, s[1])
-                for p, s in zip(params, signature, strict=True)
-                if s[0] == "constexpr"
-            )
-            and spec.specializations
-            == build_jit_guard(site.jit_fn, signature, [bound[p.name] for p in params])
-        )
-    return False
-
-
 def route_key_for_capture(site, spec, observed_values) -> RouteKey | None:
-    return _validated_route_key(site.function_route_spec, site, spec, observed_values)
-
-
-def _validated_route_key(route, site, spec, observed_values):
+    route = site.function_route_spec
     if route is None or len(spec.specializations) != len(site.jit_fn.params):
         return None
-    if spec.tuner_guard != build_tuner_guard(
-        site.source_tuner, site.names, observed_values, site.fixed_indices
-    ):
-        return None
-    if getattr(site, "arg_schema", None) is not None and not _bound_signature_matches(
-        site, spec, observed_values
-    ):
-        return None
-    for pred, i, *args in route.fixed_contract:
-        value = observed_values[i]
-        s = spec.specializations[i]
-        if pred == "constant" and (
-            type(value) is not type(args[0]) or value != args[0] or s != args[1]
-        ):
-            return None
-        if pred == "abi" and _abi_specialization(s) != args[0]:
-            return None
-        if pred == "dtype" and (
-            not isinstance(value, torch.Tensor) or dtype_fields(value) != tuple(args)
-        ):
-            return None
-        if pred == "width" and _specialization_int_bounds(s) != args[0]:
-            return None
-    if any(
-        not _operand_jit_compatible(spec, i, observed_values[i])
-        for i in range(len(spec.specializations))
-        if i not in spec.config_indices
+    if (
+        getattr(site, "is_eligible_on_current_device", None)
+        and not site.is_eligible_on_current_device()
     ):
         return None
     return compute_route_key(route, observed_values)
@@ -1078,7 +756,6 @@ class DispatchSite:
     seed_key: RouteKey | None = None
     active_function_version: FunctionRouteVersion | None = None
     kernel_load_count: int = 0
-    grid_catalog: GridCatalog | None = None
     layout_catalog: LayoutCatalog | None = None
 
     def is_eligible_on_current_device(self) -> bool:
@@ -1193,9 +870,6 @@ def resolve_kernel_spec(site, values, config_idx, kernel=None, binding=None):
     if not eligible(site):
         return None
     return KernelLaunchSpec(
-        tuner_guard=build_tuner_guard(
-            site.source_tuner, site.names, values, site.fixed_indices
-        ),
         specializations=build_jit_guard(site.jit_fn, specialization, parameter_values),
         cubin=bytes(kernel.asm["cubin"]),
         arch=kernel.metadata.target.arch,
@@ -1308,11 +982,9 @@ def execute_fallback(site, *ffi_args) -> RouteUpdate | None:
             raise RuntimeError("ambiguous configs have different symbolic grids")
         last_matches[:] = matches
         last[0] = matches[0] if matches else 0
-        launch_values = list(values)
-        for name, value in site.grid_config_kwargs[last[0]] if matches else ():
-            if name in site.names:
-                launch_values[site.names.index(name)] = value
-        return tuple(eval_grid_expr(e, launch_values) for e in site.grids[last[0]])
+        return tuple(
+            e[1] if e[0] == "const" else values[e[1]] for e in site.grids[last[0]]
+        )
 
     entry = site.source_tuner or site.jit_fn
     try:
@@ -1395,7 +1067,7 @@ def emit_fallback(operands, name):
     return branch.results[0]
 
 
-def _integer_field(i, param, typ, specialization, strategy, fixed):
+def _integer_field(i, param, typ, specialization, strategy):
     bounds = _specialization_int_bounds(specialization)
     annotated = getattr(param, "annotation_type", "unknown")
     # A real, unannotated JIT parameter binds according to the signed i32
@@ -1407,8 +1079,6 @@ def _integer_field(i, param, typ, specialization, strategy, fixed):
         variable_width = False
     elif variable_width:
         bounds = _I64_MIN, _I64_MAX
-    if not variable_width:
-        fixed.append(("width", i, _specialization_int_bounds(specialization)))
     one = strategy is None and not param.do_not_specialize
     align = _needs_alignment(param)
     if (
@@ -1466,23 +1136,14 @@ def build_function_route_spec(
             or strategies.setdefault(i, kind) != kind
         ):
             return reject(i, "tuner key", "config-only or conflicting strategies")
-    if spec.tuner_guard != build_tuner_guard(
-        tuner, site.names, observed_values, site.fixed_indices
-    ):
-        return reject("?", "tuner", "seed guard does not match observed values")
-    tuners, integers, tensors, fixed = [], [], [], []
-    # Cover every predicate at its original operand index. There are no
-    # remaining dependencies requiring symbolic independence or sample hints.
+    tuners, integers, tensors = [], [], []
+    # Cover every predicate at its original operand index.
     for i, s in enumerate(spec.specializations):
         if i in spec.config_indices:
             continue
         value = observed_values[i]
         param = site.jit_fn.params[i]
         typ = str(getattr(dispatch_values[i], "type", None))
-        if not _operand_jit_compatible(spec, i, value):
-            return reject(
-                i, "JIT specialization", "incompatible seed or unsupported operand"
-            )
         if (
             s[0] == "variable"
             and not _needs_alignment(param)
@@ -1492,14 +1153,14 @@ def build_function_route_spec(
         if i in site.fixed_indices and not isinstance(value, torch.Tensor):
             if type(value) is float and math.isnan(value):
                 return reject(i, "constant", "NaN cannot prove equality")
-            fixed.append(("constant", i, value, s))
             continue
         if isinstance(value, torch.Tensor):
             if i in strategies:
                 return reject(i, "tuner", "tensor object identity is not classifiable")
+            if s[0] != "variable" or dict(s[1]).get("kind") != "!llvm.ptr":
+                return reject(i, "tensor", "incompatible tensor specialization")
             align = _needs_alignment(param)
             if i in site.fixed_indices:
-                fixed.append(("dtype", i, *dtype_fields(value)))
                 if not align:
                     continue
             elif typ not in ("!tvm_ffi_api.tensor", "!tvm_ffi_abi.tensor"):
@@ -1512,8 +1173,12 @@ def build_function_route_spec(
                 )
             )
         elif type(value) is int:
-            if getattr(param, "is_constexpr", False) or (
-                s[0] in ("constant", "variable_const") and value != 1
+            bounds = _specialization_int_bounds(s)
+            if (
+                getattr(param, "is_constexpr", False)
+                or bounds is None
+                or not bounds[0] <= value <= bounds[1]
+                or (s[0] in ("constant", "variable_const") and value != 1)
             ):
                 return reject(i, "constexpr", "no constant proof")
             if typ not in ("!tvm_ffi_abi.int", "i64", "i32"):
@@ -1521,13 +1186,18 @@ def build_function_route_spec(
             strategy = strategies.get(i)
             if strategy == "default":
                 strategy = "exact"
-            field = _integer_field(i, param, typ, s, strategy, fixed)
+            field = _integer_field(i, param, typ, s, strategy)
             if field:
                 (integers if field.bucket == "none" else tuners).append(field)
         elif (
-            i not in strategies and s[0] == "variable" and type(value) in (float, bool)
+            i not in strategies
+            and s[0] == "variable"
+            and (
+                (type(value) is bool and dict(s[1]).get("kind") == "i1")
+                or (type(value) is float and dict(s[1]).get("kind") in ("f32", "f64"))
+            )
         ):
-            fixed.append(("abi", i, _abi_specialization(s)))
+            continue
         else:
             return reject(i, "constant", "no proof or runtime classification")
     tuners.sort(key=lambda f: list(strategies).index(f.operand_index))
@@ -1536,17 +1206,10 @@ def build_function_route_spec(
         if not dispatch_values:
             return reject("?", "singleton", "no placeholder operand")
         fields = (SingletonClassification(0),)
-    route = FunctionRouteSpec(site_name, fields, tuple(fixed))
-    key = _validated_route_key(route, site, spec, observed_values)
+    route = FunctionRouteSpec(site_name, fields)
+    key = compute_route_key(route, observed_values)
     if key is None:
-        for field in fields:
-            if compute_field_code(field, observed_values[field.operand_index]) is None:
-                return reject(
-                    field.operand_index,
-                    type(field).__name__,
-                    "seed outside encoding domain",
-                )
-        return reject("?", "install contract", "seed signature or config mismatch")
+        return reject("?", "route key", "seed outside encoding domain")
     return route, key
 
 
@@ -1585,9 +1248,7 @@ def emit_function_route_fallback(dispatch, operands, name, num_words):
         tvm_ffi.api.DispatchYieldOp(result)
 
 
-def emit_dynamic_hit_region(
-    dispatch, dispatch_values, site, grid_catalog, layout_catalog
-):
+def emit_dynamic_hit_region(dispatch, dispatch_values, site, layout_catalog):
     """Select grid and parameter packing independently, borrowing the route lease."""
     ptr = ir.Type.parse("!llvm.ptr")
     i64 = ir.IntegerType.get_signless(64)
@@ -1649,11 +1310,19 @@ def emit_dynamic_hit_region(
             ),
         )
 
+    def _grid_dim(expr):
+        if expr[0] == "const":
+            return native(constant(expr[1]))
+        value = dispatch_values[expr[1]]
+        if isinstance(value.type, ir.IntegerType):
+            return value if value.type.width == 64 else arith.extsi(i64, value)
+        return native(value)
+
     def dimensions(entry):
-        return [emit_grid_expr(expr, dispatch_values) for expr in entry]
+        return [_grid_dim(expr) for expr in entry]
 
     with ir.InsertionPoint(block):
-        entries = grid_catalog.entries
+        entries = site.grids
         if len(entries) == 1:
             outcome = choose(
                 matches(grid_id, 0), lambda: select_abi(dimensions(entries[0])), reject

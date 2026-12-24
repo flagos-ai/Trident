@@ -596,7 +596,7 @@ class TridentFxImporter:
         from .triton_dispatch import (
             DispatchSite,
             ArgSchema,
-            GridCatalog,
+            validate_grids,
             LayoutCatalog,
             supported_launch,
             emit_dynamic_hit_region,
@@ -604,7 +604,6 @@ class TridentFxImporter:
             emit_function_route_fallback,
             function_route_attr,
             register_fallback,
-            build_grid_expr,
             emit_fallback,
             resolve_kernel_spec,
             _runtime_kwargs,
@@ -617,10 +616,17 @@ class TridentFxImporter:
             raise RuntimeError("unpruned configs and symbolic grids do not correspond")
         names = tuple(operands)
         fx_operands = [v for _, v in specifications.values()]
-        grids = tuple(
-            tuple(build_grid_expr(v, fx_operands) for v in grid)
-            for grid in node.kwargs["grid"]
-        )
+
+        def grid_slot(value):
+            if isinstance(value, int):
+                return ("const", value)
+            if isinstance(value, torch.fx.Node):
+                if value not in fx_operands:
+                    fx_operands.append(value)
+                return ("operand", fx_operands.index(value))
+            raise TypeError(f"unsupported symbolic grid leaf: {value!r}")
+
+        grids = tuple(tuple(grid_slot(v) for v in grid) for grid in node.kwargs["grid"])
         if len(grids) == 1 and configs:
             if any(c.kwargs != configs[0].kwargs for c in configs[1:]):
                 raise RuntimeError(
@@ -741,7 +747,7 @@ class TridentFxImporter:
             site.arg_schema = schema
             site.seed_spec = spec
             try:
-                site.grid_catalog = GridCatalog(site)
+                validate_grids(site)
                 site.layout_catalog = LayoutCatalog(site)
             except ValueError as exc:
                 logging.getLogger(__name__).debug("Cannot route %s: %s", node.name, exc)
@@ -757,7 +763,7 @@ class TridentFxImporter:
             )
             if planned is None:
                 site.arg_schema = site.seed_spec = None
-                site.grid_catalog = site.layout_catalog = None
+                site.layout_catalog = None
                 return emit_fallback(dispatch_values, site.fallback_name)
             route, site.seed_key = planned
             site.function_route_spec = route
@@ -770,7 +776,7 @@ class TridentFxImporter:
                 loc=loc,
             ).opview
             emit_dynamic_hit_region(
-                dispatch, dispatch_values, site, site.grid_catalog, site.layout_catalog
+                dispatch, dispatch_values, site, site.layout_catalog
             )
             emit_function_route_fallback(
                 dispatch, dispatch_values, site.fallback_name, len(route.fields)

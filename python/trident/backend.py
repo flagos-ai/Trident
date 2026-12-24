@@ -110,10 +110,11 @@ def prepare_record(version, spec):
         or len(spec.specializations) != site.layout_catalog.arity
     ):
         raise ValueError("Unsupported Triton launch metadata")
-    grid_id = site.grid_catalog.resolve(spec.grid, spec)
-    if grid_id is None:
-        raise ValueError("Unknown Triton dispatch grid")
-    grid = site.grid_catalog.entries[grid_id]
+    try:
+        grid_id = site.grids.index(spec.grid)
+    except ValueError:
+        raise ValueError("Unknown Triton dispatch grid") from None
+    grid = site.grids[grid_id]
     layout = make_launch_layout(site, spec)
     resolved = site.layout_catalog.resolve(layout)
     if resolved is None:
