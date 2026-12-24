@@ -28,18 +28,6 @@ from trident.utils.monad import pure
 from trident.utils.values import constant, native
 
 _SOURCE_TUNERS = weakref.WeakKeyDictionary()
-_REBUILT_TUNERS = weakref.WeakSet()
-
-
-def check_pruned_configs(configs, source):
-    original = getattr(source, "configs", None)
-    if original is None or len(configs) == len(original):
-        return False
-    # Dynamo computes grids from config.kwargs. Reuse a single remaining
-    # grid only when every original config supplies the same grid meta.
-    if len(configs) != 1 or any(c.kwargs != configs[0].kwargs for c in original):
-        raise RuntimeError("Cannot reconstruct grids for pruned Triton configs")
-    return True
 
 
 def _loaded_libtuner_base():
@@ -116,25 +104,6 @@ def _rebuild_tuner(source, fn, factory, options, lib):
     return result if lib else result(fn)
 
 
-@dataclass
-class _TunerCapture:
-    source: Any
-    kernel_source: Any
-    lib: bool
-    # None lets Dynamo prune. Otherwise restore the suppressed callbacks.
-    policy: dict | None
-
-
-def _can_dynamo_prune(source):
-    if source.early_config_prune is None:
-        return True
-    # Triton skips pruning entirely for a single config.
-    if len(source.configs) <= 1:
-        return False
-    # Pruning to one config would skip the reset-only pre-hook after tuning.
-    return not (source.reset_to_zero or source.user_defined_pre_hook)
-
-
 @contextmanager
 def capture_triton_tuners():
     """Preserve tuning policy across Dynamo's recursive normalization."""
@@ -150,28 +119,21 @@ def capture_triton_tuners():
     def autotune(*args, **kwargs):
         if rebuilding or not stack:
             return original_autotune(*args, **kwargs)
-        frame = stack[-1]
-        source = frame.source
+        source, _, lib, supported = stack[-1]
 
         def wrap(fn):
             nonlocal rebuilding
             rebuilding = True
             try:
-                if frame.policy is None:
+                if supported:
                     options = signature.bind(*args, **kwargs).arguments
                     wrapped = _rebuild_tuner(
-                        source, fn, original_autotune, options, frame.lib
+                        source, fn, original_autotune, options, lib
                     )
                 else:
                     wrapped = original_autotune(*args, **kwargs)(fn)
             finally:
                 rebuilding = False
-            if frame.policy is None:
-                _REBUILT_TUNERS.add(wrapped)
-            else:
-                for name, value in frame.policy.items():
-                    setattr(wrapped, name, value)
-                check_pruned_configs(wrapped.configs, source)
             _SOURCE_TUNERS[wrapped] = source
             return wrapped
 
@@ -180,36 +142,20 @@ def capture_triton_tuners():
     def call(self, variable, *args, **kwargs):
         kernel = variable.kernel
         source = _SOURCE_TUNERS.get(kernel, kernel)
-        saved = {}
-        if stack and stack[-1].source is source:
+        if stack and stack[-1][0] is source:
             frame = stack[-1]
-            # Dynamo drops the source when moving num_warps etc. into
-            # configs. Its next pruning step needs it to build AttrSource.
-            if (
-                kernel in _REBUILT_TUNERS
-                and getattr(variable, "kernel_source", None) is None
-            ):
-                variable.kernel_source = frame.kernel_source
+            # Dynamo drops kernel_source when moving num_warps etc. into configs.
+            if getattr(variable, "kernel_source", None) is None:
+                variable.kernel_source = frame[1]
         else:
             lib = _is_supported_libtuner(source)
-            kernel_source = getattr(variable, "kernel_source", None)
-            supported = (
-                lib or _is_supported_native_tuner(source)
-            ) and _can_dynamo_prune(source)
-            frame = _TunerCapture(
-                source, kernel_source, lib, None if supported else saved
-            )
+            supported = lib or _is_supported_native_tuner(source)
+            frame = (source, getattr(variable, "kernel_source", None), lib, supported)
         stack.append(frame)
         try:
-            if frame.policy is not None and isinstance(kernel, autotuner.Autotuner):
-                for name in ("early_config_prune", "perf_model"):
-                    saved[name] = getattr(kernel, name)
-                    setattr(kernel, name, None)
             return original(self, variable, *args, **kwargs)
         finally:
             stack.pop()
-            for name, value in saved.items():
-                setattr(kernel, name, value)
 
     with (
         torch._inductor.config.patch(

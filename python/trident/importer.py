@@ -120,19 +120,17 @@ def _power(base: ir.Value, exponent: int) -> ir.Value:
 
 
 def _triton_source(node):
-    from .triton_dispatch import _REBUILT_TUNERS, _SOURCE_TUNERS
+    from .triton_dispatch import _SOURCE_TUNERS
 
     wrapped = torch._higher_order_ops.triton_kernel_wrap.kernel_side_table.get_kernel(
         node.kwargs["kernel_idx"]
     )
-    if wrapped in _REBUILT_TUNERS:
-        return wrapped, wrapped
     source = _SOURCE_TUNERS.get(wrapped, wrapped)
-    if isinstance(source, triton.runtime.autotuner.Autotuner):
-        return wrapped, source
-    if not isinstance(source, triton.JITFunction):
-        raise RuntimeError("Unsupported Triton launch wrapper")
-    return wrapped, None
+    if isinstance(source, triton.JITFunction):
+        return wrapped, None
+    if isinstance(wrapped, triton.runtime.autotuner.Autotuner):
+        return wrapped, wrapped
+    raise RuntimeError("Unsupported Triton launch wrapper")
 
 
 def _check_static_launch(metadata):
@@ -607,7 +605,6 @@ class TridentFxImporter:
             function_route_attr,
             register_fallback,
             build_grid_expr,
-            check_pruned_configs,
             emit_fallback,
             resolve_kernel_spec,
             _runtime_kwargs,
@@ -616,7 +613,6 @@ class TridentFxImporter:
         bound_arguments, _, options = binding
 
         configs = tuple(getattr(wrapped, "configs", ()))
-        pruned = tuner is not wrapped and check_pruned_configs(configs, tuner)
         if len(node.kwargs["grid"]) not in (1, len(configs) or 1):
             raise RuntimeError("unpruned configs and symbolic grids do not correspond")
         names = tuple(operands)
@@ -694,8 +690,7 @@ class TridentFxImporter:
         best = getattr(wrapped, "best_config", None)
         spec = None
         if (
-            not pruned
-            and best is not None
+            best is not None
             and best in configs
             and runtime_values.keys() >= node.kwargs["kwargs"].keys()
         ):

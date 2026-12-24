@@ -17,7 +17,6 @@ from triton.runtime import autotuner
 
 from trident.importer import _triton_source
 from trident.triton_dispatch import (
-    _REBUILT_TUNERS,
     _SOURCE_TUNERS,
     _is_supported_libtuner,
     capture_triton_tuners,
@@ -63,39 +62,6 @@ def test_native_without_flag_gems():
     subprocess.run([sys.executable, __file__], check=True)
 
 
-@pytest.mark.parametrize(
-    "options",
-    [{"reset_to_zero": ["X"]}, {"pre_hook": lambda kwargs, reset_only=False: None}],
-)
-def test_pruning_preserves_reset_only_hook(options):
-    tuner = native(prune_configs_by={"early_config_prune": prune}, **options)
-    wrapped, source = export(tuner)
-    assert wrapped not in _REBUILT_TUNERS
-    assert source is tuner
-    assert tuner.early_config_prune is prune
-
-
-def test_single_config_skips_pruning():
-    calls = []
-    replacement = triton.Config({"BLOCK": 32})
-
-    def swap(configs, named_args, **kwargs):
-        calls.append(True)
-        return [replacement]
-
-    tuner = triton.autotune(
-        [triton.Config({"BLOCK": 16})],
-        ["M"],
-        prune_configs_by={"early_config_prune": swap},
-    )(kernel)
-    wrapped, source = export(tuner)
-    assert not calls
-    assert wrapped not in _REBUILT_TUNERS
-    assert source is tuner
-    assert tuner.early_config_prune is swap
-    assert tuner.configs[0].kwargs["BLOCK"] == 16
-
-
 def test_empty_pruning_result_fails_export():
     def discard_all(configs, named_args, **kwargs):
         return []
@@ -112,8 +78,8 @@ def test_empty_pruning_result_fails_export():
 
 
 def test_direct_run_without_pruning():
-    wrapped, _ = export(native(), direct=True, num_warps=4)
-    assert wrapped in _REBUILT_TUNERS
+    wrapped, source = export(native(), direct=True, num_warps=4)
+    assert wrapped is source
     assert wrapped.keys == ["M"]
     assert all(config.num_warps == 4 for config in wrapped.configs)
 
@@ -129,11 +95,10 @@ def test_recursive_rebuild_and_independent_nested_failure():
     def trace(self, variable):
         source = variable.kernel
         if source is inner:
-            assert source.perf_model is None
+            assert source.perf_model is int
             wrapped = autotuner.autotune(inner.configs, [])(kernel)
-            assert wrapped not in _REBUILT_TUNERS
             assert _SOURCE_TUNERS[wrapped] is inner
-            assert wrapped.perf_model is int
+            assert wrapped.keys == []
             raise ValueError("nested export")
         if source is outer:
             intermediate = autotuner.autotune(outer.configs, [], policy)(kernel)
@@ -149,9 +114,7 @@ def test_recursive_rebuild_and_independent_nested_failure():
             final = DynamoTritonHOPifier().call_triton_kernel(
                 SimpleNamespace(kernel=outer, kernel_source=object())
             )
-            assert native() not in _REBUILT_TUNERS
     assert autotuner.autotune is factory
-    assert final in _REBUILT_TUNERS
     assert _SOURCE_TUNERS[final] is outer
     assert final.keys == ["M"] and final.keys is not outer.keys
     assert final.configs == outer.configs[1:]
@@ -181,14 +144,15 @@ def test_unsupported_sources():
     for entry in (
         custom,
         heuristic_tuner,
-        native(prune_configs_by={"perf_model": int}),
+        native(prune_configs_by={"perf_model": lambda **kw: 1}),
     ):
         wrapped, source = export(entry, num_warps=4)
-        assert wrapped not in _REBUILT_TUNERS
-        assert source is entry
+        assert wrapped is source
+        assert type(wrapped) is autotuner.Autotuner
+        assert wrapped.keys == []
     assert custom.early_config_prune is prune
     wrapped, source = export(native(prune_configs_by={"early_config_prune": prune}))
-    assert wrapped is source and wrapped in _REBUILT_TUNERS
+    assert wrapped is source and wrapped.keys == ["M"]
 
 
 def test_libtuner_eligibility(monkeypatch):
@@ -217,7 +181,7 @@ if __name__ == "__main__":
     assert "flag_gems" not in sys.modules
     for options in ({"BLOCK": 16}, {"BLOCK": 16, "num_warps": 4}):
         wrapped, source = export(kernel, **options)
-        assert source is None and wrapped not in _REBUILT_TUNERS
+        assert source is None
     tuner = native()
     assert export(tuner) == (tuner, tuner)
     wrapped, source = export(native(prune_configs_by={"early_config_prune": prune}))
