@@ -1,7 +1,7 @@
 # Part of the Trident project, under the MIT License.
 # SPDX-License-Identifier: MIT
 
-"""Single-host native dispatch, cold-path execution, and transactional updates."""
+"""Multi-host native dispatch, cold-path execution, and transactional updates."""
 
 import unittest
 from dataclasses import replace
@@ -15,7 +15,7 @@ from trident.triton_dispatch import TensorClassification
 
 
 def prune_copy(configs, named_args, **kwargs):
-    n = {**named_args, **kwargs}["N"]
+    n = named_args["N"]
     return [c for c in configs if c.kwargs["BLOCK"] == (16 if n <= 32 else 128)]
 
 
@@ -40,28 +40,52 @@ def copy_wrapper(x):
     return y, marker
 
 
+def check_pruned_routes(test, compiled, source, block_name, order):
+    test.assertEqual(compiled._host_capture_count, 2)
+    test.assertEqual(compiled._host_jit_count, 2)
+    test.assertEqual(len(compiled._sub_modules), 2)
+    for site, size in zip(compiled._dispatch_sites, order, strict=True):
+        test.assertIsNot(site.source_tuner, source)
+        test.assertEqual(site.source_tuner.keys, source.keys)
+        (config,) = site.configs
+        test.assertEqual(config.kwargs[block_name], 16 if size <= 32 else 128)
+        test.assertIsNotNone(site.function_route_spec)
+        test.assertEqual(len(site.active_function_version.routes), 1)
+        test.assertEqual(site.fallback_call_count, 0)
+
+
 class MultibranchLaunchTest(unittest.TestCase):
     def test_pruned_copy_both_orders(self):
-        for order in ((16, 4096, 16, 4096), (4096, 16, 4096, 16)):
+        for order in ((16, 4096), (4096, 16)):
             compiled = trident.jit(copy_wrapper)
-            for index, n in enumerate(order):
+            for n in order * 2:
                 x = torch.arange(n, device="cuda", dtype=torch.float32)
                 y, marker = compiled(x)
                 torch.testing.assert_close(y, x)
                 self.assertEqual(marker.item(), 16 if n <= 32 else 128)
-                site = compiled._dispatch_sites[0]
-                self.assertIs(site.source_tuner, copy_kernel)
-                self.assertIsNone(site.function_route_spec)
-                self.assertIsNone(site.active_function_version)
-                self.assertEqual(site.fallback_call_count, index)
                 self.assertIsNone(compiled._pending_dispatch_update)
-                source = str(compiled._sub_modules[0])
-                self.assertIn(site.fallback_name, source)
-                self.assertNotIn("tvm_ffi_api.triton_dispatch", source)
-                self.assertNotIn("gpu.binary", source)
-            self.assertEqual(compiled._host_capture_count, 1)
-            self.assertEqual(compiled._host_jit_count, 1)
-            self.assertEqual(len(compiled._sub_modules), 1)
+            check_pruned_routes(self, compiled, copy_kernel, "BLOCK", order)
+
+    def test_perf_model_stays_controlled(self):
+        self.enterContext(patch.object(copy_kernel, "perf_model", lambda **kw: 1))
+        self.enterContext(patch.object(copy_kernel, "cache", {}))
+        compiled = trident.jit(copy_wrapper)
+        for n in (16, 4096, 16, 4096):
+            x = torch.arange(n, device="cuda", dtype=torch.float32)
+            y, marker = compiled(x)
+            torch.testing.assert_close(y, x)
+            self.assertEqual(marker.item(), 16 if n <= 32 else 128)
+        (site,) = compiled._dispatch_sites
+        self.assertIs(site.source_tuner, copy_kernel)
+        self.assertIsNone(site.function_route_spec)
+        self.assertIsNone(site.active_function_version)
+        self.assertEqual(site.fallback_call_count, 3)
+        self.assertEqual(compiled._host_capture_count, 1)
+        self.assertEqual(compiled._host_jit_count, 1)
+        source = str(compiled._sub_modules[0])
+        self.assertIn(site.fallback_name, source)
+        self.assertNotIn("tvm_ffi_api.triton_dispatch", source)
+        self.assertNotIn("gpu.binary", source)
 
     def test_one_config_pruned_tuner_stays_controlled(self):
         from trident.triton_dispatch import _SOURCE_TUNERS
@@ -118,7 +142,7 @@ class MultibranchLaunchTest(unittest.TestCase):
                 return getattr(original, name)
 
             def __getitem__(self, grid):
-                def fail(**kwargs):
+                def fail(*args, **kwargs):
                     raise RuntimeError("intentional callback failure")
 
                 return fail
@@ -126,14 +150,14 @@ class MultibranchLaunchTest(unittest.TestCase):
         site.source_tuner = FailingEntry()
         try:
             with self.assertRaisesRegex(RuntimeError, "intentional callback failure"):
-                compiled(torch.zeros(4096, device="cuda"))
+                compiled(torch.zeros(24, device="cuda"))
         finally:
             site.source_tuner = original
         y, marker = compiled(x)
         torch.testing.assert_close(y, x)
         self.assertEqual(marker.item(), 16)
         self.assertEqual(compiled._host_jit_count, 1)
-        self.assertEqual(site.fallback_call_count, 2)
+        self.assertEqual(site.fallback_call_count, 1)
 
 
 def align32(value):
@@ -408,7 +432,7 @@ class DispatchTransactionTest(unittest.TestCase):
                 return getattr(original, name)
 
             def __getitem__(self, grid):
-                def launch(**kwargs):
+                def launch(*args, **kwargs):
                     raise RuntimeError("intentional callback failure")
 
                 return launch
@@ -419,7 +443,7 @@ class DispatchTransactionTest(unittest.TestCase):
                 with self.assertRaisesRegex(
                     RuntimeError, "intentional callback failure"
                 ):
-                    compiled(torch.zeros(4096, device="cuda"))
+                    compiled(torch.zeros(24, device="cuda"))
             finally:
                 site.source_tuner = original
             x = torch.ones(16, device="cuda")
@@ -494,7 +518,7 @@ class Issue22MatmulTest(unittest.TestCase):
         for order in ((16, 4096), (4096, 16)):
             compiled = trident.jit(matmul_wrapper)
             b = torch.randn(512, 512, device="cuda", dtype=torch.float16)
-            for index, m in enumerate(order):
+            for m in order:
                 a = torch.randn(m, 512, device="cuda", dtype=torch.float16)
                 torch.cuda.synchronize()
                 start = time.perf_counter()
@@ -512,12 +536,10 @@ class Issue22MatmulTest(unittest.TestCase):
                 torch.cuda.synchronize()
                 latency = (time.perf_counter() - start) / 20
                 print(
-                    f"Issue #22 order={order} M={m}: {'capture' if index == 0 else 'controlled call'}={elapsed * 1000:.3f} ms; host JIT={compiled._last_host_jit_seconds * 1000:.3f} ms; steady={latency * 1e6:.3f} us",
+                    f"Issue #22 order={order} M={m}: capture={elapsed * 1000:.3f} ms; host JIT={compiled._last_host_jit_seconds * 1000:.3f} ms; steady={latency * 1e6:.3f} us",
                     flush=True,
                 )
-            self.assertEqual(compiled._host_capture_count, 1)
-            self.assertEqual(compiled._host_jit_count, 1)
-            self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 47)
+            check_pruned_routes(self, compiled, matmul_kernel, "BM", order)
 
 
 if __name__ == "__main__":

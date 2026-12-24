@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
 import math
 import operator
@@ -27,6 +28,7 @@ from trident.utils.monad import pure
 from trident.utils.values import constant, native
 
 _SOURCE_TUNERS = weakref.WeakKeyDictionary()
+_REBUILT_TUNERS = weakref.WeakSet()
 
 
 def check_pruned_configs(configs, source):
@@ -40,27 +42,137 @@ def check_pruned_configs(configs, source):
     return True
 
 
+def _loaded_libtuner_base():
+    return getattr(sys.modules.get("flag_gems.utils.libentry"), "LibTuner", None)
+
+
+def _is_supported_libtuner(source):
+    base = _loaded_libtuner_base()
+    if base is None or not isinstance(source, base):
+        return False
+    strategies = getattr(source, "strategy", None)
+    return (
+        _plain_tuner(source)
+        and getattr(source, "perf_model", None) is None
+        and not getattr(source, "strict_early_config_prune", False)
+        and isinstance(strategies, (list, tuple))
+        and len(strategies) == len(source.keys)
+        and all(strategy_name(source, s) is not None for s in strategies)
+    )
+
+
+def _is_supported_native_tuner(source):
+    return (
+        type(source) is triton.runtime.autotuner.Autotuner
+        and isinstance(source.fn, triton.JITFunction)
+        and getattr(source, "perf_model", None) is None
+        and not any(c.pre_hook for c in source.configs)
+    )
+
+
+def _rebuild_tuner(source, fn, factory, options, lib):
+    if not options["configs"] and source.configs:
+        raise ValueError("early_config_prune returned no configs")
+    # Dynamo owns the normalized configs and any *remaining* pruning step.
+    options.update(
+        key=list(source.keys),
+        reset_to_zero=source.reset_to_zero,
+        restore_value=source.restore_value,
+        # Generated reset/restore hooks close over the original tuner's state.
+        pre_hook=source.pre_hook if source.user_defined_pre_hook else None,
+        post_hook=source.post_hook if source.user_defined_post_hook else None,
+        do_bench=vars(source).get("do_bench", source._do_bench),
+    )
+    if lib:
+        factory = type(source)
+        params = inspect.signature(factory.__init__).parameters
+        # Policy subclasses may delegate via *args, **kwargs.
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            params = {
+                **inspect.signature(_loaded_libtuner_base().__init__).parameters,
+                **params,
+            }
+        options.update(fn=fn, arg_names=fn.arg_names, strategy=list(source.strategy))
+        for name in params:
+            if name.startswith(("benchmark_", "flagtune_")):
+                if hasattr(source, "_" + name):
+                    options[name] = getattr(source, "_" + name)
+                elif hasattr(source, name):
+                    options[name] = getattr(source, name)
+        # Passing a resolved benchmark as a custom callback changes the
+        # persistent table namespace. Recreate the built-in protocol instead.
+        protocol = getattr(source, "benchmark_protocol", None)
+        if protocol is not None:
+            options.update(
+                do_bench=None,
+                benchmark_mode=protocol.requested_mode,
+                warmup=protocol.warmup_ms,
+                rep=protocol.measurement_ms,
+            )
+    else:
+        params = inspect.signature(factory).parameters
+        options["cache_results"] = source.cache_results
+    result = factory(**{k: v for k, v in options.items() if k in params})
+    return result if lib else result(fn)
+
+
+@dataclass
+class _TunerCapture:
+    source: Any
+    kernel_source: Any
+    lib: bool
+    # None lets Dynamo prune. Otherwise restore the suppressed callbacks.
+    policy: dict | None
+
+
+def _can_dynamo_prune(source):
+    if source.early_config_prune is None:
+        return True
+    # Triton skips pruning entirely for a single config.
+    if len(source.configs) <= 1:
+        return False
+    # Pruning to one config would skip the reset-only pre-hook after tuning.
+    return not (source.reset_to_zero or source.user_defined_pre_hook)
+
+
 @contextmanager
 def capture_triton_tuners():
-    """Disable shape pruning only while Dynamo constructs the launch HOP."""
+    """Preserve tuning policy across Dynamo's recursive normalization."""
     from torch._dynamo.variables.functions import DynamoTritonHOPifier
     from triton.runtime import autotuner
 
     original = DynamoTritonHOPifier.call_triton_kernel
     original_autotune = autotuner.autotune
-    sources = []
-    policies = []
+    signature = inspect.signature(original_autotune)
+    stack = []
+    rebuilding = False
 
     def autotune(*args, **kwargs):
-        decorate = original_autotune(*args, **kwargs)
+        if rebuilding or not stack:
+            return original_autotune(*args, **kwargs)
+        frame = stack[-1]
+        source = frame.source
 
         def wrap(fn):
-            wrapped = decorate(fn)
-            if sources:
-                _SOURCE_TUNERS[wrapped] = sources[-1]
-                for name, value in policies[-1].items():
+            nonlocal rebuilding
+            rebuilding = True
+            try:
+                if frame.policy is None:
+                    options = signature.bind(*args, **kwargs).arguments
+                    wrapped = _rebuild_tuner(
+                        source, fn, original_autotune, options, frame.lib
+                    )
+                else:
+                    wrapped = original_autotune(*args, **kwargs)(fn)
+            finally:
+                rebuilding = False
+            if frame.policy is None:
+                _REBUILT_TUNERS.add(wrapped)
+            else:
+                for name, value in frame.policy.items():
                     setattr(wrapped, name, value)
-                check_pruned_configs(wrapped.configs, sources[-1])
+                check_pruned_configs(wrapped.configs, source)
+            _SOURCE_TUNERS[wrapped] = source
             return wrapped
 
         return wrap
@@ -68,20 +180,36 @@ def capture_triton_tuners():
     def call(self, variable, *args, **kwargs):
         kernel = variable.kernel
         source = _SOURCE_TUNERS.get(kernel, kernel)
-        sources.append(source)
         saved = {}
-        if isinstance(kernel, autotuner.Autotuner):
-            for name in ("early_config_prune", "perf_model"):
-                saved[name] = getattr(kernel, name)
-                setattr(kernel, name, None)
-        policies.append(policies[-1] if policies else saved.copy())
+        if stack and stack[-1].source is source:
+            frame = stack[-1]
+            # Dynamo drops the source when moving num_warps etc. into
+            # configs. Its next pruning step needs it to build AttrSource.
+            if (
+                kernel in _REBUILT_TUNERS
+                and getattr(variable, "kernel_source", None) is None
+            ):
+                variable.kernel_source = frame.kernel_source
+        else:
+            lib = _is_supported_libtuner(source)
+            kernel_source = getattr(variable, "kernel_source", None)
+            supported = (
+                lib or _is_supported_native_tuner(source)
+            ) and _can_dynamo_prune(source)
+            frame = _TunerCapture(
+                source, kernel_source, lib, None if supported else saved
+            )
+        stack.append(frame)
         try:
+            if frame.policy is not None and isinstance(kernel, autotuner.Autotuner):
+                for name in ("early_config_prune", "perf_model"):
+                    saved[name] = getattr(kernel, name)
+                    setattr(kernel, name, None)
             return original(self, variable, *args, **kwargs)
         finally:
+            stack.pop()
             for name, value in saved.items():
                 setattr(kernel, name, value)
-            policies.pop()
-            sources.pop()
 
     with (
         torch._inductor.config.patch(
@@ -1023,6 +1151,10 @@ def eligible(site):
     tuner = site.source_tuner
     if tuner is None:
         return True
+    return _plain_tuner(tuner)
+
+
+def _plain_tuner(tuner):
     mode = getattr(tuner, "_run_mode", None)
     if mode is not None and getattr(mode, "value", mode) != "normal":
         return False
@@ -1241,7 +1373,12 @@ def execute_fallback(site, *ffi_args) -> RouteUpdate | None:
         launch_kwargs = call_kwargs
         if site.source_tuner is None and site.configs:
             launch_kwargs = {**site.configs[0].all_kwargs(), **call_kwargs}
-        ret = entry[grid_fn](**launch_kwargs)
+        launch_args = []
+        for name in entry.arg_names:
+            if name not in launch_kwargs:
+                break
+            launch_args.append(launch_kwargs.pop(name))
+        ret = entry[grid_fn](*launch_args, **launch_kwargs)
         if learn and len(last_matches) > 1:
             chosen = getattr(entry, "best_config", None)
             matches = (

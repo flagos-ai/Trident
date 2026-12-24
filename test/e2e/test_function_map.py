@@ -743,7 +743,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
                 return getattr(original, name)
 
             def __getitem__(self, grid):
-                def launch(**kwargs):
+                def launch(*args, **kwargs):
                     raise RuntimeError("callback refused launch")
 
                 return launch

@@ -259,6 +259,8 @@ class TritonDispatchUnitTest(unittest.TestCase):
             pass
 
         class Entry:
+            arg_names = ()
+
             def __getitem__(self, grid):
                 def launch(**kwargs):
                     raise KeyboardInterrupt("callback interruption")
@@ -305,11 +307,13 @@ class TritonDispatchUnitTest(unittest.TestCase):
         before = torch._inductor.config.unsafe_ignore_unsupported_triton_autotune_args
 
         def tracing(hopifier, variable, *args, **kwargs):
-            self.assertIsNone(variable.kernel.early_config_prune)
-            wrapped = autotuner.autotune(configs=copy_kernel.configs, key=[])(
+            self.assertIs(variable.kernel.early_config_prune, original)
+            wrapped = autotuner.autotune(configs=copy_kernel.configs[:1], key=[])(
                 copy_kernel.fn
             )
             self.assertIs(_SOURCE_TUNERS[wrapped], copy_kernel)
+            self.assertIsNone(wrapped.early_config_prune)
+            self.assertEqual(wrapped.keys, ["N"])
             raise RuntimeError("trace interrupted")
 
         with patch.object(DynamoTritonHOPifier, "call_triton_kernel", tracing):
