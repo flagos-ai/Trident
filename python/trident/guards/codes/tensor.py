@@ -16,6 +16,7 @@ from typing_extensions import Self, override
 from trident.core import ir
 from trident.core.dialects import arith, tvm_ffi
 from trident.utils.guards import input_path
+from trident.utils.runtime import dlpack_device_type_for_guard
 from trident.utils.values import constant, equal
 
 from ..scope import Scope
@@ -187,7 +188,7 @@ class TensorDeviceCode(GuardCode):
         return tvm_ffi.arith.and_(
             equal(
                 device_type,
-                constant(runtime.device(self.device.type).dlpack_device_type()),
+                constant(dlpack_device_type_for_guard(self.device)),
             ),
             equal(
                 device_index,

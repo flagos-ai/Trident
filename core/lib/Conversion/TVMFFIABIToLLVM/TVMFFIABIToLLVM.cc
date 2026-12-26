@@ -16,6 +16,7 @@
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFITypes.h"
 #include "trident/core/Dialect/TVMFFI/Support/TVMFFIInterfaces.h"
 #include "trident/core/Dialect/TVMFFI/Support/TVMFFITypes.h"
+#include "trident/core/Utils/BranchConversion.h"
 #include <c10/core/Device.h>
 #include <dlpack/dlpack.h>
 #include <llvm/ADT/STLExtras.h>
@@ -26,7 +27,6 @@
 #include <mlir/Dialect/Arith/IR/Arith.h>
 #include <mlir/Dialect/ControlFlow/IR/ControlFlow.h>
 #include <mlir/Dialect/ControlFlow/IR/ControlFlowOps.h>
-#include <mlir/Dialect/ControlFlow/Transforms/StructuralTypeConversions.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Func/Transforms/FuncConversions.h>
 #include <mlir/Dialect/GPU/IR/GPUDialect.h>
@@ -643,8 +643,8 @@ public:
         patterns, typeConverter);
     mlir::populateCallOpTypeConversionPattern(patterns, typeConverter);
     mlir::populateReturnOpTypeConversionPattern(patterns, typeConverter);
-    mlir::cf::populateCFStructuralTypeConversionsAndLegality(typeConverter,
-                                                             patterns, target);
+    trident::populateCFStructuralTypeConversionsAndLegality(typeConverter,
+                                                            patterns, target);
     target
         .addLegalDialect<mlir::BuiltinDialect, mlir::LLVM::LLVMDialect,
                          mlir::arith::ArithDialect,

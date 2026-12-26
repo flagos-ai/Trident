@@ -31,6 +31,7 @@
 #include <mlir/Support/LogicalResult.h>
 #include <mlir/Transforms/DialectConversion.h>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 namespace trident::conversion {
@@ -99,10 +100,25 @@ public:
         mlir::LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(), 0);
     operands.append(2, nullPointer);
 
-    rewriter.replaceOpWithNewOp<mlir::gpu::LaunchFuncOp>(
-        op, op.getKernel(), gridSize, blockSize, dynamicSharedMemorySize,
-        operands, nullptr, mlir::ValueRange{}, asyncObject, clusterSize);
-
+    // Newer MLIR builders take an async token type and dependencies before the
+    // stream.
+    using LaunchOp = mlir::gpu::LaunchFuncOp;
+    const auto accepts = [&](auto... args)
+        -> decltype(LaunchOp::create(rewriter, loc, op.getKernel(), gridSize,
+                                     blockSize, dynamicSharedMemorySize,
+                                     operands, args..., asyncObject,
+                                     clusterSize),
+                    void()) {};
+    if constexpr (std::is_invocable_v<decltype(accepts), mlir::Type,
+                                      mlir::ValueRange>) {
+      rewriter.replaceOpWithNewOp<LaunchOp>(
+          op, op.getKernel(), gridSize, blockSize, dynamicSharedMemorySize,
+          operands, nullptr, mlir::ValueRange{}, asyncObject, clusterSize);
+    } else {
+      rewriter.replaceOpWithNewOp<LaunchOp>(op, op.getKernel(), gridSize,
+                                            blockSize, dynamicSharedMemorySize,
+                                            operands, asyncObject, clusterSize);
+    }
     return mlir::success();
   }
 };

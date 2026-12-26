@@ -6,9 +6,13 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-find_package(CUDAToolkit REQUIRED)
 find_package(Python REQUIRED COMPONENTS Interpreter Development)
 find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
+
+set(FLAGTREE_BACKEND "$ENV{FLAGTREE_BACKEND}")
+if(NOT FLAGTREE_BACKEND STREQUAL "hcu")
+  find_package(CUDAToolkit REQUIRED)
+endif()
 
 execute_process(
   COMMAND "${Python3_EXECUTABLE}" -c
@@ -47,6 +51,15 @@ find_package(tvm_ffi CONFIG REQUIRED)
 list(APPEND CMAKE_MODULE_PATH "${LLVM_CMAKE_DIR}" "${MLIR_CMAKE_DIR}")
 include(TableGen)
 include(HandleLLVMOptions)
+
+# DTK Clang diagnoses the standard-conforming implicit return at the end of
+# void setters emitted by MLIR TableGen. This warning is specific to the HCU
+# toolchain; keep the suppression out of other backend builds.
+if(FLAGTREE_BACKEND STREQUAL "hcu")
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wno-return-type-void-func>")
+endif()
+
 set(LLVM_RUNTIME_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/bin")
 set(LLVM_LIBRARY_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
@@ -59,7 +72,9 @@ include(${MLIR_CMAKE_DIR}/AddMLIRPython.cmake)
 include(MLIRDetectPythonEnv)
 mlir_configure_python_dev_packages()
 
-include_directories(SYSTEM ${CUDAToolkit_INCLUDE_DIRS})
+if(CUDAToolkit_FOUND)
+  include_directories(SYSTEM ${CUDAToolkit_INCLUDE_DIRS})
+endif()
 include_directories(SYSTEM ${LLVM_INCLUDE_DIRS})
 include_directories(SYSTEM ${MLIR_INCLUDE_DIRS})
 include_directories(SYSTEM ${TORCH_INCLUDE_DIRS})

@@ -8,6 +8,8 @@
 #include "trident/core/Dialect/DLPack/IR/DLPackDialect.h"
 #include "trident/core/Dialect/DLPack/IR/DLPackOps.h" // NOLINT(misc-include-cleaner)
 #include "trident/core/Dialect/DLPack/IR/DLPackTypes.h" // NOLINT(misc-include-cleaner)
+#include "trident/core/Utils/InferTypeProperties.h"
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/TypeSwitch.h>             // NOLINT(misc-include-cleaner)
 #include <mlir/Dialect/LLVMIR/LLVMDialect.h> // NOLINT(misc-include-cleaner)
@@ -62,7 +64,7 @@ void DLPackDialect::initialize() {
 
 mlir::LogicalResult TensorDataOp::inferReturnTypes(
     mlir::MLIRContext *context, std::optional<mlir::Location>, mlir::ValueRange,
-    mlir::DictionaryAttr, mlir::PropertyRef, mlir::RegionRange,
+    mlir::DictionaryAttr, trident::InferTypeProperties, mlir::RegionRange,
     llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
   inferredReturnTypes.push_back(mlir::LLVM::LLVMPointerType::get(context));
   return mlir::success();

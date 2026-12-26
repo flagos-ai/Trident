@@ -88,23 +88,29 @@ class ContainerTest(unittest.TestCase):
         @trident.jit
         def outputs(
             x: torch.Tensor,
-        ) -> dict[
-            str,
-            torch.Tensor
-            | tuple[torch.Tensor, list[int | None]]
-            | tuple[list[object], tuple[()], None],
+        ) -> tuple[
+            dict[
+                str,
+                torch.Tensor
+                | tuple[torch.Tensor, list[int | None]]
+                | tuple[list[object], tuple[()], None],
+            ]
         ]:
-            return {
-                "tensor": x + 1,
-                "other": (x * 2, [3, None]),
-                "empty": ([], (), None),
-            }
+            return (
+                {
+                    "tensor": x + 1,
+                    "other": (x * 2, [3, None]),
+                    "empty": ([], (), None),
+                },
+            )
 
         def check() -> None:
             x = torch.randn(4, device="cuda")
             for phase in ("warmup", "cached"):
                 with self.subTest(phase=phase):
-                    result = outputs(x)
+                    wrapped = outputs(x)
+                    self.assertIsInstance(wrapped, tuple)
+                    (result,) = wrapped
                     self.assertIsInstance(result, dict)
                     self.assertIsInstance(result["other"], tuple)
                     other_tensor, other_values = result["other"]

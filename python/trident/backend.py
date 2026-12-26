@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import functools
 import gc
 import inspect
 import operator
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Final
 
@@ -31,10 +34,11 @@ from trident.core import (
     register_all_dialects,
     register_all_passes,
 )
-from trident.core.dialects import transform, tvm_ffi
+from trident.core.dialects import tvm_ffi
+from trident.core.dialects.transform import interpreter as transform_interpreter
 from trident.core.execution_engine import ExecutionEngine
 from trident.ffi import Exception
-from trident.utils.runtime import find_runtime_libraries
+from trident.utils.runtime import find_runtime_libraries, torch_device_for_abi
 from trident.utils.types import array_type, value_type
 
 from . import pytree as _pytree  # noqa: F401 - Register scalar nodes before export.
@@ -45,6 +49,25 @@ from .importer import TridentFxImporter
 
 if TYPE_CHECKING:
     from torch.export.dynamic_shapes import _DimHint
+
+_compilation_state = threading.local()
+
+
+def _compilation_depth() -> int:
+    return int(getattr(_compilation_state, "depth", 0))
+
+
+@contextlib.contextmanager
+def _compiling() -> Iterator[None]:
+    _compilation_state.depth = _compilation_depth() + 1
+    try:
+        yield
+    finally:
+        depth = _compilation_depth() - 1
+        if depth:
+            _compilation_state.depth = depth
+        else:
+            delattr(_compilation_state, "depth")
 
 
 def _map_containers(value: Any, convert: Callable[[Any], Any]) -> Any:
@@ -72,6 +95,8 @@ class TridentGraphModule:
     """
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if _compilation_depth():
+            return self.fn(*args, **kwargs)
         result = self.executor(*args, **kwargs)
         if isinstance(result, Exception):
             kind = result.get_kind()
@@ -88,19 +113,37 @@ class TridentGraphModule:
     ) -> None:
         self._signature: Final[inspect.Signature] = inspect.signature(fn)
         self.fn: Final[Callable[..., Any]] = fn
+        functools.update_wrapper(self, fn, updated=())
         self.dynamic: Final[bool] = dynamic
         self.ctx: Final[ir.Context] = ir.Context()
         register_all_dialects(self.ctx)
         register_all_passes()
         self._sub_modules: list[ir.Module] = []
         self._dispatcher: Root = Root()
+        self._output_spec: pytree.TreeSpec | None = None
         self.executor: Callable[..., Any] = self.compile
 
-    def __name__(self) -> str:
-        return self.fn.__name__
+    def _pack_user_output(self, result: Any) -> Any:
+        assert self._output_spec is not None
+        count = self._output_spec.num_leaves
+        if count == 0:
+            leaves: list[Any] = []
+        elif count == 1:
+            leaves = [result]
+        elif isinstance(result, (list, tuple)):
+            leaves = list(result)
+        else:
+            leaves = pytree.tree_leaves(result)
+        return pytree.tree_unflatten(leaves, self._output_spec)
 
     def compile(self, *args: Any, **kwargs: Any) -> Any:
         """Export and import one specialization, then rebuild its dispatcher."""
+        if _compilation_depth():
+            return self.fn(*args, **kwargs)
+        with _compiling():
+            return self._compile_specialization(*args, **kwargs)
+
+    def _compile_specialization(self, *args: Any, **kwargs: Any) -> Any:
         index = len(self._sub_modules)
 
         bound: inspect.BoundArguments = self._signature.bind(*args, **kwargs)
@@ -187,8 +230,7 @@ class TridentGraphModule:
         warmup_result = torch.fx.Interpreter(exported_program.module()).run(
             *pytree.tree_leaves(exported_program.example_inputs)
         )
-
-        self._output_spec: pytree.TreeSpec = pytree.tree_structure(warmup_result)
+        self._output_spec = exported_program.call_spec.out_spec
 
         importer = TridentFxImporter(context=self.ctx, specialization_id=index)
         main_func_name = f"main_{index}"
@@ -281,23 +323,31 @@ class TridentGraphModule:
         Called after each export to include the new specialization.
         """
         # Merge cloned sub-modules so repeated compilation preserves the originals.
-        fn_file: str = inspect.getfile(self.fn)
-        _, fn_line = inspect.getsourcelines(self.fn)
+        try:
+            fn_file = inspect.getfile(self.fn)
+            _, fn_line = inspect.getsourcelines(self.fn)
+        except OSError:
+            fn_file = "<trident-codegen>"
+            fn_line = 1
         combined: ir.Module = ir.Module.create(
             loc=ir.Location.file(fn_file, fn_line, col=0, context=self.ctx)
         )
         for sub_mod in self._sub_modules:
             with self.ctx, sub_mod.operation.location:
-                for attr_name in sub_mod.operation.attributes:
+                source_attributes = sub_mod.operation.attributes
+                for attribute in source_attributes:
+                    attr_name = (
+                        attribute if isinstance(attribute, str) else str(attribute.name)
+                    )
                     if (
                         attr_name not in combined.operation.attributes
                         and not attr_name.startswith("sym_name")
                     ):
-                        combined.operation.attributes[attr_name] = (
-                            sub_mod.operation.attributes[attr_name]
-                        )
+                        combined.operation.attributes[attr_name] = source_attributes[
+                            attr_name
+                        ]
 
-                transform.interpreter.copy_symbols_and_merge_into(
+                transform_interpreter.copy_symbols_and_merge_into(
                     combined.operation,
                     sub_mod.operation,
                 )
@@ -337,7 +387,7 @@ class TridentGraphModule:
                         _map_containers(
                             value,
                             lambda leaf: (
-                                runtime.device(f"{leaf}")
+                                torch_device_for_abi(leaf)
                                 if isinstance(leaf, torch.device)
                                 else runtime.convert(leaf)
                                 if isinstance(leaf, torch.dtype)
@@ -359,11 +409,7 @@ class TridentGraphModule:
                 if kind != "GuardMiss":
                     raise RuntimeError(f"Compiled execution failed: {kind}")
                 return result
-            count = self._output_spec.num_leaves
-            leaves: list[Any] = (
-                [] if count == 0 else [result] if count == 1 else list(result)
-            )
-            return pytree.tree_unflatten(leaves, self._output_spec)
+            return self._pack_user_output(result)
 
         return runtime_utils.kwargs_wrapper.make_kwargs_wrapper_from_signature(
             invoke, self._signature

@@ -9,6 +9,11 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(Python_EXECUTABLE ${Python3_EXECUTABLE})
 set(PYTHON_EXECUTABLE ${Python3_EXECUTABLE})
 
+set(_TRIDENT_ENABLE_CUDA_RUNNER ON)
+if("$ENV{FLAGTREE_BACKEND}" STREQUAL "hcu")
+  set(_TRIDENT_ENABLE_CUDA_RUNNER OFF)
+endif()
+
 set(LLVM_SYSPATH "$ENV{LLVM_SYSPATH}" CACHE PATH
     "Path to system LLVM installation")
 
@@ -40,7 +45,7 @@ else()
                -DLLVM_INCLUDE_UTILS=ON
                -DLLVM_INSTALL_UTILS=ON
                -DMLIR_ENABLE_BINDINGS_PYTHON=ON
-               -DMLIR_ENABLE_CUDA_RUNNER=ON
+               -DMLIR_ENABLE_CUDA_RUNNER=${_TRIDENT_ENABLE_CUDA_RUNNER}
                -DPYTHON_EXECUTABLE=${PYTHON_EXECUTABLE}
                -DPython3_EXECUTABLE=${Python3_EXECUTABLE}
                -DPython3_FIND_VIRTUALENV=ONLY
@@ -94,6 +99,7 @@ ExternalProject_Add(
 install(
   DIRECTORY ${CMAKE_BINARY_DIR}/install/trident/core
   DESTINATION .
+  PATTERN "_mlirRegisterEverything*.so" EXCLUDE
   PATTERN "tvm_ffi.py" EXCLUDE
   PATTERN "_tvm_ffi_ops_gen.py" EXCLUDE
   PATTERN "_tvm_ffi.*.so" EXCLUDE)

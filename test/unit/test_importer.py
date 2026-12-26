@@ -5,7 +5,9 @@
 
 import operator
 import unittest
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest import mock
 
 import sympy
 import torch
@@ -36,6 +38,26 @@ class ImporterTest(unittest.TestCase):
 
         module.operation.walk(collect)
         return len(extractions)
+
+    def test_import_hcu_binary(self) -> None:
+        metadata = SimpleNamespace(
+            target=SimpleNamespace(backend="hip", arch="gfx1250"),
+            name="embedding",
+        )
+        kernel = SimpleNamespace(metadata=metadata, asm={"hsaco": b"\x7fELF"})
+        node = SimpleNamespace(name="embedding")
+        with (
+            mock.patch("trident.importer.FLAGTREE_BACKEND", "hcu"),
+            new_context() as context,
+            ir.Location.unknown(context) as loc,
+        ):
+            importer = TridentFxImporter(context=context, specialization_id=3)
+            symbol = importer._import_binary(cast(Any, kernel), cast(Any, node), loc)
+            module = f"{importer.module}"
+
+        self.assertEqual(f"{symbol}", "@_trident_s3_embedding::@embedding")
+        self.assertIn('#rocdl.target<chip = "gfx1250">', module)
+        self.assertIn("\\7FELF", module)
 
     def test_import_program_packed_boundary(self) -> None:
         class Outputs(torch.nn.Module):

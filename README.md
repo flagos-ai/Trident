@@ -28,12 +28,16 @@ The repository contains:
 ## Prerequisites
 
 - CMake 3.29+
-- CUDA Toolkit (for GPU execution)
+- CUDA Toolkit for CUDA builds, or DTK with HIP for HCU builds
 - Clang/Clang++
 - Linux
 - Ninja
 - Python 3.10+
 - `uv` (recommended Python package/build workflow)
+
+For HCU, export `FLAGTREE_BACKEND=hcu` before configuring and use a matching
+FlagTree installation. Set `DTK_PATH` if DTK is outside `/opt/dtk`. Use a
+separate build directory when switching backends.
 
 Dependencies as declared in `pyproject.toml`:
 
