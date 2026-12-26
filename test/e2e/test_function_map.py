@@ -27,7 +27,6 @@ from trident.triton_dispatch import (
     ArgSchema,
     KernelRecord,
     KernelLaunchSpec,
-    canonical_body_key,
     compute_route_key,
 )
 
@@ -262,25 +261,23 @@ class FunctionMapIdentityTest(unittest.TestCase):
             device=0,
             arg_schema=ArgSchema((0, 1), ("M", "N"), ("i32", "i32"), ()),
         )
-        key = canonical_body_key(site, spec)
+        key = spec.body_key(site)
         changed_grid = replace(spec, grid=(("operand", 1), *spec.grid[1:]))
         self.assertEqual(spec.cubin, changed_grid.cubin)
-        self.assertNotEqual(key, canonical_body_key(site, changed_grid))
+        self.assertNotEqual(key, changed_grid.body_key(site))
         rebound = SimpleNamespace(
             device=0,
             arg_schema=replace(site.arg_schema, dispatch_indices=(1, 0)),
         )
-        self.assertNotEqual(key, canonical_body_key(rebound, spec))
+        self.assertNotEqual(key, spec.body_key(rebound))
 
     def test_kernel_record_has_no_host_or_site_back_reference(self):
         self.assertEqual(
             {field.name for field in fields(KernelRecord)},
             {
-                "body_key",
-                "cubin",
+                "spec",
                 "payload",
                 "layout",
-                "grid",
                 "kernel_entry",
             },
         )
@@ -478,8 +475,8 @@ class FunctionMapLaunchTest(unittest.TestCase):
                 version.routes[(89, f32, f32, i32)],
             )
             self.assertNotEqual(
-                version.routes[(90, f32, f32, i32)].cubin,
-                version.routes[(89, f32, f32, i32)].cubin,
+                version.routes[(90, f32, f32, i32)].spec.cubin,
+                version.routes[(89, f32, f32, i32)].spec.cubin,
             )
             for n in (1266, 1248, 1264, 2048):
                 self.check_copy(compiled, n, block=256 if n == 2048 else 512)

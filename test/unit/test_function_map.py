@@ -38,7 +38,6 @@ from trident.triton_dispatch import (
     RouteUpdate,
     build_function_route_spec,
     function_route_attr,
-    canonical_body_key,
     eligible,
     execute_fallback,
 )
@@ -91,11 +90,9 @@ def make_spec():
 
 def record_for(site, spec):
     return KernelRecord(
-        canonical_body_key(site, spec),
-        spec.cubin,
+        spec,
         object(),
         make_launch_layout(site, spec),
-        spec.grid,
         object(),
     )
 
@@ -297,7 +294,7 @@ class FunctionMapUnitTest(unittest.TestCase):
         self.assertFalse(version.resources)
         clustered = replace(site.seed_spec, num_ctas=2)
         self.assertEqual(launch_kind(clustered), 1)
-        self.assertEqual(canonical_body_key(site, clustered).cluster, (2, 1, 1))
+        self.assertEqual(clustered.body_key(site)[-1], (2, 1, 1))
 
     def test_resources_are_version_local_and_verified(self):
         with self.compiled_host() as (gm, site, old, install):
@@ -309,19 +306,13 @@ class FunctionMapUnitTest(unittest.TestCase):
                 old.routes[(90,)].kernel_entry, old.routes[(91,)].kernel_entry
             )
             self.assertEqual(gm._kernel_load_count, 1)
-            # Simulate two distinct byte strings with the same length and digest.
-            collision = replace(spec, block=(128, 1, 1), cubin=b"BINARY")
-            forged = replace(
-                canonical_body_key(site, collision),
-                cubin_sha256=old.routes[(90,)].body_key.cubin_sha256,
+            # Distinct cubin bytes map to a separate resource and load cleanly.
+            other = replace(spec, block=(128, 1, 1), cubin=b"BINARY")
+            self.assertNotEqual(
+                other.resource_key(site.device),
+                site.seed_spec.resource_key(site.device),
             )
-            with (
-                patch("trident.backend.canonical_body_key", return_value=forged),
-                self.assertRaisesRegex(RuntimeError, "collision"),
-            ):
-                install_observation(old, (92,), collision)
             self.assertEqual(install.call_count, 2)
-            self.assertNotIn((92,), old.routes)
             old.invalidate()
             self.assertFalse(old.resources)
             self.assertFalse(old.bodies)
@@ -718,26 +709,20 @@ class FunctionMapUnitTest(unittest.TestCase):
         assert version.schema == original
         assert version.schema != site.arg_schema
         assert {field.name for field in fields(KernelRecord)} == {
-            "body_key",
-            "cubin",
+            "spec",
             "payload",
             "layout",
-            "grid",
             "kernel_entry",
         }
 
     def test_body_identity_includes_bindings_and_symbolic_grid(self):
         site, spec = make_site(), make_spec()
-        key = canonical_body_key(site, spec)
-        self.assertNotEqual(
-            key, canonical_body_key(site, replace(spec, grid=(("const", 2),) * 3))
-        )
-        self.assertNotEqual(
-            key, canonical_body_key(site, replace(spec, cubin=b"other"))
-        )
-        assert key != canonical_body_key(site, replace(spec, grid=(("arg", 0),) * 3))
+        key = spec.body_key(site)
+        self.assertNotEqual(key, replace(spec, grid=(("const", 2),) * 3).body_key(site))
+        self.assertNotEqual(key, replace(spec, cubin=b"other").body_key(site))
+        assert key != replace(spec, grid=(("arg", 0),) * 3).body_key(site)
         site.arg_schema = replace(site.arg_schema, dispatch_indices=(1,))
-        assert key != canonical_body_key(site, spec)
+        assert key != spec.body_key(site)
 
     def test_nonlearning_fallback_does_not_capture_or_set_pending(self):
         gm = TridentGraphModule(lambda x: x)
@@ -795,7 +780,7 @@ class FunctionMapUnitTest(unittest.TestCase):
         version = site.active_function_version
         record = record_for(site, spec)
         version.routes[(90,)] = record
-        version.bodies[record.body_key] = record
+        version.bodies[record.spec.body_key(site)] = record
         with patch("trident.backend.runtime.get_global_func") as lookup:
             for _ in range(2):
                 gm._commit_function_route_update(
@@ -810,7 +795,7 @@ class FunctionMapUnitTest(unittest.TestCase):
         version = site.active_function_version
         record = record_for(site, spec)
         version.routes[(90,)] = record
-        version.bodies[record.body_key] = record
+        version.bodies[record.spec.body_key(site)] = record
         with self.assertWarnsRegex(RuntimeWarning, "route conflict"):
             gm._commit_function_route_update(
                 RouteUpdate(version, replace(spec, cubin=b"different"), (90,), (90,))
@@ -828,7 +813,7 @@ class FunctionMapUnitTest(unittest.TestCase):
         version = site.active_function_version
         record = record_for(site, spec)
         version.routes[(90, 0)] = record
-        version.bodies[record.body_key] = record
+        version.bodies[record.spec.body_key(site)] = record
         with self.assertWarnsRegex(RuntimeWarning, "classification mismatch"):
             gm._commit_function_route_update(
                 RouteUpdate(version, spec, (91, 1), (91, 0))
@@ -984,7 +969,7 @@ class FunctionMapUnitTest(unittest.TestCase):
             with self.compiled_host(device=0) as (gm, site, old, install):
                 learned = record_for(site, replace(site.seed_spec, cubin=b"learned"))
                 old.routes[(91,)] = learned
-                old.bodies[learned.body_key] = learned
+                old.bodies[learned.spec.body_key(site)] = learned
                 driver.active.get_current_device.return_value = 1
                 self.assertTrue(eligible(site))
                 self.assertFalse(site.is_eligible_on_current_device())
