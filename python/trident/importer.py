@@ -29,13 +29,7 @@ from torch.utils import _pytree as pytree
 from trident.core import ir
 from trident.core.dialects import arith, cf, gpu, scf, tvm_ffi
 from trident.utils.containers import container_read
-from trident.utils.monad import (
-    BindScope,
-    ScopeStack,
-    checked_call,
-    if_with_else,
-    pure,
-)
+from trident.utils.monad import BindScope, ScopeStack, checked_call, pure
 from trident.utils.types import array_type, value_type
 from trident.utils.values import (
     arithmetic,
@@ -45,10 +39,7 @@ from trident.utils.values import (
 
 from .guards.scope import Scope
 
-try:
-    from triton._flagtree_backend import FLAGTREE_BACKEND
-except ImportError:
-    FLAGTREE_BACKEND = ""
+from trident.utils.runtime import FLAGTREE_BACKEND
 
 ImportedValue: TypeAlias = (
     ir.Value
@@ -224,20 +215,18 @@ class TridentFxImporter:
         # pair is sufficient to keep binaries distinct after module merging.
         binary_name = f"_trident_s{self.specialization_id}_{node.name}"
         if FLAGTREE_BACKEND == "hcu":
-            return self._import_hcu_binary(kernel, binary_name, loc)
-
-        cubin = kernel.asm["cubin"]
+            target, binary = self._hcu_object(kernel)
+        else:
+            target = f'#nvvm.target<chip = "sm_{kernel.metadata.target.arch}">'
+            binary = kernel.asm["cubin"]
         module_op = self.module.operation
         module_op.attributes["gpu.container_module"] = ir.UnitAttr.get()
         if all(
             not isinstance(op, gpu.BinaryOp) or op.sym_name != binary_name
             for op in self.module.body.operations
         ):
-            cubin_mlir: str = "".join(f"\\{byte:02X}" for byte in cubin)
-            gpu_object = ir.Attribute.parse(
-                f'#gpu.object<#nvvm.target<chip = "sm_{kernel.metadata.target.arch}">, '
-                f'"{cubin_mlir}">'
-            )
+            encoded = "".join(f"\\{byte:02X}" for byte in binary)
+            gpu_object = ir.Attribute.parse(f'#gpu.object<{target}, "{encoded}">')
             with ir.InsertionPoint(self.module.body):
                 gpu.binary(
                     binary_name,
@@ -247,12 +236,10 @@ class TridentFxImporter:
                 )
         return ir.Attribute.parse(f"@{binary_name}::@{kernel.metadata.name}")
 
-    def _import_hcu_binary(
-        self,
+    @staticmethod
+    def _hcu_object(
         kernel: triton.compiler.CompiledKernel,
-        binary_name: str,
-        loc: ir.Location,
-    ) -> ir.Attribute:
+    ) -> tuple[str, bytes | bytearray]:
         metadata = kernel.metadata
         target = metadata.target
         if target.backend != "hip":
@@ -298,24 +285,7 @@ class TridentFxImporter:
             raise TypeError(
                 f"expected Hcu hsaco to contain bytes, got {type(hsaco).__name__}"
             )
-        module_op = self.module.operation
-        module_op.attributes["gpu.container_module"] = ir.UnitAttr.get()
-        if all(
-            not isinstance(op, gpu.BinaryOp) or op.sym_name != binary_name
-            for op in self.module.body.operations
-        ):
-            hsaco_mlir = "".join(f"\\{byte:02X}" for byte in hsaco)
-            gpu_object = ir.Attribute.parse(
-                f'#gpu.object<#rocdl.target<chip = "{arch}">, "{hsaco_mlir}">'
-            )
-            with ir.InsertionPoint(self.module.body):
-                gpu.binary(
-                    binary_name,
-                    ir.ArrayAttr.get([gpu_object]),
-                    offloading_handler=ir.Attribute.parse("#gpu.select_object"),
-                    loc=loc,
-                )
-        return ir.Attribute.parse(f"@{binary_name}::@{metadata.name}")
+        return f'#rocdl.target<chip = "{arch}">', hsaco
 
     def argument(self, value: Any) -> ir.Value:
         """Import a non-container value without opening a failure scope."""
@@ -522,8 +492,8 @@ class TridentFxImporter:
                 [packed_result] = packed_outputs_results
                 packed_success, packed_payload = tvm_ffi.monad.unpack(packed_result)
                 packed_success = tvm_ffi.abi.to(packed_success)
-                packed_outcome = if_with_else(
-                    native(packed_success), [packed_any_type]
+                packed_outcome = scf.IfOp(
+                    native(packed_success), [packed_any_type], has_else=True
                 )
                 with ir.InsertionPoint(packed_outcome.then_block):
                     scf.yield_([packed_payload])
@@ -1082,9 +1052,10 @@ class TridentFxImporter:
                             ) as scope:
                                 payloads = scope.arguments
                                 *operand_values, condition = payloads
-                                conditional = if_with_else(
+                                conditional = scf.IfOp(
                                     native(condition),
                                     branch_types,
+                                    has_else=True,
                                 )
 
                                 for block, graph in (

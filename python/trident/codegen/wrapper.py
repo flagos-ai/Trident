@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from types import FunctionType
 from typing import Any
 
 from trident.backend import TridentGraphModule
@@ -14,27 +15,6 @@ from trident.codegen.alloc_split import (
     dump_alloc_split,
     dump_alloc_split_unavailable,
 )
-
-
-class _ExecutorProxy:
-    __slots__ = ("_kernel", "_maybe_dump", "_public")
-
-    def __init__(
-        self,
-        kernel: TridentGraphModule,
-        public: Callable[..., Any],
-        maybe_dump: Callable[[], None],
-    ) -> None:
-        self._kernel = kernel
-        self._public = public
-        self._maybe_dump = maybe_dump
-
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        self._maybe_dump()
-        kernel_exec = self._kernel.executor
-        if kernel_exec is self._kernel.compile:
-            return kernel_exec(*args, **kwargs)
-        return self._public(*args, **kwargs)
 
 
 def _attach_kernel_surface(
@@ -53,11 +33,17 @@ def _attach_kernel_surface(
     public._sub_modules = kernel._sub_modules
     public._dispatcher = kernel._dispatcher
     public.ctx = kernel.ctx
-    public.executor = _ExecutorProxy(kernel, public, maybe_dump)
+    public.executor = public
+    compiled = FunctionType(
+        split.public_fn.__code__,
+        {**split.public_fn.__globals__, split.kernel_name: kernel.compile},
+        argdefs=split.public_fn.__defaults__,
+    )
+    compiled.__kwdefaults__ = split.public_fn.__kwdefaults__
 
     def compile(*args: Any, **kwargs: Any) -> Any:
         maybe_dump()
-        return kernel.compile(*args, **kwargs)
+        return compiled(*args, **kwargs)
 
     public.compile = compile
     return public
@@ -105,29 +91,20 @@ def bind_alloc_split_public(
     split.public_fn.__globals__[split.kernel_name] = kernel
     public = split.public_fn
     dump_root = codegen_dump_dir()
-    if dump_root is None:
-
-        def maybe_dump() -> None:
-            return
-
-        return _attach_kernel_surface(
-            public, split=split, kernel=kernel, maybe_dump=maybe_dump
-        )
-
-    dumped = False
 
     def maybe_dump() -> None:
-        nonlocal dumped
-        if dumped:
-            return
-        dump_alloc_split(split, dump_root)
-        dumped = True
+        nonlocal dump_root
+        if dump_root is not None:
+            dump_alloc_split(split, dump_root)
+            dump_root = None
 
-    @functools.wraps(public)
-    def public_with_dump(*args: Any, **kwargs: Any) -> Any:
-        maybe_dump()
-        return public(*args, **kwargs)
+    if dump_root is not None:
+
+        @functools.wraps(split.public_fn)
+        def public(*args: Any, **kwargs: Any) -> Any:
+            maybe_dump()
+            return split.public_fn(*args, **kwargs)
 
     return _attach_kernel_surface(
-        public_with_dump, split=split, kernel=kernel, maybe_dump=maybe_dump
+        public, split=split, kernel=kernel, maybe_dump=maybe_dump
     )

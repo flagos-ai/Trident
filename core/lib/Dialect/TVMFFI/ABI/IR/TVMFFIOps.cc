@@ -10,6 +10,7 @@
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFITypes.h"
 #include "trident/core/Dialect/TVMFFI/Support/TVMFFIInterfaces.h"
 #include "trident/core/Dialect/TVMFFI/Support/TVMFFITypes.h"
+#include "trident/core/Utils/InferTypeProperties.h"
 #include <cassert>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
@@ -31,7 +32,6 @@
 #include <mlir/IR/Types.h>
 #include <mlir/IR/Value.h>
 #include <mlir/IR/ValueRange.h>
-#include <mlir/Interfaces/InferTypeOpInterface.h>
 #include <mlir/Support/LLVM.h>
 #include <optional>
 #include <string>
@@ -245,9 +245,8 @@ mlir::LogicalResult FuncOp::verify() {
 mlir::LogicalResult GetOp::inferReturnTypes(
     mlir::MLIRContext *, std::optional<mlir::Location>,
     mlir::ValueRange operands, mlir::DictionaryAttr,
-    llvm::function_traits<
-        decltype(&mlir::InferTypeOpInterface::inferReturnTypes)>::arg_t<4>,
-    mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
+    trident::InferTypeProperties, mlir::RegionRange,
+    llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
   if (operands.size() != 1) {
     return mlir::failure();
   }
@@ -348,12 +347,12 @@ mlir::LogicalResult TensorLiteralOp::verify() {
   return mlir::success();
 }
 
-mlir::LogicalResult ToOp::inferReturnTypes(
-    mlir::MLIRContext *context, std::optional<mlir::Location>,
-    mlir::ValueRange operands, mlir::DictionaryAttr,
-    llvm::function_traits<
-        decltype(&mlir::InferTypeOpInterface::inferReturnTypes)>::arg_t<4>,
-    mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
+mlir::LogicalResult
+ToOp::inferReturnTypes(mlir::MLIRContext *context,
+                       std::optional<mlir::Location>, mlir::ValueRange operands,
+                       mlir::DictionaryAttr, trident::InferTypeProperties,
+                       mlir::RegionRange,
+                       llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
   if (operands.size() != 1) {
     return mlir::failure();
   }

@@ -18,7 +18,7 @@ void reportHipError(const char *expression, hipError_t status) {
   }
   const char *message = hipGetErrorString(status);
   std::fprintf(stderr, "Trident Hcu runtime: %s failed with code %d: %s\n",
-               expression, static_cast<int>(status),
+               expression, static_cast<std::int32_t>(status),
                message ? message : "<unknown>");
 }
 
@@ -48,16 +48,16 @@ extern "C" hipFunction_t mgpuModuleGetFunction(hipModule_t module,
 extern "C" void mgpuLaunchKernel(hipFunction_t function, std::intptr_t gridX,
                                  std::intptr_t gridY, std::intptr_t gridZ,
                                  std::intptr_t blockX, std::intptr_t blockY,
-                                 std::intptr_t blockZ, std::int32_t sharedMemory,
-                                 hipStream_t stream, void **parameters,
-                                 void **extra, std::size_t) {
+                                 std::intptr_t blockZ,
+                                 std::int32_t sharedMemory, hipStream_t stream,
+                                 void **parameters, void **extra, std::size_t) {
   reportHipError(
       "hipModuleLaunchKernel",
       hipModuleLaunchKernel(
-          function, static_cast<unsigned int>(gridX),
-          static_cast<unsigned int>(gridY), static_cast<unsigned int>(gridZ),
-          static_cast<unsigned int>(blockX),
-          static_cast<unsigned int>(blockY),
-          static_cast<unsigned int>(blockZ),
-          static_cast<unsigned int>(sharedMemory), stream, parameters, extra));
+          function, static_cast<std::uint32_t>(gridX),
+          static_cast<std::uint32_t>(gridY), static_cast<std::uint32_t>(gridZ),
+          static_cast<std::uint32_t>(blockX),
+          static_cast<std::uint32_t>(blockY),
+          static_cast<std::uint32_t>(blockZ),
+          static_cast<std::uint32_t>(sharedMemory), stream, parameters, extra));
 }

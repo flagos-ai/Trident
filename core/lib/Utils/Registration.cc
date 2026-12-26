@@ -23,6 +23,7 @@
 #include "trident/core/Dialect/TVMFFI/Arith/Transforms/LowerTVMFFIArith.h"
 #include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFIDialect.h"
 #include "trident/core/Dialect/TVMFFI/Monad/Transforms/LowerTVMFFIMonad.h"
+#include <memory>
 #include <mlir/InitAllDialects.h>
 #include <mlir/InitAllExtensions.h>
 #include <mlir/Pass/PassRegistry.h>
@@ -46,28 +47,40 @@ void trident::conversion::registerAllDialects(mlir::DialectRegistry &registry) {
 }
 
 void trident::conversion::registerAllPasses() {
-  mlir::registerPass(
-      []() { return trident::conversion::createConvertDLPackToLLVM(); });
-  mlir::registerPass(
-      []() { return trident::conversion::createConvertTVMFFIABIToFunc(); });
-  mlir::registerPass(
-      []() { return trident::conversion::createConvertTVMFFIABIToGPU(); });
-  mlir::registerPass(
-      []() { return trident::conversion::createConvertTVMFFIABIToLLVM(); });
-  mlir::registerPass(
-      []() { return trident::conversion::createConvertTVMFFIAPIToABI(); });
-  mlir::registerPass(
-      []() { return trident::conversion::createTridentLoweringPipeline(); });
-  mlir::registerPass(
-      []() { return trident::tvm_ffi::abi::createLowerTVMFFIABIDefer(); });
-  mlir::registerPass(
-      []() { return trident::tvm_ffi::abi::createLowerTVMFFIABITensorMetadata(); });
-  mlir::registerPass(
-      []() { return trident::tvm_ffi::abi::createLowerTVMFFIABIToPack(); });
-  mlir::registerPass(
-      []() { return trident::tvm_ffi::api::createLowerTVMFFIAPIKernelLaunch(); });
-  mlir::registerPass(
-      []() { return trident::tvm_ffi::arith::createLowerTVMFFIArith(); });
-  mlir::registerPass(
-      []() { return trident::tvm_ffi::monad::createLowerTVMFFIMonad(); });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return trident::conversion::createConvertDLPackToLLVM();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return trident::conversion::createConvertTVMFFIABIToFunc();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return trident::conversion::createConvertTVMFFIABIToGPU();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return trident::conversion::createConvertTVMFFIABIToLLVM();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return trident::conversion::createConvertTVMFFIAPIToABI();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return trident::conversion::createTridentLoweringPipeline();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return trident::tvm_ffi::abi::createLowerTVMFFIABIDefer();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return trident::tvm_ffi::abi::createLowerTVMFFIABITensorMetadata();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return trident::tvm_ffi::abi::createLowerTVMFFIABIToPack();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return trident::tvm_ffi::api::createLowerTVMFFIAPIKernelLaunch();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return trident::tvm_ffi::arith::createLowerTVMFFIArith();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return trident::tvm_ffi::monad::createLowerTVMFFIMonad();
+  });
 }

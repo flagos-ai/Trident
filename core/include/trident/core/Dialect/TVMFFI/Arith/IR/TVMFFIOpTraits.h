@@ -5,6 +5,7 @@
 #define TRIDENT_CORE_DIALECT_TVMFFI_IR_ARITH_TVMFFIOPTRAITS_H_
 
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFITypes.h"
+#include "trident/core/Utils/InferTypeProperties.h"
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <mlir/IR/BuiltinAttributes.h>
@@ -16,7 +17,6 @@
 #include <mlir/IR/TypeRange.h>
 #include <mlir/IR/Types.h>
 #include <mlir/IR/ValueRange.h>
-#include <mlir/Interfaces/InferTypeOpInterface.h>
 #include <mlir/Support/LLVM.h>
 #include <mlir/Support/LogicalResult.h>
 #include <optional>
@@ -33,12 +33,11 @@ template <typename ConcreteOp, template <typename> class PromotionTrait>
 class ArithTypeInference
     : public mlir::OpTrait::TraitBase<ConcreteOp, PromotionTrait> {
 public:
-  static mlir::LogicalResult inferReturnTypes(
-      mlir::MLIRContext *, std::optional<mlir::Location>,
-      mlir::ValueRange operands, mlir::DictionaryAttr,
-      llvm::function_traits<
-          decltype(&mlir::InferTypeOpInterface::inferReturnTypes)>::arg_t<4>,
-      mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &types) {
+  static mlir::LogicalResult
+  inferReturnTypes(mlir::MLIRContext *, std::optional<mlir::Location>,
+                   mlir::ValueRange operands, mlir::DictionaryAttr,
+                   trident::InferTypeProperties, mlir::RegionRange,
+                   llvm::SmallVectorImpl<mlir::Type> &types) {
     mlir::FailureOr<mlir::Type> const type =
         ConcreteOp::getArithType(operands.getTypes());
     if (mlir::failed(type)) {

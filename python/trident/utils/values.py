@@ -12,7 +12,6 @@ import tvm_ffi as runtime
 
 from trident.core import ir
 from trident.core.dialects import tvm_ffi
-from trident.utils.runtime import device_string_for_c10
 
 _NUMERIC_SCALAR_TYPES = (
     tvm_ffi.abi.BoolType,
@@ -45,7 +44,7 @@ def constant(value: Any) -> ir.Value:
     elif isinstance(value, str):
         return tvm_ffi.api.constant_str(value)
     elif isinstance(value, torch.device):
-        return tvm_ffi.abi.constant_device(device_string_for_c10(value))
+        return tvm_ffi.abi.constant_device(f"{value}")
     elif isinstance(value, torch.dtype):
         dtype = runtime.convert(value)
         i64 = ir.IntegerType.get_signless(64)

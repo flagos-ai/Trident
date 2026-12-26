@@ -15,13 +15,6 @@ except ImportError:
     FLAGTREE_BACKEND = ""
 
 
-def device_string_for_c10(device: torch.device) -> str:
-    """Build a ``c10::Device`` parse string aligned with Dynamo guard literals."""
-    if device.index is None and device.type in {"cuda", "hip", "rocm"}:
-        return device.type
-    return f"{device}"
-
-
 def dlpack_device_type_for_guard(device: torch.device) -> int:
     """Map a PyTorch device tag from Dynamo guards to runtime DLPack device_type.
 
@@ -46,8 +39,8 @@ def torch_device_for_abi(device: torch.device) -> Any:
             "trident.runtime.torch_device_for_abi", allow_missing=True
         )
     if _torch_device_for_abi is None:
-        return tvm_ffi.device(device_string_for_c10(device))
-    return _torch_device_for_abi(device_string_for_c10(device))
+        return tvm_ffi.device(f"{device}")
+    return _torch_device_for_abi(f"{device}")
 
 
 def find_runtime_libraries() -> list[str]:

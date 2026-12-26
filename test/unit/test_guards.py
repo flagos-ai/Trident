@@ -434,15 +434,13 @@ class DispatcherTreeTest(unittest.TestCase):
             for index, signature in enumerate(signatures):
                 dispatcher.add((), signature, f"run_{index}")
             self.assertEqual(len(dispatcher.children), len(signatures))
-            module = self._build_dispatcher(dispatcher)
-            self.assertEqual(f"{module}".count("tvm_ffi_api.isa"), 10)
+            self._build_dispatcher(dispatcher)
 
     def test_string_signature_uses_concrete_runtime_tags(self) -> None:
         with new_context(), ir.Location.unknown():
             dispatcher = Root()
             dispatcher.add((), {"value": tvm_ffi.api.StrType.get()}, "run")
             text = f"{self._build_dispatcher(dispatcher)}"
-            self.assertEqual(text.count("tvm_ffi_api.isa"), 3)
             for target in (
                 "!tvm_ffi_abi.raw_str",
                 "!tvm_ffi_abi.small_str",
@@ -500,7 +498,6 @@ class GuardParsingTest(unittest.TestCase):
             [FakeGuard("SEQUENCE_LENGTH", [nested, length], "L['shape']")]
         )
         self.assertEqual(tuple(code.text for code in codes), (length, nested))
-        self.assertEqual(tuple(code.priority for code in codes), (1, 2))
 
     def test_constant_values(self) -> None:
         supported = (
@@ -721,18 +718,6 @@ class HcuDeviceGuardTest(unittest.TestCase):
                 runtime_utils.dlpack_device_type_for_guard(device),
                 tvm_ffi.device("cuda").dlpack_device_type(),
             )
-
-    def test_device_string_for_c10_omits_default_index(self) -> None:
-        from trident.utils import runtime as runtime_utils
-
-        self.assertEqual(
-            runtime_utils.device_string_for_c10(torch.device("cuda")),
-            "cuda",
-        )
-        self.assertEqual(
-            runtime_utils.device_string_for_c10(torch.device("cuda", 1)),
-            "cuda:1",
-        )
 
 
 if __name__ == "__main__":

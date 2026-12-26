@@ -13,6 +13,7 @@
 #include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFIOps.h"
 #include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFITypes.h"
 #include "trident/core/Dialect/TVMFFI/Support/TVMFFITypes.h"
+#include "trident/core/Utils/BranchConversion.h"
 #include <cassert>
 #include <cstdint>
 #include <llvm/ADT/STLExtras.h>
@@ -595,12 +596,8 @@ void populateConvertTVMFFIAPIToABIConversionPatterns(
                                                                context);
   mlir::populateFunctionOpInterfaceTypeConversionPattern<mlir::func::FuncOp>(
       patterns, converter);
-  mlir::populateBranchOpInterfaceTypeConversionPattern(patterns, converter);
-  target.addDynamicallyLegalOp<mlir::cf::BranchOp, mlir::cf::CondBranchOp,
-                               mlir::cf::SwitchOp>([&](mlir::Operation *op) {
-    return mlir::isLegalForBranchOpInterfaceTypeConversionPattern(op,
-                                                                  converter);
-  });
+  trident::populateCFStructuralTypeConversionsAndLegality(converter, patterns,
+                                                          target);
   target.addIllegalDialect<TVMFFIAPIDialect>();
   target.addDynamicallyLegalOp<tvm_ffi::monad::FailOp, tvm_ffi::monad::PureOp,
                                tvm_ffi::monad::UnpackOp>(

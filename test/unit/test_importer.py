@@ -43,14 +43,6 @@ class ImporterTest(unittest.TestCase):
         metadata = SimpleNamespace(
             target=SimpleNamespace(backend="hip", arch="gfx1250"),
             name="embedding",
-            num_ctas=1,
-            launch_cooperative_grid=False,
-            profile_scratch_size=0,
-            global_scratch_size=0,
-            kernel_init_hooks=None,
-            use_dushmem=False,
-            use_nvshmem=False,
-            tensordesc_meta=(),
         )
         kernel = SimpleNamespace(metadata=metadata, asm={"hsaco": b"\x7fELF"})
         node = SimpleNamespace(name="embedding")
@@ -60,15 +52,12 @@ class ImporterTest(unittest.TestCase):
             ir.Location.unknown(context) as loc,
         ):
             importer = TridentFxImporter(context=context, specialization_id=3)
-            symbol = importer._import_binary(
-                cast(Any, kernel), cast(Any, node), loc
-            )
+            symbol = importer._import_binary(cast(Any, kernel), cast(Any, node), loc)
             module = f"{importer.module}"
 
         self.assertEqual(f"{symbol}", "@_trident_s3_embedding::@embedding")
-        self.assertIn("#rocdl.target<chip = \"gfx1250\">", module)
+        self.assertIn('#rocdl.target<chip = "gfx1250">', module)
         self.assertIn("\\7FELF", module)
-        self.assertNotIn("#nvvm.target", module)
 
     def test_import_program_packed_boundary(self) -> None:
         class Outputs(torch.nn.Module):

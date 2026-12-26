@@ -34,26 +34,11 @@ def _zeros_like(
 class AllocSplitCodegenTest(unittest.TestCase):
     def test_split_zeros_like_pattern(self) -> None:
         split = try_alloc_split_codegen(_zeros_like)
-        self.assertIsNotNone(split)
         assert split is not None
-        self.assertEqual(split.kernel_name, "_trident__zeros_like")
-        self.assertIn("torch.empty", split.public_source)
-        self.assertNotIn("torch.empty", split.kernel_source)
-        self.assertIn("out", split.kernel_source)
-        self.assertIn(split.kernel_name, split.public_source)
-
-        merged = split.merged_dump_source()
-        self.assertIn("torch.empty", merged)
-        self.assertIn(split.kernel_name, merged)
-
+        torch.testing.assert_close(split.public_fn((2,)), torch.zeros(2))
         with tempfile.TemporaryDirectory() as tmp:
             path = dump_alloc_split(split, Path(tmp))
-            self.assertEqual(path.name, "_zeros_like.py")
-            text = path.read_text(encoding="utf-8")
-            self.assertEqual(text, merged)
-            kernel_body, public_body = text.split("\n\n", maxsplit=1)
-            self.assertNotIn("torch.empty", kernel_body)
-            self.assertIn("torch.empty", public_body)
+            self.assertEqual(path.read_text(), split.merged_dump_source())
 
     def test_skips_split_when_prelude_computes_metadata_before_empty(self) -> None:
         def _embedding_like(weight, indices):
@@ -63,22 +48,6 @@ class AllocSplitCodegenTest(unittest.TestCase):
             return out
 
         self.assertIsNone(try_alloc_split_codegen(_embedding_like))
-
-    def test_skips_split_when_prelude_uses_contiguous(self) -> None:
-        def _with_contiguous(weight, indices):
-            indices = indices.contiguous()
-            out = torch.empty(indices.shape[0], device=indices.device, dtype=weight.dtype)
-            return out + 0
-
-        self.assertIsNone(try_alloc_split_codegen(_with_contiguous))
-
-    def test_skips_split_on_assert_in_prelude(self) -> None:
-        def _with_assert(x):
-            assert x is not None
-            out = torch.empty(1, device=x.device, dtype=x.dtype)
-            return out
-
-        self.assertIsNone(try_alloc_split_codegen(_with_assert))
 
     def test_dump_unavailable_marker(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

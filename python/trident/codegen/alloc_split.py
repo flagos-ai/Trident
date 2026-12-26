@@ -51,18 +51,6 @@ _FACTORY_DEFAULT_PARAMS: Final[frozenset[str]] = frozenset(
     }
 )
 
-PRELUDE_SKIP_METHODS: Final[frozenset[str]] = frozenset(
-    {
-        "contiguous",
-        "clone",
-        "copy_",
-        "detach",
-        "detach_",
-        "numpy",
-        "tolist",
-    }
-)
-
 
 def alloc_split_enabled() -> bool:
     raw = os.environ.get("TRIDENT_ALLOC_SPLIT", "1").strip().lower()
@@ -116,7 +104,9 @@ def _find_alloc_site(body: Sequence[ast.stmt]) -> _AllocSite | None:
     for index, statement in enumerate(body):
         if not isinstance(statement, ast.Assign):
             continue
-        if len(statement.targets) != 1 or not isinstance(statement.targets[0], ast.Name):
+        if len(statement.targets) != 1 or not isinstance(
+            statement.targets[0], ast.Name
+        ):
             continue
         if not isinstance(statement.value, ast.Call):
             continue
@@ -145,57 +135,6 @@ def _names_read_in_body(body: Sequence[ast.stmt], skip: frozenset[str]) -> set[s
     for statement in body:
         collector.visit(statement)
     return collector.names
-
-
-def _names_defined_by_stmt(stmt: ast.stmt) -> set[str]:
-    names: set[str] = set()
-    if isinstance(stmt, ast.Assign):
-        for target in stmt.targets:
-            if isinstance(target, ast.Name):
-                names.add(target.id)
-            elif isinstance(target, ast.Tuple):
-                for element in target.elts:
-                    if isinstance(element, ast.Name):
-                        names.add(element.id)
-    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-        names.add(stmt.target.id)
-    elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
-        names.add(stmt.target.id)
-    return names
-
-
-def _call_method_name(call: ast.Call) -> str | None:
-    if isinstance(call.func, ast.Attribute):
-        return call.func.attr
-    return None
-
-
-def _prelude_stmt_for_kernel_body(
-    stmt: ast.stmt,
-    *,
-    param_names: frozenset[str],
-) -> bool:
-    if isinstance(stmt, ast.Assert):
-        return False
-    if (
-        isinstance(stmt, ast.Expr)
-        and isinstance(stmt.value, ast.Call)
-        and isinstance(stmt.value.func, ast.Attribute)
-        and stmt.value.func.attr == "debug"
-    ):
-        return False
-    if not isinstance(stmt, ast.Assign):
-        return False
-    defined = _names_defined_by_stmt(stmt)
-    if not defined:
-        return False
-    if isinstance(stmt.value, ast.Call):
-        method = _call_method_name(stmt.value)
-        if method in PRELUDE_SKIP_METHODS:
-            return False
-    if defined <= param_names:
-        return False
-    return True
 
 
 def _is_logger_debug_stmt(stmt: ast.stmt) -> bool:
@@ -251,41 +190,6 @@ def _prelude_allows_alloc_split(prelude: Sequence[ast.stmt]) -> bool:
             continue
         return False
     return True
-
-
-def _prelude_kernel_stmts(
-    prelude: Sequence[ast.stmt],
-    kernel_tail: Sequence[ast.stmt],
-    *,
-    param_names: frozenset[str],
-    out_name: str,
-) -> list[ast.stmt]:
-    skip = frozenset({out_name}) | param_names
-    selected: list[ast.stmt] = []
-    for index in _selected_prelude_stmt_indices(prelude, kernel_tail, skip=skip):
-        stmt = prelude[index]
-        if _prelude_stmt_for_kernel_body(stmt, param_names=param_names):
-            selected.append(copy.deepcopy(stmt))
-    return selected
-
-
-def _selected_prelude_stmt_indices(
-    prelude: Sequence[ast.stmt],
-    kernel_tail: Sequence[ast.stmt],
-    *,
-    skip: frozenset[str],
-) -> list[int]:
-    needed = _names_read_in_body(kernel_tail, skip)
-    indices: list[int] = []
-    for index in range(len(prelude) - 1, -1, -1):
-        stmt = prelude[index]
-        defined = _names_defined_by_stmt(stmt)
-        if not (defined & needed):
-            continue
-        indices.append(index)
-        needed = (needed - defined) | _names_read_in_body([stmt], skip)
-    indices.reverse()
-    return indices
 
 
 class _DeviceScopeRewriter(ast.NodeTransformer):
@@ -354,20 +258,9 @@ def _build_kernel_def(
     site: _AllocSite,
     kernel_name: str,
 ) -> ast.FunctionDef:
-    prelude = func_def.body[: site.index]
     kernel_tail = copy.deepcopy(func_def.body[site.index + 1 :])
-    param_names = frozenset(_param_names(func_def))
-    kernel_prelude = _prelude_kernel_stmts(
-        prelude,
-        kernel_tail,
-        param_names=param_names,
-        out_name=site.out_name,
-    )
     rewriter = _DeviceScopeRewriter(site.out_name)
-    kernel_tail_body = rewriter.visit(  # type: ignore[union-attr]
-        ast.Module(body=kernel_tail, type_ignores=[])
-    ).body
-    kernel_body = [*kernel_prelude, *kernel_tail_body]
+    kernel_body = rewriter.visit(ast.Module(body=kernel_tail, type_ignores=[])).body
     used = _names_read_in_body(kernel_body, frozenset({site.out_name}))
     ordered = [name for name in _param_names(func_def) if name in used]
     arg_names = [*ordered, site.out_name]
@@ -440,6 +333,8 @@ class AllocSplitResult:
 
 
 def try_alloc_split_codegen(fn: Callable[..., Any]) -> AllocSplitResult | None:
+    if not inspect.isfunction(fn) or fn.__closure__:
+        return None
     try:
         raw_source = inspect.getsource(fn)
     except (OSError, TypeError):
@@ -450,10 +345,10 @@ def try_alloc_split_codegen(fn: Callable[..., Any]) -> AllocSplitResult | None:
         (node for node in tree.body if isinstance(node, ast.FunctionDef)),
         None,
     )
-    if func_def is None:
+    if func_def is None or func_def.args.vararg or func_def.args.kwarg:
         return None
     site = _find_alloc_site(func_def.body)
-    if site is None:
+    if site is None or site.index + 1 == len(func_def.body):
         return None
     prelude = func_def.body[: site.index]
     if not _prelude_allows_alloc_split(prelude):

@@ -1,3 +1,6 @@
+# Part of the Trident project, under the MIT License.
+# SPDX-License-Identifier: MIT
+
 if(NOT FLAGTREE_BACKEND STREQUAL "hcu")
   return()
 endif()

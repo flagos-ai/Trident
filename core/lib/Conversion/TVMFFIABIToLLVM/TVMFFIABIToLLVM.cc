@@ -16,6 +16,7 @@
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFITypes.h"
 #include "trident/core/Dialect/TVMFFI/Support/TVMFFIInterfaces.h"
 #include "trident/core/Dialect/TVMFFI/Support/TVMFFITypes.h"
+#include "trident/core/Utils/BranchConversion.h"
 #include <c10/core/Device.h>
 #include <dlpack/dlpack.h>
 #include <llvm/ADT/STLExtras.h>
@@ -642,13 +643,8 @@ public:
         patterns, typeConverter);
     mlir::populateCallOpTypeConversionPattern(patterns, typeConverter);
     mlir::populateReturnOpTypeConversionPattern(patterns, typeConverter);
-    mlir::populateBranchOpInterfaceTypeConversionPattern(patterns,
-                                                         typeConverter);
-    target.addDynamicallyLegalOp<mlir::cf::BranchOp, mlir::cf::CondBranchOp,
-                                 mlir::cf::SwitchOp>([&](mlir::Operation *op) {
-      return mlir::isLegalForBranchOpInterfaceTypeConversionPattern(
-          op, typeConverter);
-    });
+    trident::populateCFStructuralTypeConversionsAndLegality(typeConverter,
+                                                            patterns, target);
     target
         .addLegalDialect<mlir::BuiltinDialect, mlir::LLVM::LLVMDialect,
                          mlir::arith::ArithDialect,

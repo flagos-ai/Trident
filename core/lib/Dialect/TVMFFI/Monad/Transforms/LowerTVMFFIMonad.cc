@@ -11,6 +11,7 @@
 #include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFIDialect.h" // NOLINT(misc-include-cleaner)
 #include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFIOps.h"
 #include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFITypes.h"
+#include "trident/core/Utils/BranchConversion.h"
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/SmallVectorExtras.h>
@@ -321,12 +322,8 @@ void populateLowerTVMFFIMonadConversionPatterns(
                                                              patterns, target);
   target.addDynamicallyLegalOp<mlir::scf::YieldOp>(
       [&](mlir::scf::YieldOp op) -> bool { return converter.isLegal(op); });
-  mlir::populateBranchOpInterfaceTypeConversionPattern(patterns, converter);
-  target.addDynamicallyLegalOp<mlir::cf::BranchOp, mlir::cf::CondBranchOp,
-                               mlir::cf::SwitchOp>([&](mlir::Operation *op) {
-    return mlir::isLegalForBranchOpInterfaceTypeConversionPattern(op,
-                                                                  converter);
-  });
+  trident::populateCFStructuralTypeConversionsAndLegality(converter, patterns,
+                                                          target);
 }
 
 } // namespace trident::tvm_ffi::monad

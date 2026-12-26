@@ -34,7 +34,7 @@ from trident.core import (
     register_all_dialects,
     register_all_passes,
 )
-from trident.core.dialects import transform, tvm_ffi
+from trident.core.dialects import tvm_ffi
 from trident.core.dialects.transform import interpreter as transform_interpreter
 from trident.core.execution_engine import ExecutionEngine
 from trident.ffi import Exception
@@ -68,12 +68,6 @@ def _compiling() -> Iterator[None]:
             _compilation_state.depth = depth
         else:
             delattr(_compilation_state, "depth")
-
-
-def _collapse_singleton_tuples(value: Any) -> Any:
-    while isinstance(value, tuple) and len(value) == 1:
-        value = value[0]
-    return value
 
 
 def _map_containers(value: Any, convert: Callable[[Any], Any]) -> Any:
@@ -130,10 +124,7 @@ class TridentGraphModule:
         self.executor: Callable[..., Any] = self.compile
 
     def _pack_user_output(self, result: Any) -> Any:
-        result = _collapse_singleton_tuples(result)
         assert self._output_spec is not None
-        if pytree.tree_structure(result) == self._output_spec:
-            return result
         count = self._output_spec.num_leaves
         if count == 0:
             leaves: list[Any] = []
@@ -236,17 +227,10 @@ class TridentGraphModule:
             dynamic_shapes=dynamic_shapes,
             strict=False,
         )
-        warmup_gm = torch.fx.GraphModule(
-            exported_program.graph_module,
-            exported_program.graph,
+        warmup_result = torch.fx.Interpreter(exported_program.module()).run(
+            *pytree.tree_leaves(exported_program.example_inputs)
         )
-        warmup_result = _collapse_singleton_tuples(
-            torch.fx.Interpreter(warmup_gm).run(
-                *pytree.tree_leaves(exported_program.example_inputs)
-            )
-        )
-
-        self._output_spec = pytree.tree_structure(warmup_result)
+        self._output_spec = exported_program.call_spec.out_spec
 
         importer = TridentFxImporter(context=self.ctx, specialization_id=index)
         main_func_name = f"main_{index}"
@@ -353,17 +337,15 @@ class TridentGraphModule:
                 source_attributes = sub_mod.operation.attributes
                 for attribute in source_attributes:
                     attr_name = (
-                        attribute
-                        if isinstance(attribute, str)
-                        else str(attribute.name)
+                        attribute if isinstance(attribute, str) else str(attribute.name)
                     )
                     if (
                         attr_name not in combined.operation.attributes
                         and not attr_name.startswith("sym_name")
                     ):
-                        combined.operation.attributes[attr_name] = (
-                            source_attributes[attr_name]
-                        )
+                        combined.operation.attributes[attr_name] = source_attributes[
+                            attr_name
+                        ]
 
                 transform_interpreter.copy_symbols_and_merge_into(
                     combined.operation,

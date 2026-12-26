@@ -6,6 +6,7 @@
 #include "trident/core/Dialect/TVMFFI/API/IR/TVMFFITypes.h"
 #include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFIOps.h"
 #include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFITypes.h"
+#include "trident/core/Utils/InferTypeProperties.h"
 #include <cstddef>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
@@ -25,7 +26,6 @@
 #include <mlir/IR/Types.h>
 #include <mlir/IR/Value.h>
 #include <mlir/IR/ValueRange.h>
-#include <mlir/Interfaces/InferTypeOpInterface.h>
 #include <mlir/Support/LLVM.h>
 #include <mlir/Support/LogicalResult.h>
 #include <optional>
@@ -122,9 +122,8 @@ bool UnpackOp::isCompatibleReturnTypes(mlir::TypeRange lhs,
 mlir::LogicalResult UnpackOp::inferReturnTypes(
     mlir::MLIRContext *context, std::optional<mlir::Location>,
     mlir::ValueRange operands, mlir::DictionaryAttr,
-    llvm::function_traits<
-        decltype(&mlir::InferTypeOpInterface::inferReturnTypes)>::arg_t<4>,
-    mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
+    trident::InferTypeProperties, mlir::RegionRange,
+    llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
   if (operands.size() != 1) {
     return mlir::failure();
   }

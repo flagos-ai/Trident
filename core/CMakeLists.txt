@@ -10,7 +10,7 @@ find_package(Python REQUIRED COMPONENTS Interpreter Development)
 find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
 
 set(FLAGTREE_BACKEND "$ENV{FLAGTREE_BACKEND}")
-if(NOT FLAGTREE_BACKEND)
+if(NOT FLAGTREE_BACKEND STREQUAL "hcu")
   find_package(CUDAToolkit REQUIRED)
 endif()
 

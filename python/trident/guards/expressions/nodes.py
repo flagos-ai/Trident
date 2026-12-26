@@ -14,7 +14,7 @@ from typing_extensions import override
 
 from trident.core import ir
 from trident.core.dialects import scf, tvm_ffi
-from trident.utils.monad import BindScope, if_with_else, pure
+from trident.utils.monad import BindScope, pure
 from trident.utils.types import value_type
 from trident.utils.values import (
     arithmetic,
@@ -164,7 +164,7 @@ class BooleanExpression(Expression):
             return predicate._build(context)
         with context.operands([predicate], result_type) as (stack, values):
             [value] = values
-            branch: scf.IfOp = if_with_else(native(value), [result_type])
+            branch: scf.IfOp = scf.IfOp(native(value), [result_type], has_else=True)
             tail = BooleanExpression(tuple(remaining), self.operation)
             selected, other = (
                 (branch.then_block, branch.else_block)
@@ -255,7 +255,7 @@ class ComparisonExpression(Expression):
             if index == len(self.operations) - 1:
                 [result] = stack.yield_([pure(predicate)])
                 return result
-            branch: scf.IfOp = if_with_else(native(predicate), [result_type])
+            branch: scf.IfOp = scf.IfOp(native(predicate), [result_type], has_else=True)
             with context.local_scope(), ir.InsertionPoint(branch.then_block):
                 scf.yield_([self._comparison(context, index + 1, rhs)])
             with ir.InsertionPoint(branch.else_block):
@@ -395,8 +395,8 @@ class SelectExpression(Expression):
             truth = context.truth(value)
             with context.local_scope(), BindScope([result_type], [truth]) as bind_scope:
                 [condition] = bind_scope.arguments
-                branch: scf.IfOp = if_with_else(
-                    native(condition), [result_type]
+                branch: scf.IfOp = scf.IfOp(
+                    native(condition), [result_type], has_else=True
                 )
                 for block, choice in zip(
                     (branch.then_block, branch.else_block),

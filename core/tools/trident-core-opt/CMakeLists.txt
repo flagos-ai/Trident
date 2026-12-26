@@ -4,7 +4,7 @@ set_target_properties(trident-core-opt PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                   "${PROJECT_BINARY_DIR}/bin")
 
 set(_trident_core_opt_cuda_libraries)
-if(NOT FLAGTREE_BACKEND)
+if(NOT FLAGTREE_BACKEND STREQUAL "hcu")
   list(APPEND _trident_core_opt_cuda_libraries CUDA::cudart)
 endif()
 

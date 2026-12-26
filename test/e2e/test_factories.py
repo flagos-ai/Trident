@@ -31,6 +31,25 @@ class FactoryTest(unittest.TestCase):
         device = torch.device("cuda", torch.cuda.current_device())
         assert_no_cuda_leak(self, check, device)
 
+    def test_zeros_factory(self) -> None:
+        @trident.jit
+        def zeros(shape: tuple[int, ...], *, device: torch.device) -> torch.Tensor:
+            out = torch.empty(shape, device=device)
+            return out.fill_(0)
+
+        def check() -> None:
+            device = torch.device("cuda")
+            first = zeros((4,), device=device)
+            second = zeros((4,), device=device)
+            torch.testing.assert_close(first, torch.zeros_like(first))
+            torch.testing.assert_close(second, first)
+            self.assertNotEqual(first.data_ptr(), second.data_ptr())
+            self.assertEqual(len(zeros._sub_modules), 1)
+
+        assert_no_cuda_leak(
+            self, check, torch.device("cuda", torch.cuda.current_device())
+        )
+
     def test_empty_allocations(self) -> None:
         def empty(x: torch.Tensor) -> torch.Tensor:
             return torch.empty(x.shape, device=x.device, dtype=x.dtype)

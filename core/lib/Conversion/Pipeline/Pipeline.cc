@@ -11,7 +11,6 @@
 #include "trident/core/Conversion/TVMFFIABIToGPU/TVMFFIABIToGPU.h"
 #include "trident/core/Conversion/TVMFFIABIToLLVM/TVMFFIABIToLLVM.h"
 #include "trident/core/Conversion/TVMFFIAPIToABI/TVMFFIAPIToABI.h"
-#include "trident/core/Dialect/DLPack/IR/DLPackDialect.h"
 #include "trident/core/Dialect/TVMFFI/ABI/Transforms/LowerTVMFFIABIDefer.h"
 #include "trident/core/Dialect/TVMFFI/ABI/Transforms/LowerTVMFFIABITensorMetadata.h"
 #include "trident/core/Dialect/TVMFFI/ABI/Transforms/LowerTVMFFIABIToPack.h"
@@ -26,13 +25,8 @@
 #include <mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h>
 #include <mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h>
 #include <mlir/Conversion/UBToLLVM/UBToLLVM.h>
-#include <mlir/Dialect/Arith/IR/Arith.h>     // NOLINT(misc-include-cleaner)
-#include <mlir/Dialect/ControlFlow/IR/ControlFlow.h>
-#include <mlir/Dialect/Func/IR/FuncOps.h>
-#include <mlir/Dialect/GPU/IR/GPUDialect.h>
-#include <mlir/Dialect/LLVMIR/LLVMDialect.h> // NOLINT(misc-include-cleaner)
-#include <mlir/Dialect/SCF/IR/SCF.h>         // NOLINT(misc-include-cleaner)
 #include <mlir/IR/BuiltinOps.h>
+#include <mlir/IR/DialectRegistry.h>
 #include <mlir/Pass/Pass.h> // NOLINT(misc-include-cleaner)
 #include <mlir/Pass/PassManager.h>
 #include <mlir/Support/LLVM.h>
@@ -45,8 +39,7 @@ namespace trident::conversion {
 
 class TridentLoweringPipelinePass final
     : public impl::TridentLoweringPipelineBase<TridentLoweringPipelinePass> {
-  void runOnOperation() final {
-    mlir::OpPassManager pm(mlir::ModuleOp::getOperationName());
+  static void buildPipeline(mlir::OpPassManager &pm) {
     // Expand semantic arithmetic and guarded launches before simplifying
     // Results.
     pm.addPass(tvm_ffi::arith::createLowerTVMFFIArith());
@@ -94,6 +87,17 @@ class TridentLoweringPipelinePass final
     pm.addPass(mlir::createReconcileUnrealizedCastsPass());
     pm.addPass(mlir::createCanonicalizerPass());
     pm.addPass(mlir::createSymbolDCEPass());
+  }
+
+  void getDependentDialects(mlir::DialectRegistry &registry) const final {
+    mlir::OpPassManager pm(mlir::ModuleOp::getOperationName());
+    buildPipeline(pm);
+    pm.getDependentDialects(registry);
+  }
+
+  void runOnOperation() final {
+    mlir::OpPassManager pm(mlir::ModuleOp::getOperationName());
+    buildPipeline(pm);
     if (mlir::failed(runPipeline(pm, getOperation()))) {
       signalPassFailure();
     }

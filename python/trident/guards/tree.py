@@ -31,9 +31,7 @@ def _runtime_type_targets(type_: ir.Type) -> tuple[ir.Type, ...]:
         )
     if isinstance(type_, tvm_ffi.api.UnionType):
         return tuple(
-            target
-            for member in type_.types
-            for target in _runtime_type_targets(member)
+            target for member in type_.types for target in _runtime_type_targets(member)
         )
     return (type_,)
 
@@ -115,30 +113,22 @@ class SCMNode(Node):
         packed_values: dict[str, tuple[ir.Value, ir.Type]] = {}
         for index, (name, type_) in enumerate(self.input_types.items()):
             with ir.InsertionPoint(matched):
-                value = tvm_ffi.api.pack_get(
-                    scope.value, native(constant(index))
-                )
+                value = tvm_ffi.api.pack_get(scope.value, native(constant(index)))
             packed_values[name] = (value, type_)
             targets = _runtime_type_targets(type_)
-            next_check: ir.Block = blocks.append()
             if not targets:
+                continue
+            next_check: ir.Block = blocks.append()
+            for target_index, target in enumerate(targets):
+                alternative = (
+                    fallback_block
+                    if target_index == len(targets) - 1
+                    else blocks.append()
+                )
                 with ir.InsertionPoint(matched):
-                    cf.br([], next_check)
-            else:
-                for target_index, target in enumerate(targets):
-                    alternative = (
-                        fallback_block
-                        if target_index == len(targets) - 1
-                        else blocks.append()
-                    )
-                    with ir.InsertionPoint(matched):
-                        compatible = tvm_ffi.api.isa(
-                            value, ir.TypeAttr.get(target)
-                        )
-                        cf.cond_br(
-                            compatible, [], [], next_check, alternative
-                        )
-                    matched = alternative
+                    compatible = tvm_ffi.api.isa(value, ir.TypeAttr.get(target))
+                    cf.cond_br(compatible, [], [], next_check, alternative)
+                matched = alternative
             matched = next_check
         with ir.InsertionPoint(matched):
             scope = Scope(

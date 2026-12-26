@@ -99,6 +99,7 @@ ExternalProject_Add(
 install(
   DIRECTORY ${CMAKE_BINARY_DIR}/install/trident/core
   DESTINATION .
+  PATTERN "_mlirRegisterEverything*.so" EXCLUDE
   PATTERN "tvm_ffi.py" EXCLUDE
   PATTERN "_tvm_ffi_ops_gen.py" EXCLUDE
   PATTERN "_tvm_ffi.*.so" EXCLUDE)
