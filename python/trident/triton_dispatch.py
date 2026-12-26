@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import inspect
 import logging
 import math
@@ -293,6 +292,26 @@ class KernelLaunchSpec:
     launch_pdl: bool = False
     config_values: tuple = ()
 
+    def body_key(self, site):
+        return (
+            site.device,
+            self.arch,
+            self.cubin,
+            self.kernel_name,
+            site.arg_schema.schema_version,
+            self.signature,
+            self.constexprs,
+            tuple(sorted(_config_values(self).items())),
+            tuple(_abi_specialization(s) for s in self.specializations),
+            self.grid,
+            self.block,
+            self.shared,
+            _effective_cluster(self),
+        )
+
+    def resource_key(self, device):
+        return (device, self.arch, self.kernel_name, self.cubin)
+
 
 @dataclass(frozen=True)
 class ArgSchema:
@@ -497,50 +516,11 @@ class LayoutCatalog:
         return -1, tuple(slots)
 
 
-@dataclass(frozen=True)
-class BodyKey:
-    device: int
-    arch: int
-    cubin_sha256: str
-    cubin_len: int
-    kernel_name: str
-    schema_version: tuple
-    signature: tuple
-    constexprs: tuple
-    config_constants: tuple
-    abi_specializations: tuple
-    grid: tuple
-    block: tuple
-    shared: int
-    cluster: tuple
-
-
-def canonical_body_key(site, spec):
-    return BodyKey(
-        site.device,
-        spec.arch,
-        hashlib.sha256(spec.cubin).hexdigest(),
-        len(spec.cubin),
-        spec.kernel_name,
-        site.arg_schema.schema_version,
-        spec.signature,
-        spec.constexprs,
-        tuple(sorted(_config_values(spec).items())),
-        tuple(_abi_specialization(s) for s in spec.specializations),
-        spec.grid,
-        spec.block,
-        spec.shared,
-        _effective_cluster(spec),
-    )
-
-
 @dataclass
 class KernelRecord:
-    body_key: BodyKey
-    cubin: bytes
+    spec: KernelLaunchSpec
     payload: Any
     layout: LaunchLayout
-    grid: tuple
     kernel_entry: Any
 
 
@@ -554,9 +534,8 @@ class FunctionRouteVersion:
     installer: runtime.Function
     clearer: runtime.Function
     routes: dict[RouteKey, KernelRecord] = field(default_factory=dict)
-    bodies: dict[BodyKey, KernelRecord] = field(default_factory=dict)
+    bodies: dict[tuple, KernelRecord] = field(default_factory=dict)
     resources: dict[tuple, Any] = field(default_factory=dict)
-    resource_cubins: dict[tuple, bytes] = field(default_factory=dict)
     device: int = field(init=False)
     disabled: bool = False
     schema: ArgSchema = field(init=False)
@@ -573,7 +552,6 @@ class FunctionRouteVersion:
             self.routes.clear()
             self.bodies.clear()
             self.resources.clear()
-            self.resource_cubins.clear()
 
 
 _I32_MIN, _I32_MAX = -(1 << 31), (1 << 31) - 1

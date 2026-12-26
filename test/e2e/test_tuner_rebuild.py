@@ -121,11 +121,11 @@ def exercise(strategy, sizes, threshold=128, override=False):
             == sum(s[0] == blocks for s in seen)
         )
         key = compute_route_key(site.function_route_spec, (x, y, m))
-        body = routes[key].body_key
-        block = dict(body.constexprs)["BLOCK"]
+        spec = routes[key].spec
+        block = dict(spec.constexprs)["BLOCK"]
         assert block in blocks
-        assert body.grid == site.grids[blocks.index(block)]
-        assert body.block == (128 if override else 32, 1, 1)
+        assert spec.grid == site.grids[blocks.index(block)]
+        assert spec.block == (128 if override else 32, 1, 1)
         if calls:
             assert tuner.best_config.kwargs["BLOCK"] == block
     return compiled

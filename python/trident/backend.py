@@ -46,8 +46,8 @@ from .guards.scope import Scope
 from .guards.tree import Root
 from .importer import TridentFxImporter
 from .triton_dispatch import (
+    _effective_cluster,
     capture_triton_tuners,
-    canonical_body_key,
     KernelRecord,
     launch_kind,
     make_launch_layout,
@@ -81,21 +81,17 @@ def _install_function_route(installer, key, payload):
     return installer(*key, payload)
 
 
-def _resource_key(key):
-    return key.device, key.arch, key.kernel_name, key.cubin_sha256, key.cubin_len
-
-
-def _launch_payload(site, key, entry, grid_id, resolved):
+def _launch_payload(site, spec, entry, grid_id, resolved):
     abi_id, slots = resolved
     extra = (slots, len(site.layout_catalog.candidate_specs)) if abi_id == -1 else ()
     return runtime.get_global_func("trident.runtime.make_launch_record")(
         entry,
         grid_id,
         abi_id,
-        key.block,
-        key.cluster,
-        key.shared,
-        launch_kind(key),
+        spec.block,
+        _effective_cluster(spec),
+        spec.shared,
+        launch_kind(spec),
         *extra,
     )
 
@@ -114,33 +110,28 @@ def prepare_record(version, spec):
         grid_id = site.grids.index(spec.grid)
     except ValueError:
         raise ValueError("Unknown Triton dispatch grid") from None
-    grid = site.grids[grid_id]
     layout = make_launch_layout(site, spec)
     resolved = site.layout_catalog.resolve(layout)
     if resolved is None:
         raise ValueError("Unsupported Triton launch layout")
 
-    key = canonical_body_key(site, spec)
+    key = spec.body_key(site)
     record = version.bodies.get(key)
     if record is not None:
-        if record.cubin != spec.cubin or record.layout != layout or record.grid != grid:
-            raise RuntimeError("Triton dispatch body collision")
         return record
 
-    resource = _resource_key(key)
+    resource = spec.resource_key(site.device)
     entry = version.resources.get(resource)
     if entry is None:
         entry = runtime.get_global_func("trident.runtime.load_kernel_entry")(
-            spec.cubin, key.kernel_name, key.device, key.arch
+            spec.cubin, spec.kernel_name, site.device, spec.arch
         )
         site.kernel_load_count += 1
         owner = site.owner()
         if owner is not None:
             owner._kernel_load_count += 1
-    elif version.resource_cubins[resource] != spec.cubin:
-        raise RuntimeError("Triton dispatch cubin collision")
-    payload = _launch_payload(site, key, entry, grid_id, resolved)
-    return KernelRecord(key, spec.cubin, payload, layout, grid, entry)
+    payload = _launch_payload(site, spec, entry, grid_id, resolved)
+    return KernelRecord(spec, payload, layout, entry)
 
 
 def _publish_record(version, words, record):
@@ -154,10 +145,10 @@ def _publish_record(version, words, record):
             version.invalidate()
         raise
     try:
-        resource = _resource_key(record.body_key)
-        version.resources[resource] = record.kernel_entry
-        version.resource_cubins[resource] = record.cubin
-        version.bodies[record.body_key] = record
+        version.resources[record.spec.resource_key(version.device)] = (
+            record.kernel_entry
+        )
+        version.bodies[record.spec.body_key(version.site)] = record
         version.routes[words] = record
     except BaseException:
         version.invalidate()
@@ -167,11 +158,9 @@ def _publish_record(version, words, record):
 def install_observation(version, words, spec):
     existing = version.routes.get(words)
     if existing is not None:
-        if (
-            not supported_launch(spec)
-            or existing.body_key != canonical_body_key(version.site, spec)
-            or existing.cubin != spec.cubin
-        ):
+        if not supported_launch(spec) or existing.spec.body_key(
+            version.site
+        ) != spec.body_key(version.site):
             version.invalidate()
             raise RuntimeError(
                 "Triton dispatch route conflict detected, function routes cleared"
@@ -622,7 +611,6 @@ class TridentGraphModule:
                 version.routes.clear()
                 version.bodies.clear()
                 version.resources.clear()
-                version.resource_cubins.clear()
             function_versions.clear()
             clearers.clear()
             functions.clear()
