@@ -16,17 +16,12 @@
 #include <mlir/IR/TypeRange.h>
 #include <mlir/IR/Types.h>
 #include <mlir/IR/ValueRange.h>
+#include <mlir/Interfaces/InferTypeOpInterface.h>
 #include <mlir/Support/LLVM.h>
 #include <mlir/Support/LogicalResult.h>
 #include <optional>
 
 namespace trident::tvm_ffi::arith::OpTrait {
-
-#ifdef TRIDENT_MLIR_HAS_PROPERTY_REF
-using PropertyRef = mlir::PropertyRef;
-#else
-using PropertyRef = mlir::OpaqueProperties;
-#endif
 
 /// Return Bool independently of the promoted computation type.
 template <typename ConcreteOp>
@@ -38,11 +33,12 @@ template <typename ConcreteOp, template <typename> class PromotionTrait>
 class ArithTypeInference
     : public mlir::OpTrait::TraitBase<ConcreteOp, PromotionTrait> {
 public:
-  static mlir::LogicalResult
-  inferReturnTypes(mlir::MLIRContext *, std::optional<mlir::Location>,
-                   mlir::ValueRange operands, mlir::DictionaryAttr,
-                   PropertyRef, mlir::RegionRange,
-                   llvm::SmallVectorImpl<mlir::Type> &types) {
+  static mlir::LogicalResult inferReturnTypes(
+      mlir::MLIRContext *, std::optional<mlir::Location>,
+      mlir::ValueRange operands, mlir::DictionaryAttr,
+      llvm::function_traits<
+          decltype(&mlir::InferTypeOpInterface::inferReturnTypes)>::arg_t<4>,
+      mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &types) {
     mlir::FailureOr<mlir::Type> const type =
         ConcreteOp::getArithType(operands.getTypes());
     if (mlir::failed(type)) {

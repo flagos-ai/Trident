@@ -13,6 +13,8 @@
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFIDialect.h" // NOLINT(misc-include-cleaner)
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFIOps.h"
 #include <dlpack/dlpack.h>
+#include <llvm/ADT/STLExtras.h> // is_detected on older LLVM
+#include <llvm/ADT/STLForwardCompat.h>
 #include <llvm/ADT/SmallVector.h>
 #include <mlir/Dialect/Arith/IR/Arith.h>
 #include <mlir/Dialect/ControlFlow/IR/ControlFlow.h>
@@ -99,17 +101,40 @@ public:
         mlir::LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(), 0);
     operands.append(2, nullPointer);
 
-#ifdef TRIDENT_MLIR_GPU_LAUNCH_HAS_ASYNC_DEPS_AND_OBJECT
-    rewriter.replaceOpWithNewOp<mlir::gpu::LaunchFuncOp>(
-        op, op.getKernel(), gridSize, blockSize, dynamicSharedMemorySize,
-        operands, nullptr, mlir::ValueRange{}, asyncObject, clusterSize);
-#else
-    rewriter.replaceOpWithNewOp<mlir::gpu::LaunchFuncOp>(
-        op, op.getKernel(), gridSize, blockSize, dynamicSharedMemorySize,
-        operands, asyncObject, clusterSize);
-#endif
-
+    replaceLaunch<mlir::gpu::LaunchFuncOp>(rewriter, op, gridSize, blockSize,
+                                           dynamicSharedMemorySize, operands,
+                                           asyncObject, clusterSize);
     return mlir::success();
+  }
+
+private:
+  // Newer MLIR builders accept an async token and dependencies before the
+  // stream.
+  template <typename LaunchOp>
+  using LaunchWithAsyncDeps = decltype(LaunchOp::create(
+      std::declval<mlir::OpBuilder &>(), std::declval<mlir::Location>(),
+      std::declval<mlir::SymbolRefAttr>(),
+      std::declval<mlir::gpu::KernelDim3>(),
+      std::declval<mlir::gpu::KernelDim3>(), mlir::Value{}, mlir::ValueRange{},
+      mlir::Type{}, mlir::ValueRange{}, mlir::Value{}, std::nullopt));
+
+  template <typename LaunchOp>
+  static void replaceLaunch(mlir::ConversionPatternRewriter &rewriter,
+                            tvm_ffi::abi::NativeKernelLaunchOp op,
+                            mlir::gpu::KernelDim3 gridSize,
+                            mlir::gpu::KernelDim3 blockSize,
+                            mlir::Value dynamicSharedMemorySize,
+                            mlir::ValueRange operands, mlir::Value asyncObject,
+                            std::optional<mlir::gpu::KernelDim3> clusterSize) {
+    if constexpr (llvm::is_detected<LaunchWithAsyncDeps, LaunchOp>::value) {
+      rewriter.replaceOpWithNewOp<LaunchOp>(
+          op, op.getKernel(), gridSize, blockSize, dynamicSharedMemorySize,
+          operands, nullptr, mlir::ValueRange{}, asyncObject, clusterSize);
+    } else {
+      rewriter.replaceOpWithNewOp<LaunchOp>(op, op.getKernel(), gridSize,
+                                            blockSize, dynamicSharedMemorySize,
+                                            operands, asyncObject, clusterSize);
+    }
   }
 };
 

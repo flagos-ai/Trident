@@ -31,17 +31,12 @@
 #include <mlir/IR/Types.h>
 #include <mlir/IR/Value.h>
 #include <mlir/IR/ValueRange.h>
+#include <mlir/Interfaces/InferTypeOpInterface.h>
 #include <mlir/Support/LLVM.h>
 #include <optional>
 #include <string>
 
 namespace trident::tvm_ffi::abi {
-
-#ifdef TRIDENT_MLIR_HAS_PROPERTY_REF
-using PropertyRef = mlir::PropertyRef;
-#else
-using PropertyRef = mlir::OpaqueProperties;
-#endif
 
 mlir::Block *DeferOp::addEntryBlock(mlir::OpBuilder &builder) {
   if (mlir::Block *entry = getEntryBlock()) {
@@ -249,7 +244,9 @@ mlir::LogicalResult FuncOp::verify() {
 
 mlir::LogicalResult GetOp::inferReturnTypes(
     mlir::MLIRContext *, std::optional<mlir::Location>,
-    mlir::ValueRange operands, mlir::DictionaryAttr, PropertyRef,
+    mlir::ValueRange operands, mlir::DictionaryAttr,
+    llvm::function_traits<
+        decltype(&mlir::InferTypeOpInterface::inferReturnTypes)>::arg_t<4>,
     mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
   if (operands.size() != 1) {
     return mlir::failure();
@@ -353,7 +350,9 @@ mlir::LogicalResult TensorLiteralOp::verify() {
 
 mlir::LogicalResult ToOp::inferReturnTypes(
     mlir::MLIRContext *context, std::optional<mlir::Location>,
-    mlir::ValueRange operands, mlir::DictionaryAttr, PropertyRef,
+    mlir::ValueRange operands, mlir::DictionaryAttr,
+    llvm::function_traits<
+        decltype(&mlir::InferTypeOpInterface::inferReturnTypes)>::arg_t<4>,
     mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
   if (operands.size() != 1) {
     return mlir::failure();

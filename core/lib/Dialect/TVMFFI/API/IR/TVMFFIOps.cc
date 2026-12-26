@@ -32,17 +32,12 @@
 #include <mlir/IR/Types.h>
 #include <mlir/IR/Value.h>
 #include <mlir/IR/ValueRange.h>
+#include <mlir/Interfaces/InferTypeOpInterface.h>
 #include <mlir/Support/LLVM.h>
 #include <optional>
 #include <string>
 
 namespace trident::tvm_ffi::api {
-
-#ifdef TRIDENT_MLIR_HAS_PROPERTY_REF
-using PropertyRef = mlir::PropertyRef;
-#else
-using PropertyRef = mlir::OpaqueProperties;
-#endif
 
 mlir::OpFoldResult DowncastOp::fold(FoldAdaptor) {
   if (UpcastOp upcast = getValue().getDefiningOp<UpcastOp>();
@@ -218,7 +213,9 @@ mlir::LogicalResult FuncOp::verify() {
 
 mlir::LogicalResult GetOp::inferReturnTypes(
     mlir::MLIRContext *, std::optional<mlir::Location>,
-    mlir::ValueRange operands, mlir::DictionaryAttr, PropertyRef,
+    mlir::ValueRange operands, mlir::DictionaryAttr,
+    llvm::function_traits<
+        decltype(&mlir::InferTypeOpInterface::inferReturnTypes)>::arg_t<4>,
     mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
   if (operands.size() != 1) {
     return mlir::failure();

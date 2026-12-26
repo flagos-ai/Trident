@@ -8,6 +8,7 @@
 #include "trident/core/Dialect/DLPack/IR/DLPackDialect.h"
 #include "trident/core/Dialect/DLPack/IR/DLPackOps.h" // NOLINT(misc-include-cleaner)
 #include "trident/core/Dialect/DLPack/IR/DLPackTypes.h" // NOLINT(misc-include-cleaner)
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/TypeSwitch.h>             // NOLINT(misc-include-cleaner)
 #include <mlir/Dialect/LLVMIR/LLVMDialect.h> // NOLINT(misc-include-cleaner)
@@ -19,6 +20,7 @@
 #include <mlir/IR/OperationSupport.h>
 #include <mlir/IR/Region.h>
 #include <mlir/IR/ValueRange.h>
+#include <mlir/Interfaces/InferTypeOpInterface.h>
 #include <mlir/Support/LogicalResult.h>
 #include <mlir/Transforms/InliningUtils.h>
 #include <optional>
@@ -32,12 +34,6 @@
 #include "trident/core/Dialect/DLPack/IR/DLPackTypes.cpp.inc"
 
 namespace trident::dlpack {
-
-#ifdef TRIDENT_MLIR_HAS_PROPERTY_REF
-using PropertyRef = mlir::PropertyRef;
-#else
-using PropertyRef = mlir::OpaqueProperties;
-#endif
 
 // Tensor metadata operations retain their meaning when cloned into a caller.
 struct DLPackInlinerInterface final : mlir::DialectInlinerInterface {
@@ -68,8 +64,10 @@ void DLPackDialect::initialize() {
 
 mlir::LogicalResult TensorDataOp::inferReturnTypes(
     mlir::MLIRContext *context, std::optional<mlir::Location>, mlir::ValueRange,
-    mlir::DictionaryAttr, PropertyRef, mlir::RegionRange,
-    llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
+    mlir::DictionaryAttr,
+    llvm::function_traits<
+        decltype(&mlir::InferTypeOpInterface::inferReturnTypes)>::arg_t<4>,
+    mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
   inferredReturnTypes.push_back(mlir::LLVM::LLVMPointerType::get(context));
   return mlir::success();
 }
