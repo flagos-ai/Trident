@@ -1101,18 +1101,7 @@ def build_function_route_spec(
     site_name,
 ):
     tuner = site.source_tuner
-    if tuner is None or not eligible(site):
-        return None
-    if any(
-        getattr(tuner, name, None) is not None
-        for name in ("early_config_prune", "perf_model")
-    ):
-        return None
-    strategies = getattr(tuner, "strategy", None)
-    if not isinstance(strategies, (tuple, list)):
-        strategies = [strategies] * len(tuner.keys)
-    kinds = [strategy_name(tuner, strategy) for strategy in strategies]
-    if any(kind not in ("default", "log", "align32") for kind in kinds):
+    if not eligible(site):
         return None
 
     def reject(i, predicate, reason):
@@ -1122,14 +1111,26 @@ def build_function_route_spec(
         return None
 
     strategies = {}
-    for key, kind in zip(tuner.keys, kinds, strict=True):
-        i = site.names.index(key)
-        if (
-            i >= len(spec.specializations)
-            or i in spec.config_indices
-            or strategies.setdefault(i, kind) != kind
+    if tuner is not None:
+        if any(
+            getattr(tuner, name, None) is not None
+            for name in ("early_config_prune", "perf_model")
         ):
-            return reject(i, "tuner key", "config-only or conflicting strategies")
+            return None
+        raw_strategies = getattr(tuner, "strategy", None)
+        if not isinstance(raw_strategies, (tuple, list)):
+            raw_strategies = [raw_strategies] * len(tuner.keys)
+        kinds = [strategy_name(tuner, strategy) for strategy in raw_strategies]
+        if any(kind not in ("default", "log", "align32") for kind in kinds):
+            return None
+        for key, kind in zip(tuner.keys, kinds, strict=True):
+            i = site.names.index(key)
+            if (
+                i >= len(spec.specializations)
+                or i in spec.config_indices
+                or strategies.setdefault(i, kind) != kind
+            ):
+                return reject(i, "tuner key", "config-only or conflicting strategies")
     tuners, integers, tensors = [], [], []
     # Cover every predicate at its original operand index.
     for i, s in enumerate(spec.specializations):

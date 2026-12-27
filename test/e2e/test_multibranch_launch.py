@@ -10,7 +10,7 @@ import torch
 import trident
 import triton
 import triton.language as tl
-from trident.triton_dispatch import TensorClassification
+from trident.triton_dispatch import TensorClassification, compute_route_key
 
 
 def prune_copy(configs, named_args, **kwargs):
@@ -208,16 +208,46 @@ def annotated_tiles_wrapper(x):
     return y
 
 
+@triton.jit
+def strided_copy_kernel(X, Y, N, STRIDE_X, BLOCK: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < N
+    values = tl.load(X + offsets * STRIDE_X, mask=mask)
+    tl.store(Y + offsets, values, mask=mask)
+
+
+def strided_copy_wrapper(x, step):
+    y = torch.empty(16, device=x.device, dtype=x.dtype)
+    # Derive a dynamic stride from a non-1 dimension so stride 1 stays under one Host Guard.
+    stride_x = step.numel() - 1
+    strided_copy_kernel[(1,)](x, y, 16, stride_x, BLOCK=16)
+    return y
+
+
+def multi_launch_wrapper(x):
+    increment_dynamic[lambda meta: (triton.cdiv(meta["N"], meta["BLOCK"]),)](
+        x, x.numel(), BLOCK=16
+    )
+    increment_dynamic[lambda meta: (triton.cdiv(meta["N"], meta["BLOCK"]),)](
+        x, x.numel(), BLOCK=16
+    )
+
+
 class DispatchCacheTest(unittest.TestCase):
     def test_annotated_equal_to_one(self):
         compiled = trident.jit(annotated_tiles_wrapper)
-        for n_tiles in (1, 1, 2, 3, 1):
+        for idx, n_tiles in enumerate((1, 1, 2, 3, 1)):
             with self.subTest(n_tiles=n_tiles):
                 x = torch.arange(n_tiles + 1, device="cuda", dtype=torch.float32)
                 expected = x + n_tiles
                 expected[-1] = n_tiles
                 torch.testing.assert_close(compiled(x), expected)
-                self.assertEqual(compiled._dispatch_sites, [])
+                self.assertEqual(len(compiled._dispatch_sites), 1)
+                site = compiled._dispatch_sites[0]
+                self.assertIsNone(site.source_tuner)
+                self.assertEqual(compiled._host_jit_count, 1)
+                self.assertEqual(compiled._host_capture_count, 1)
+                self.assertEqual(site.fallback_call_count, 0 if idx < 2 else 1)
 
     def check_copy(self, compiled, n):
         x = torch.arange(n, device="cuda", dtype=torch.float32)
@@ -327,23 +357,125 @@ class DispatchCacheTest(unittest.TestCase):
         self.assertEqual(compiled._dispatch_sites[0].fallback_call_count, 1)
         self.assertEqual(compiled._host_jit_count, 1)
 
-    def test_static_alignment(self):
-        for offset in (0, 1):
-            compiled = trident.jit(increment_wrapper)
-            x = torch.zeros(17, device="cuda")[offset : offset + 16]
-            for count in (1, 2):
-                compiled(x)
-                torch.testing.assert_close(x, torch.full_like(x, count))
-            self.assertEqual(compiled._dispatch_sites, [])
-            source = str(compiled._sub_modules[0])
-            self.assertIn("gpu.binary", source)
-            self.assertIn("tvm_ffi_api.kernel_launch", source)
-            self.assertNotIn("tvm_ffi_api.triton_dispatch", source)
-            if not offset:
-                other = torch.zeros(17, device="cuda")[1:]
-                with self.assertRaisesRegex(RuntimeError, "GuardMatch"):
-                    compiled(other)
-                torch.testing.assert_close(other, torch.zeros_like(other))
+    def test_multi_launch_unsupported(self):
+        compiled = trident.jit(multi_launch_wrapper)
+        x = torch.zeros(16, device="cuda")
+        with self.assertRaisesRegex(RuntimeError, "Unsupported Triton launch"):
+            compiled(x)
+
+    def test_bare_jit_alignment_dynamic(self):
+        # Case 1: aligned -> unaligned -> repeat -> revisit under one Host Guard.
+        compiled = trident.jit(increment_wrapper)
+        buf = torch.zeros(17, device="cuda")
+        aligned = buf[:16]
+        unaligned = buf[1:]
+        for tensor, expected_val, expected_fallbacks, expected_routes in (
+            (aligned, 1, 0, 1),
+            (unaligned, 2, 1, 2),
+            (unaligned, 3, 1, 2),
+            (aligned, 4, 1, 2),
+        ):
+            tensor.zero_()
+            compiled(tensor)
+            torch.testing.assert_close(tensor, torch.ones_like(tensor))
+            site = compiled._dispatch_sites[0]
+            self.assertIsNone(site.source_tuner)
+            self.assertIsNotNone(site.function_route_spec)
+            self.assertEqual(compiled._host_jit_count, 1)
+            self.assertEqual(compiled._host_capture_count, 1)
+            self.assertEqual(site.fallback_call_count, expected_fallbacks)
+            self.assertEqual(len(site.active_function_version.routes), expected_routes)
+        source = str(compiled._sub_modules[0])
+        self.assertIn("tvm_ffi_api.triton_dispatch", source)
+        self.assertNotIn("gpu.binary", source)
+        self.assertNotIn("tvm_ffi_api.kernel_launch", source)
+
+        # Case 2: first input is unaligned (must seed real unaligned kernel, not MockTensor).
+        compiled_u = trident.jit(increment_wrapper)
+        for tensor, expected_fallbacks, expected_routes in (
+            (unaligned, 0, 1),
+            (unaligned, 0, 1),
+            (aligned, 1, 2),
+            (unaligned, 1, 2),
+        ):
+            tensor.zero_()
+            compiled_u(tensor)
+            torch.testing.assert_close(tensor, torch.ones_like(tensor))
+            site = compiled_u._dispatch_sites[0]
+            self.assertIsNone(site.source_tuner)
+            self.assertEqual(compiled_u._host_jit_count, 1)
+            self.assertEqual(compiled_u._host_capture_count, 1)
+            self.assertEqual(site.fallback_call_count, expected_fallbacks)
+            self.assertEqual(len(site.active_function_version.routes), expected_routes)
+
+    def test_bare_jit_dynamic_stride_one_fifteen_one(self):
+        buf = torch.arange(512, device="cuda", dtype=torch.float32)
+
+        def run_case(order):
+            compiled = trident.jit(strided_copy_wrapper)
+            seen_records = {}
+            for stride, expected_fallbacks, expected_routes in order:
+                step = torch.empty(stride + 1, device="cuda")
+                out = compiled(buf, step)
+                expected = buf[: 16 * stride : stride]
+                torch.testing.assert_close(out, expected)
+                site = compiled._dispatch_sites[0]
+                self.assertIsNone(site.source_tuner)
+                self.assertIsNotNone(site.function_route_spec)
+                self.assertEqual(compiled._host_jit_count, 1)
+                self.assertEqual(compiled._host_capture_count, 1)
+                self.assertEqual(site.fallback_call_count, expected_fallbacks)
+                version = site.active_function_version
+                self.assertEqual(len(version.routes), expected_routes)
+                key = compute_route_key(
+                    site.function_route_spec, (buf, out, 16, stride, 16)
+                )
+                self.assertIn(key, version.routes)
+                seen_records[stride] = version.routes[key]
+            return compiled, seen_records
+
+        # Forward: stride 1 -> 15 -> 15 -> 1 -> 7 (same class as 15) -> 16 -> 16 -> 1
+        compiled, records = run_case(
+            (
+                (1, 0, 1),
+                (15, 1, 2),
+                (15, 1, 2),
+                (1, 1, 2),
+                (7, 1, 2),
+                (16, 2, 3),
+                (16, 2, 3),
+                (1, 2, 3),
+            )
+        )
+        site = compiled._dispatch_sites[0]
+        # Seed (stride=1) omits STRIDE_X from ABI params (abi_id=0);
+        # stride=15 and stride=16 pass STRIDE_X as i32 via indexed ABI (abi_id=-1).
+        self.assertEqual(site.layout_catalog.resolve(records[1].layout), (0, ()))
+        self.assertEqual([src for src, _ in records[1].layout.params], [0, 1, 2])
+        for s in (15, 16):
+            abi_id, slots = site.layout_catalog.resolve(records[s].layout)
+            self.assertEqual(abi_id, -1)
+            self.assertEqual([src for src, _ in records[s].layout.params], [0, 1, 2, 3])
+            stride_slot = slots[3]
+            self.assertEqual(site.layout_catalog.candidate_specs[stride_slot][0], 3)
+            self.assertEqual(
+                dict(site.layout_catalog.candidate_specs[stride_slot][1][1])["kind"],
+                "i32",
+            )
+        self.assertIsNot(records[1], records[15])
+        self.assertIs(records[15], records[7])
+        self.assertEqual(len(site.active_function_version.routes), 3)
+
+        # Reverse: stride 15 -> 1 -> 15 under one Host Guard.
+        rev_compiled, rev_records = run_case(((15, 0, 1), (1, 1, 2), (15, 1, 2)))
+        rev_site = rev_compiled._dispatch_sites[0]
+        self.assertEqual(
+            rev_site.layout_catalog.resolve(rev_records[15].layout), (0, ())
+        )
+        rev_abi_id, rev_slots = rev_site.layout_catalog.resolve(rev_records[1].layout)
+        self.assertEqual(rev_abi_id, -1)
+        self.assertEqual(len(rev_slots), 3)
+        self.assertEqual([src for src, _ in rev_records[1].layout.params], [0, 1, 2])
 
     def test_tuned_alignment(self):
         compiled = trident.jit(stable_wrapper)

@@ -289,10 +289,6 @@ template <typename Op> static mlir::LogicalResult verifyNativeLaunch(Op op) {
   return mlir::success();
 }
 
-mlir::LogicalResult NativeKernelLaunchOp::verify() {
-  return verifyNativeLaunch(*this);
-}
-
 mlir::LogicalResult DynamicNativeKernelLaunchOp::verify() {
   return verifyNativeLaunch(*this);
 }

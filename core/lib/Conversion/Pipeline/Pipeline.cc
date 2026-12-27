@@ -8,7 +8,6 @@
 #include "trident/core/Conversion/Pipeline/Pipeline.h" // NOLINT(misc-include-cleaner)
 #include "trident/core/Conversion/DLPackToLLVM/DLPackToLLVM.h"
 #include "trident/core/Conversion/TVMFFIABIToFunc/TVMFFIABIToFunc.h"
-#include "trident/core/Conversion/TVMFFIABIToGPU/TVMFFIABIToGPU.h"
 #include "trident/core/Conversion/TVMFFIABIToLLVM/TVMFFIABIToLLVM.h"
 #include "trident/core/Conversion/TVMFFIAPIToABI/TVMFFIAPIToABI.h"
 #include "trident/core/Dialect/TVMFFI/ABI/Transforms/LowerTVMFFIABIDefer.h"
@@ -44,7 +43,6 @@ class TridentLoweringPipelinePass final
     // Results.
     pm.addPass(tvm_ffi::arith::createLowerTVMFFIArith());
     pm.addPass(tvm_ffi::api::createLowerTVMFFIAPIKernelLaunch());
-    pm.addPass(createConvertTVMFFIABIToGPU());
     // Simplify continuations while Result success and payloads are explicit.
     pm.addPass(mlir::createCanonicalizerPass());
     pm.addPass(tvm_ffi::monad::createLowerTVMFFIMonad());
@@ -70,12 +68,8 @@ class TridentLoweringPipelinePass final
     pm.addPass(mlir::createCSEPass());
     pm.addPass(mlir::createCanonicalizerPass());
     pm.addPass(mlir::createSCFToControlFlowPass());
-    // Clean up forwarding blocks and join arguments before GPU preparation.
+    // Clean up forwarding blocks and join arguments before LLVM lowering.
     pm.addPass(mlir::createCanonicalizerPass());
-    // GPU conversion simplifies regions before applying LLVM patterns. Run it
-    // before packed calls and reference checks expand into large LLVM CFGs.
-    pm.addPass(
-        mlir::createGpuToLLVMConversionPass()); // NOLINT(misc-include-cleaner)
     pm.addPass(createConvertTVMFFIABIToLLVM());
     pm.addPass(createConvertDLPackToLLVM());
     pm.addPass(mlir::createUBToLLVMConversionPass());

@@ -32,21 +32,6 @@ def ConvertTVMFFIABIToFunc
                            "trident::tvm_ffi::abi::TVMFFIABIDialect"];
 }
 
-def ConvertTVMFFIABIToGPU
-    : Pass<"convert-tvm-ffi-abi-to-gpu", "mlir::ModuleOp"> {
-  let summary = "Lower TVM FFI kernel launches to GPU dialect ";
-  // clang-format off
-  let description = [{Lower TVM FFI kernel launches to GPU dialect.}];
-  // clang-format on
-  let dependentDialects = ["mlir::LLVM::LLVMDialect",
-                           "mlir::arith::ArithDialect",
-                           "mlir::cf::ControlFlowDialect",
-                           "mlir::func::FuncDialect", "mlir::gpu::GPUDialect",
-                           "mlir::scf::SCFDialect",
-                           "trident::dlpack::DLPackDialect",
-                           "trident::tvm_ffi::abi::TVMFFIABIDialect"];
-}
-
 def ConvertTVMFFIABIToLLVM
     : Pass<"convert-tvm-ffi-abi-to-llvm", "mlir::ModuleOp"> {
   let summary = "Lower TVMFFI dialect operations to LLVM dialect";

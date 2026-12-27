@@ -405,6 +405,80 @@ class FunctionMapUnitTest(unittest.TestCase):
         self.assertEqual([f.operand_index for f in route.fields], [0, 1])
         self.assertEqual(route.fields[1].bucket, "none")
 
+    def test_bare_jit_route_spec_without_tuner(self):
+        param = SimpleNamespace(
+            do_not_specialize=False,
+            do_not_specialize_on_alignment=False,
+            annotation_type="",
+        )
+        tensor = torch.empty(16)
+        site = SimpleNamespace(
+            fixed_indices=frozenset({2}),
+            source_tuner=None,
+            names=("x", "stride", "BLOCK"),
+            jit_fn=SimpleNamespace(
+                params=[
+                    SimpleNamespace(**vars(param)),
+                    SimpleNamespace(**vars(param)),
+                    SimpleNamespace(**vars(param), is_constexpr=True),
+                ]
+            ),
+        )
+        spec = replace(
+            make_spec(),
+            specializations=(
+                ("variable", (("kind", "!llvm.ptr"),)),
+                ("constant", 1),
+                ("constant", 16),
+            ),
+        )
+        dynamic = [
+            SimpleNamespace(type="!tvm_ffi_abi.tensor"),
+            SimpleNamespace(type="!tvm_ffi_abi.int"),
+            SimpleNamespace(type="!tvm_ffi_abi.int"),
+        ]
+        planned = build_function_route_spec(
+            site, spec, dynamic, (tensor, 1, 16), "bare"
+        )
+        self.assertIsNotNone(planned)
+        route, key = planned
+        self.assertEqual(
+            route.fields,
+            (
+                IntegerClassification(
+                    1,
+                    "none",
+                    -(1 << 63),
+                    (1 << 63) - 1,
+                    specialize_one=True,
+                    divisibility=16,
+                    abi_class=True,
+                ),
+                TensorClassification(0, include_dtype=True, divisibility=16),
+            ),
+        )
+        self.assertIsNotNone(key)
+        self.assertNotEqual(key, compute_route_key(route, (tensor, 15, 16)))
+        # All fixed operands fall back to SingletonClassification(0).
+        fixed_site = SimpleNamespace(
+            fixed_indices=frozenset({0}),
+            source_tuner=None,
+            names=("BLOCK",),
+            jit_fn=SimpleNamespace(
+                params=[SimpleNamespace(**vars(param), is_constexpr=True)]
+            ),
+        )
+        fixed_spec = replace(make_spec(), specializations=(("constant", 16),))
+        fixed_planned = build_function_route_spec(
+            fixed_site,
+            fixed_spec,
+            [SimpleNamespace(type="!tvm_ffi_abi.int")],
+            (16,),
+            "bare_singleton",
+        )
+        self.assertIsNotNone(fixed_planned)
+        self.assertEqual(fixed_planned[0].fields, (SingletonClassification(0),))
+
     def test_non_tuner_alignment_opt_out(self):
         site, spec, (route, key) = self.build_route(
             [align],
@@ -894,40 +968,6 @@ class FunctionMapUnitTest(unittest.TestCase):
         torch.testing.assert_close(gm(x), x)
         torch.testing.assert_close(gm(x), x)
         self.assertEqual(gm._host_jit_count, 1)
-
-    def test_host_merge_deduplicates_shared_gpu_binary(self):
-        gm = TridentGraphModule(lambda x: x)
-        with gm.ctx:
-            modules = [
-                ir.Module.parse(
-                    'module { gpu.binary @shared [#gpu.object<#nvvm.target, "">] }'
-                )
-                for _ in range(2)
-            ]
-        with (
-            patch.object(gm, "_build_dispatcher") as build,
-            patch("trident.backend.passmanager.PassManager"),
-            patch("trident.backend.ExecutionEngine"),
-            patch(
-                "trident.backend.runtime.Function",
-                SimpleNamespace(__from_mlir_packed_safe_call__=Mock()),
-            ),
-        ):
-            gm.stub_compile(modules)
-
-        combined = build.call_args.args[0]
-        self.assertEqual(
-            [op.sym_name.value for op in combined.body.operations], ["shared"]
-        )
-
-        with gm.ctx:
-            conflicting = ir.Module.parse(
-                'module { gpu.binary @shared [#gpu.object<#nvvm.target, "other">] }'
-            )
-        with self.assertRaisesRegex(
-            ValueError, r"conflicting gpu\.binary definitions for @shared"
-        ):
-            gm.stub_compile([modules[0], conflicting])
 
     @contextmanager
     def compiled_host(self, device=-1):

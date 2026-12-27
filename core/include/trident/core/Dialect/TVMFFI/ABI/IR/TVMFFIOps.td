@@ -272,42 +272,6 @@ def TVMFFIABI_IsaOp : TVMFFIABI_Op<"isa", [Pure]> {
   let hasVerifier = 1;
 }
 
-// Define the operand constraint before the launch operation that uses it.
-
-def TVMFFIABI_NativeKernelLaunchOp
-    : TVMFFIABI_Op<
-          "native_kernel_launch",
-          [AttrSizedOperandSegments,
-           AllTypesMatch<["gridSizeX", "gridSizeY", "gridSizeZ", "blockSizeX",
-                          "blockSizeY", "blockSizeZ"]>]> {
-  let summary = "Launch a compiled kernel with native ABI operands";
-  let hasVerifier = 1;
-  // clang-format off
-  let description = [{
-    Unconditionally launch with native ABI operands. Specialization guards and
-    Result construction are supplied by lower-kernel-launch using Monad ops.
-  }];
-  // clang-format on
-
-  let arguments = (ins SymbolRefAttr:$kernel, I64:$gridSizeX, I64:$gridSizeY,
-      I64:$gridSizeZ, I64:$blockSizeX, I64:$blockSizeY, I64:$blockSizeZ,
-      Optional<I64>:$clusterSizeX, Optional<I64>:$clusterSizeY,
-      Optional<I64>:$clusterSizeZ, Optional<I32>:$dynamicSharedMemorySize,
-      Variadic<AnyType>:$kernelOperands);
-  // clang-format off
-  let assemblyFormat = [{
-    $kernel
-    (`clusters` `in` `(` $clusterSizeX^ `,` $clusterSizeY `,` $clusterSizeZ `)`)?
-    `blocks` `in` `(` $gridSizeX `,` $gridSizeY `,` $gridSizeZ `)`
-    `:` type($gridSizeX)
-    `threads` `in` `(` $blockSizeX `,` $blockSizeY `,` $blockSizeZ `)`
-    (`dynamic_shared_memory_size` $dynamicSharedMemorySize^)?
-    `args` `(` $kernelOperands `:` type($kernelOperands) `)`
-    prop-dict attr-dict
-}];
-  // clang-format on
-}
-
 def TVMFFIABI_ObjectDecRefOp : TVMFFIABI_Op<"object.dec_ref"> {
   let summary = "Decrement a TVM FFI object reference";
   let arguments = (ins AnyTVMFFIABIObjectOrAnyType:$object);

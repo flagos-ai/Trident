@@ -318,17 +318,12 @@ public:
                        rewriter, loc, kind, source);
     };
     mlir::Value allChecks;
-    if constexpr (std::is_same_v<LaunchOp, KernelLaunchOp>)
-      allChecks = mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 1);
     for (auto [specialization, source] :
          llvm::zip(specializations
                        .getAsRange<tvm_ffi::api::SpecializationAttrInterface>(),
                    op.getKernelOperands())) {
       mlir::Value check;
-      if constexpr (std::is_same_v<LaunchOp, KernelLaunchOp>) {
-        check = specialization.buildCheck(rewriter, loc, source);
-      } else if constexpr (std::is_same_v<LaunchOp,
-                                          DynamicIndexedKernelLaunchOp>) {
+      if constexpr (std::is_same_v<LaunchOp, DynamicIndexedKernelLaunchOp>) {
         // Route classification and installation validate the selected slots.
         // Unselected candidates can have incompatible ranges.
         continue;
@@ -419,60 +414,50 @@ public:
       }
       operands.push_back(operand);
     }
-    if constexpr (std::is_same_v<LaunchOp, KernelLaunchOp>) {
-      tvm_ffi::abi::NativeKernelLaunchOp::create(
-          rewriter, loc, op.getKernelAttr(), adaptor.getGridSizeX(),
-          adaptor.getGridSizeY(), adaptor.getGridSizeZ(),
-          adaptor.getBlockSizeX(), adaptor.getBlockSizeY(),
-          adaptor.getBlockSizeZ(), adaptor.getClusterSizeX(),
-          adaptor.getClusterSizeY(), adaptor.getClusterSizeZ(),
-          adaptor.getDynamicSharedMemorySize(), operands);
+    auto shared =
+        mlir::arith::TruncIOp::create(rewriter, loc, rewriter.getI32Type(),
+                                      adaptor.getDynamicSharedMemorySize());
+    mlir::Value status;
+    if constexpr (std::is_same_v<LaunchOp, DynamicIndexedKernelLaunchOp>) {
+      status =
+          abi::DynamicIndexedNativeKernelLaunchOp::create(
+              rewriter, loc, rewriter.getI32Type(), adaptor.getLease(),
+              adaptor.getFunction(), adaptor.getGridSizeX(),
+              adaptor.getGridSizeY(), adaptor.getGridSizeZ(),
+              adaptor.getBlockSizeX(), adaptor.getBlockSizeY(),
+              adaptor.getBlockSizeZ(), adaptor.getClusterSizeX(),
+              adaptor.getClusterSizeY(), adaptor.getClusterSizeZ(), shared,
+              adaptor.getLaunchKind(), adaptor.getExpectedDevice(), operands)
+              .getStatus();
     } else {
-      auto shared =
-          mlir::arith::TruncIOp::create(rewriter, loc, rewriter.getI32Type(),
-                                        adaptor.getDynamicSharedMemorySize());
-      mlir::Value status;
-      if constexpr (std::is_same_v<LaunchOp, DynamicIndexedKernelLaunchOp>) {
-        status =
-            abi::DynamicIndexedNativeKernelLaunchOp::create(
-                rewriter, loc, rewriter.getI32Type(), adaptor.getLease(),
-                adaptor.getFunction(), adaptor.getGridSizeX(),
-                adaptor.getGridSizeY(), adaptor.getGridSizeZ(),
-                adaptor.getBlockSizeX(), adaptor.getBlockSizeY(),
-                adaptor.getBlockSizeZ(), adaptor.getClusterSizeX(),
-                adaptor.getClusterSizeY(), adaptor.getClusterSizeZ(), shared,
-                adaptor.getLaunchKind(), adaptor.getExpectedDevice(), operands)
-                .getStatus();
-      } else {
-        status =
-            abi::DynamicNativeKernelLaunchOp::create(
-                rewriter, loc, rewriter.getI32Type(), adaptor.getFunction(),
-                adaptor.getGridSizeX(), adaptor.getGridSizeY(),
-                adaptor.getGridSizeZ(), adaptor.getBlockSizeX(),
-                adaptor.getBlockSizeY(), adaptor.getBlockSizeZ(),
-                adaptor.getClusterSizeX(), adaptor.getClusterSizeY(),
-                adaptor.getClusterSizeZ(), shared, adaptor.getLaunchKind(),
-                adaptor.getExpectedDevice(), operands)
-                .getStatus();
-      }
-      for (auto name :
-           {"trident.supports_cluster", "trident.supports_set_default_device"})
-        if (auto attr = op->getAttr(name))
-          status.getDefiningOp()->setAttr(name, attr);
-      auto zero = mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 32);
-      auto ok = mlir::arith::CmpIOp::create(
-          rewriter, loc, mlir::arith::CmpIPredicate::eq, status, zero);
-      auto checked = mlir::scf::IfOp::create(rewriter, loc,
-                                             op->getResultTypes(), ok, true);
-      if (branch)
-        mlir::scf::YieldOp::create(rewriter, loc, checked.getResults());
-      else
-        branch = checked;
-      rewriter.setInsertionPointToStart(checked.elseBlock());
-      auto fail = monad::FailOp::create(rewriter, loc, op->getResultTypes());
-      mlir::scf::YieldOp::create(rewriter, loc, fail.getResults());
-      rewriter.setInsertionPointToStart(checked.thenBlock());
+      status =
+          abi::DynamicNativeKernelLaunchOp::create(
+              rewriter, loc, rewriter.getI32Type(), adaptor.getFunction(),
+              adaptor.getGridSizeX(), adaptor.getGridSizeY(),
+              adaptor.getGridSizeZ(), adaptor.getBlockSizeX(),
+              adaptor.getBlockSizeY(), adaptor.getBlockSizeZ(),
+              adaptor.getClusterSizeX(), adaptor.getClusterSizeY(),
+              adaptor.getClusterSizeZ(), shared, adaptor.getLaunchKind(),
+              adaptor.getExpectedDevice(), operands)
+              .getStatus();
     }
+    for (auto name :
+         {"trident.supports_cluster", "trident.supports_set_default_device"})
+      if (auto attr = op->getAttr(name))
+        status.getDefiningOp()->setAttr(name, attr);
+    auto zero = mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 32);
+    auto ok = mlir::arith::CmpIOp::create(
+        rewriter, loc, mlir::arith::CmpIPredicate::eq, status, zero);
+    auto checked = mlir::scf::IfOp::create(rewriter, loc, op->getResultTypes(),
+                                           ok, true);
+    if (branch)
+      mlir::scf::YieldOp::create(rewriter, loc, checked.getResults());
+    else
+      branch = checked;
+    rewriter.setInsertionPointToStart(checked.elseBlock());
+    auto fail = monad::FailOp::create(rewriter, loc, op->getResultTypes());
+    mlir::scf::YieldOp::create(rewriter, loc, fail.getResults());
+    rewriter.setInsertionPointToStart(checked.thenBlock());
     mlir::Value const none =
         tvm_ffi::abi::ConstantNoneOp::create(rewriter, loc);
     tvm_ffi::monad::PureOp result = tvm_ffi::monad::PureOp::create(
@@ -536,9 +521,8 @@ public:
       return {};
     });
 
-    target.addIllegalOp<KernelLaunchOp, DynamicKernelLaunchOp,
-                        DynamicIndexedKernelLaunchOp, TritonDispatchOp,
-                        DispatchYieldOp>();
+    target.addIllegalOp<DynamicKernelLaunchOp, DynamicIndexedKernelLaunchOp,
+                        TritonDispatchOp, DispatchYieldOp>();
     target.addLegalDialect<
         dlpack::DLPackDialect, mlir::BuiltinDialect, mlir::LLVM::LLVMDialect,
         mlir::arith::ArithDialect, mlir::cf::ControlFlowDialect,
@@ -560,7 +544,6 @@ public:
 void populateLowerTVMFFIAPIKernelLaunchConversionPatterns(
     mlir::RewritePatternSet &patterns, mlir::TypeConverter &typeConverter) {
   patterns.add<LowerTVMFFIAPITritonDispatchOp,
-               LowerTVMFFIAPIKernelLaunchOp<KernelLaunchOp>,
                LowerTVMFFIAPIKernelLaunchOp<DynamicKernelLaunchOp>,
                LowerTVMFFIAPIKernelLaunchOp<DynamicIndexedKernelLaunchOp>>(
       typeConverter, patterns.getContext());

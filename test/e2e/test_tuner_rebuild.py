@@ -183,10 +183,21 @@ def test_bare_special_kwargs():
     for m in (49, 50):
         x = torch.arange(m, device="cuda", dtype=torch.float32)
         torch.testing.assert_close(wrapper(x), x)
-    with pytest.raises(RuntimeError, match="GuardMatch"):
-        wrapper.executor(torch.empty(50, device="cuda")[1:])
-    assert not wrapper._dispatch_sites
-    assert "tvm_ffi_api.kernel_launch" in str(wrapper._sub_modules[0])
+    assert len(wrapper._dispatch_sites) == 1
+    site = wrapper._dispatch_sites[0]
+    assert site.source_tuner is None
+    assert site.seed_spec is not None
+    assert site.seed_spec.block == (4 * site.seed_spec.warp_size, 1, 1)
+    assert site.fallback_call_count == 0
+    unaligned = torch.arange(50, device="cuda", dtype=torch.float32)[1:]
+    for _ in range(2):
+        torch.testing.assert_close(wrapper(unaligned), unaligned)
+    assert site.fallback_call_count == 1
+    assert wrapper._host_jit_count == 1
+    assert wrapper._host_capture_count == 1
+    assert len(site.active_function_version.routes) == 2
+    assert "tvm_ffi_api.triton_dispatch" in str(wrapper._sub_modules[0])
+    assert "tvm_ffi_api.kernel_launch" not in str(wrapper._sub_modules[0])
 
 
 def test_persistent_same_bucket(tmp_path):

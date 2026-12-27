@@ -11,7 +11,6 @@ add_mlir_library(
   MLIRSCFDialect
   MLIRToLLVMIRTranslationRegistration
   TVMFFIABIDialect
-  TVMFFIABIToGPU
   TVMFFIABIToLLVM
   TVMFFIABITransforms
   TVMFFIAPIDialect
