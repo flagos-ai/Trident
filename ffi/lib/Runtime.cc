@@ -79,7 +79,7 @@ namespace trident::runtime {
 namespace {
 std::atomic<int64_t> modulesLoaded{0}, modulesUnloaded{0};
 
-// Resolve once on the first real load. Keep the driver resident through
+// Resolve once on the first CUDA entry. Keep the driver resident through
 // shutdown because FFI objects may outlive other static destructors.
 struct Driver {
   void *library;
@@ -100,9 +100,6 @@ struct Driver {
   CUDA_ENTRY(cuCtxPushCurrent, "cuCtxPushCurrent_v2");
   CUDA_ENTRY(cuCtxPopCurrent, "cuCtxPopCurrent_v2");
   CUDA_ENTRY(cuCtxSynchronize, "cuCtxSynchronize");
-  CUDA_ENTRY(cuModuleLoadData, "cuModuleLoadData");
-  CUDA_ENTRY(cuModuleGetFunction, "cuModuleGetFunction");
-  CUDA_ENTRY(cuModuleUnload, "cuModuleUnload");
   CUDA_ENTRY(cuFuncSetAttribute, "cuFuncSetAttribute");
 #undef CUDA_ENTRY
 };
@@ -129,6 +126,41 @@ struct CurrentContext {
     driver().cuCtxPopCurrentFn(&unused);
   }
 };
+using UnloadFn = void (*)(void *);
+constexpr int32_t kCuda = 1, kSupportsCluster = 2;
+
+CUcontext retainCudaContext(int32_t device) {
+  auto &cuda = driver();
+  checkCuda(cuda.cuInitFn(0), "cuInit");
+  CUcontext context;
+  checkCuda(cuda.cuDevicePrimaryCtxRetainFn(&context, device),
+            "cuDevicePrimaryCtxRetain");
+  return context;
+}
+
+void unloadCudaModule(int32_t device, CUcontext context, UnloadFn unload,
+                      void *module) noexcept {
+  auto &cuda = driver();
+  if (cuda.cuCtxPushCurrentFn(context) == CUDA_SUCCESS) {
+    // A lease protects submission only. Complete asynchronous work before
+    // destroying the module, never synchronize a normal route hit.
+    if (cuda.cuCtxSynchronizeFn() != CUDA_ERROR_DEINITIALIZED) {
+      unload(module);
+      ++modulesUnloaded;
+    }
+    CUcontext unused;
+    cuda.cuCtxPopCurrentFn(&unused);
+  }
+  cuda.cuDevicePrimaryCtxReleaseFn(device);
+}
+
+void enableCudaCluster(CUcontext context, void *function) {
+  CurrentContext scope(context);
+  checkCuda(driver().cuFuncSetAttributeFn(
+                static_cast<CUfunction>(function),
+                CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1),
+            "cuFuncSetAttribute");
+}
 } // namespace
 
 class KernelEntryObj : public tvm::ffi::Object {
@@ -141,25 +173,22 @@ public:
   void *module = nullptr;
   void *function = nullptr;
   int32_t device, arch;
-  bool owns_module = false;
+  bool supports_cluster = true;
   CUcontext context = nullptr;
+  UnloadFn unload_fn = nullptr;
+  void *library = nullptr;
 
   KernelEntryObj(int32_t device, int32_t arch) : device(device), arch(arch) {}
 
   ~KernelEntryObj() noexcept {
-    if (!context)
-      return;
-    auto &cuda = driver();
-    if (owns_module && cuda.cuCtxPushCurrentFn(context) == CUDA_SUCCESS) {
-      // The lease protects submission only. Wait for asynchronous work on
-      // final destruction, never on a normal route hit.
-      if (cuda.cuCtxSynchronizeFn() != CUDA_ERROR_DEINITIALIZED &&
-          cuda.cuModuleUnloadFn(static_cast<CUmodule>(module)) == CUDA_SUCCESS)
-        ++modulesUnloaded;
-      CUcontext unused;
-      cuda.cuCtxPopCurrentFn(&unused);
+    if (context)
+      unloadCudaModule(device, context, unload_fn, module);
+    else if (unload_fn) {
+      unload_fn(module);
+      ++modulesUnloaded;
     }
-    cuda.cuDevicePrimaryCtxReleaseFn(device);
+    if (library)
+      dlclose(library);
   }
 };
 
@@ -171,32 +200,6 @@ public:
   explicit KernelEntry(tvm::ffi::ObjectPtr<KernelEntryObj> entry)
       : ObjectRef(std::move(entry)) {}
 };
-
-static KernelEntry loadKernel(const tvm::ffi::Bytes &cubin,
-                              const tvm::ffi::String &name, int32_t device,
-                              int32_t arch) {
-  if (cubin.size() == 0 || name.empty() ||
-      std::memchr(name.data(), 0, name.size()))
-    throw std::invalid_argument("invalid cubin or kernel name");
-  auto entry = tvm::ffi::make_object<KernelEntryObj>(device, arch);
-  auto &cuda = driver();
-  checkCuda(cuda.cuInitFn(0), "cuInit");
-  CUcontext context;
-  checkCuda(cuda.cuDevicePrimaryCtxRetainFn(&context, device),
-            "cuDevicePrimaryCtxRetain");
-  entry->context = context;
-  CurrentContext scope(context);
-  CUmodule module;
-  checkCuda(cuda.cuModuleLoadDataFn(&module, cubin.data()), "cuModuleLoadData");
-  entry->module = module;
-  entry->owns_module = true;
-  ++modulesLoaded;
-  CUfunction function;
-  checkCuda(cuda.cuModuleGetFunctionFn(&function, module, name.c_str()),
-            "cuModuleGetFunction");
-  entry->function = function;
-  return KernelEntry(std::move(entry));
-}
 
 class LaunchRecordObj : public tvm::ffi::Object {
 public:
@@ -272,13 +275,10 @@ static void makeLaunchRecord(tvm::ffi::PackedArgs args, tvm::ffi::Any *out) {
   }
   if (clustered && !r->kind)
     throw std::invalid_argument("non-unit cluster requires cluster launch");
-  if (clustered && kernel->owns_module) {
-    CurrentContext scope(kernel->context);
-    checkCuda(driver().cuFuncSetAttributeFn(
-                  static_cast<CUfunction>(kernel->function),
-                  CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1),
-              "cuFuncSetAttribute");
-  }
+  if (r->kind && !kernel->supports_cluster)
+    throw std::invalid_argument("backend does not support cluster launch");
+  if (clustered && kernel->context)
+    enableCudaCluster(kernel->context, kernel->function);
   *out = LaunchRecord(std::move(r));
 }
 
@@ -362,6 +362,77 @@ int32_t routeError(const char *kind, const char *message) noexcept {
   return -1;
 }
 } // namespace
+
+// Borrow storage from the packed arguments themselves. Casting to temporary
+// String / Bytes objects would leave dangling pointers for inline values.
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_kernel_args(const TVMFFIAny *binary, const TVMFFIAny *name, void **data,
+                    size_t *size, const char **cstr) noexcept {
+  auto contents = [](const TVMFFIAny *arg, int small,
+                     int heap) -> TVMFFIByteArray {
+    if (arg && arg->type_index == small &&
+        arg->small_str_len < sizeof(arg->v_bytes))
+      return TVMFFISmallBytesGetContentByteArray(arg);
+    if (arg && arg->type_index == heap && arg->v_obj)
+      return *TVMFFIBytesGetByteArrayPtr(arg->v_obj);
+    return {};
+  };
+  auto bytes = contents(binary, kTVMFFISmallBytes, kTVMFFIBytes);
+  auto symbol = contents(name, kTVMFFISmallStr, kTVMFFIStr);
+  if (!data || !size || !cstr || !bytes.data || !bytes.size || !symbol.data ||
+      !symbol.size || std::memchr(symbol.data, 0, symbol.size) ||
+      symbol.data[symbol.size] != 0)
+    return routeError("ValueError", "invalid kernel binary or kernel name");
+  *data = const_cast<char *>(bytes.data);
+  *size = bytes.size;
+  *cstr = symbol.data;
+  return 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_kernel_error(int32_t stage) noexcept {
+  using namespace trident::runtime;
+  if (stage == 1)
+    return routeError("RuntimeError", "mgpuModuleLoad failed");
+  // The loader already released the module after failed symbol resolution.
+  ++modulesLoaded;
+  ++modulesUnloaded;
+  return routeError("RuntimeError", "mgpuModuleGetFunction failed");
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_kernel_entry_create(void *module, void *function, int32_t device,
+                            int32_t arch, int32_t flags, void (*unload)(void *),
+                            TVMFFIAny *out) noexcept {
+  using namespace trident::runtime;
+  ++modulesLoaded;
+  try {
+    if (!module || !function || !unload || !out)
+      throw std::invalid_argument("invalid kernel handles");
+    auto entry = tvm::ffi::make_object<KernelEntryObj>(device, arch);
+    // Replayed records may outlive the Engine that resolved this address.
+    Dl_info info{};
+    if (!dladdr(reinterpret_cast<void *>(unload), &info) || !info.dli_fname ||
+        !(entry->library = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD)))
+      throw std::runtime_error("cannot pin mgpuModuleUnload library");
+    if (flags & kCuda)
+      entry->context = retainCudaContext(device);
+    entry->supports_cluster = flags & kSupportsCluster;
+    entry->module = module;
+    entry->function = function;
+    entry->unload_fn = unload;
+    *out = tvm::ffi::detail::AnyUnsafe::MoveAnyToTVMFFIAny(
+        KernelEntry(std::move(entry)));
+    return 0;
+  } catch (const std::exception &error) {
+    // On failure ownership remains with the loader, which immediately unloads.
+    ++modulesUnloaded;
+    return routeError("RuntimeError", error.what());
+  } catch (...) {
+    ++modulesUnloaded;
+    return routeError("RuntimeError", "kernel entry creation failed");
+  }
+}
 
 extern "C" __attribute__((visibility("default"))) void *
 trident_route_create() noexcept {
@@ -501,7 +572,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::ObjectDef<KernelEntryObj>();
   refl::ObjectDef<LaunchRecordObj>();
   refl::GlobalDef()
-      .def("trident.runtime.load_kernel_entry", loadKernel)
       .def("trident.runtime.make_fake_kernel_entry",
            [](int64_t handle, int32_t device, int32_t arch) {
              if (!handle)

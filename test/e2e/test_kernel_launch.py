@@ -4,6 +4,7 @@
 """Mutation-only Triton launches return a None payload."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 import trident
@@ -163,6 +164,15 @@ class KernelLaunchTest(unittest.TestCase):
         assert_no_cuda_leak(self, check, device)
 
     def test_string_specialization(self) -> None:
+        import trident.backend as backend
+
+        hosts = []
+        original = backend.ExecutionEngine
+
+        def capture(module, **kwargs):
+            hosts.append(str(module))
+            return original(module, **kwargs)
+
         @trident.jit
         def shift(value: torch.Tensor, mode: str) -> None:
             shift_kernel[(1, 1, 1)](value, BLOCK=64, MODE=mode)
@@ -177,4 +187,13 @@ class KernelLaunchTest(unittest.TestCase):
             self.assertEqual(len(shift._sub_modules), 2)
 
         device = torch.device("cuda", torch.cuda.current_device())
-        assert_no_cuda_leak(self, check, device)
+        with patch.object(backend, "ExecutionEngine", side_effect=capture):
+            assert_no_cuda_leak(self, check, device)
+        self.assertEqual(shift._dispatch_sites, [])
+        self.assertEqual(shift._kernel_load_count, 0)
+        self.assertEqual(len(hosts), 2)
+        for host in hosts:
+            self.assertNotIn("trident_route_lookup", host)
+            self.assertNotIn("__trident_load_kernel", host)
+        for module in shift._sub_modules:
+            self.assertEqual(str(module).count("gpu.binary @"), 1)

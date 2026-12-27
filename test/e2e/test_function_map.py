@@ -21,6 +21,7 @@ import trident
 import triton
 import triton.language as tl
 import tvm_ffi as runtime
+from trident.backend import install_observation
 from trident.triton_dispatch import (
     IntegerClassification,
     TensorClassification,
@@ -76,6 +77,30 @@ def config_wrapper(x):
 three_copy = ThreeBodyTuner(copy_kernel.fn)
 three_increment = ThreeBodyTuner(increment_dynamic)
 dynamic_increment = StableTuner(increment_dynamic, align32, block=16)
+
+
+@triton.jit
+def reduction_kernel(X, Y, N, BLOCK: tl.constexpr):
+    indices = tl.arange(0, BLOCK)
+    tl.store(Y, tl.sum(tl.load(X + indices, indices < N, 0), axis=0))
+
+
+reduction = StableTuner(reduction_kernel, align32, block=1024)
+cluster_increment = StableTuner(increment_dynamic, align32)
+cluster_increment.configs = [triton.Config({"BLOCK": 512}, num_ctas=2)]
+
+
+def reduce_wrapper(x):
+    y = torch.empty((1,), device=x.device, dtype=x.dtype)
+    reduction[(1,)](x, y, x.numel())
+    return y
+
+
+def cluster_wrapper(x):
+    cluster_increment[lambda meta: (triton.cdiv(meta["N"], meta["BLOCK"]),)](
+        x, x.numel()
+    )
+    return x
 
 
 def size_holder(value):
@@ -350,6 +375,9 @@ class FunctionMapLaunchTest(unittest.TestCase):
             "trident_route_release_v3",
             "trident_route_install_v3",
             "mgpuLaunchKernel",
+            "mgpuModuleLoad",
+            "mgpuModuleGetFunction",
+            "mgpuModuleUnload",
         ):
             self.assertIn(f"@{symbol}", host)
         # Private main_i is called only from the successful SCM leaf. The
@@ -367,6 +395,7 @@ class FunctionMapLaunchTest(unittest.TestCase):
             self.assertNotIn(forbidden, host)
         version = site.active_function_version
         for symbol in (
+            "__trident_load_kernel",
             site.function_route_spec.install_symbol,
             site.function_route_spec.clear_symbol,
         ):
@@ -375,6 +404,48 @@ class FunctionMapLaunchTest(unittest.TestCase):
         for key, record in version.routes.items():
             self.assertIsNone(version.installer(*key, record.payload))
         self.check_copy(compiled, 1266)
+
+    def test_loader_errors_leave_routes_intact(self):
+        compiled = trident.jit(three_body_wrapper)
+        self.check_copy(compiled, 1266)
+        site = self.routed_site(compiled)
+        version = site.active_function_version
+        resources = dict(version.resources)
+        routes = dict(version.routes)
+        stats = runtime.get_global_func("trident.runtime.kernel_resource_stats")
+        for change, message, loaded in (
+            (dict(cubin=b"invalid CUDA image\0"), "mgpuModuleLoad", 0),
+            (dict(kernel_name="missing_kernel"), "mgpuModuleGetFunction", 1),
+        ):
+            before = stats()
+            with self.assertRaisesRegex(RuntimeError, message):
+                install_observation(version, (-1,), replace(site.seed_spec, **change))
+            after = stats()
+            for key in ("modules_loaded", "modules_unloaded"):
+                self.assertEqual(after[key] - before[key], loaded)
+            self.assertEqual(version.resources, resources)
+            self.assertEqual(version.routes, routes)
+        self.check_copy(compiled, 1266)
+
+    def test_dynamic_shared_memory(self):
+        compiled = trident.jit(reduce_wrapper)
+        x = torch.arange(1000, device="cuda", dtype=torch.float32)
+        for _ in range(2):
+            torch.testing.assert_close(compiled(x), x.sum().reshape(1))
+        site = self.routed_site(compiled)
+        self.assertGreater(site.seed_spec.shared, 0)
+        self.assertEqual(site.fallback_call_count, 0)
+
+    def test_cluster_launch(self):
+        if torch.cuda.get_device_capability()[0] < 9:
+            self.skipTest("Triton cluster launches require SM90+")
+        compiled = trident.jit(cluster_wrapper)
+        x = torch.zeros(1024, device="cuda")
+        for count in (1, 2):
+            torch.testing.assert_close(compiled(x), torch.full_like(x, count))
+        site = self.routed_site(compiled)
+        self.assertEqual(site.seed_spec.num_ctas, 2)
+        self.assertEqual(site.fallback_call_count, 0)
 
     def test_kernel_resources_unload_after_graph_collection(self):
         stats = runtime.get_global_func("trident.runtime.kernel_resource_stats")
@@ -804,8 +875,11 @@ class FunctionMapLaunchTest(unittest.TestCase):
         self.assertEqual(len(compiled._sub_modules), 2)
         self.assertEqual(site.active_function_version.routes, routes)
         before = site.fallback_call_count
+        loads = compiled._kernel_load_count
         compiled.executor = compiled.stub_compile()
+        self.assertEqual(compiled._kernel_load_count, loads)
         new = site.active_function_version
+        self.assertIsNot(new.loader, old.loader)
         self.assertIsNot(new, old)
         self.assertIsNot(new.engine, old.engine)
         self.assertIsNot(new.installer, old.installer)

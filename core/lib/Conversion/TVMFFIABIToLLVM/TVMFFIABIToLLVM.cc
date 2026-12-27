@@ -225,6 +225,124 @@ public:
   }
 };
 
+static bool capability(mlir::Operation *op, llvm::StringRef name) {
+  auto attr = op->getAttrOfType<mlir::BoolAttr>(name);
+  if (!attr)
+    attr = op->getParentOfType<mlir::ModuleOp>()->getAttrOfType<mlir::BoolAttr>(
+        name);
+  return !attr || attr.getValue();
+}
+
+static mlir::LogicalResult
+setDefaultDevice(mlir::Operation *op, mlir::OpBuilder &b, mlir::Value device) {
+  if (!capability(op, "trident.supports_set_default_device"))
+    return mlir::success();
+  auto set = utils::getOrCreateCAPI<void (*)(int32_t)>(
+      op->getParentOfType<mlir::ModuleOp>(), "mgpuSetDefaultDevice");
+  if (failed(set))
+    return mlir::failure();
+  mlir::LLVM::CallOp::create(b, op->getLoc(), *set, mlir::ValueRange{device});
+  return mlir::success();
+}
+
+class ConvertLoadKernelEntryOp final
+    : public mlir::OpConversionPattern<tvm_ffi::abi::LoadKernelEntryOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult
+  matchAndRewrite(tvm_ffi::abi::LoadKernelEntryOp op, OpAdaptor a,
+                  mlir::ConversionPatternRewriter &b) const override {
+    using namespace mlir;
+    auto module = op->getParentOfType<ModuleOp>();
+    auto extract = utils::getOrCreateCAPI<int32_t (*)(void *, void *, void **,
+                                                      size_t *, const char **)>(
+        module, "trident_kernel_args");
+    auto load = utils::getOrCreateCAPI<void *(*)(void *, size_t)>(
+        module, "mgpuModuleLoad");
+    auto lookup = utils::getOrCreateCAPI<void *(*)(void *, const char *)>(
+        module, "mgpuModuleGetFunction");
+    auto unload =
+        utils::getOrCreateCAPI<void (*)(void *)>(module, "mgpuModuleUnload");
+    auto error = utils::getOrCreateCAPI<int32_t (*)(int32_t)>(
+        module, "trident_kernel_error");
+    auto create = utils::getOrCreateCAPI<int32_t (*)(
+        void *, void *, int32_t, int32_t, int32_t, void (*)(void *), void *)>(
+        module, "trident_kernel_entry_create");
+    if (failed(extract) || failed(load) || failed(lookup) || failed(unload) ||
+        failed(error) || failed(create))
+      return failure();
+
+    auto loc = op.getLoc();
+    auto ptr = LLVM::LLVMPointerType::get(b.getContext());
+    auto i32 = b.getI32Type(), i64 = b.getI64Type();
+    auto any = tvm_ffi::TVMFFICABIType::getLLVMType(b.getContext());
+    auto constant = [&](int n) -> Value {
+      return LLVM::ConstantOp::create(b, loc, i32, n);
+    };
+    Value zero = constant(0), one = constant(1);
+    auto slot = [&](Type type) -> Value {
+      return LLVM::AllocaOp::create(b, loc, ptr, type, one);
+    };
+    // Keep both Any values addressable for inline byte/string storage.
+    Value binary = slot(any), name = slot(any), out = slot(any);
+    Value data = slot(ptr), size = slot(i64), cstr = slot(ptr);
+    LLVM::StoreOp::create(b, loc, a.getBinary(), binary);
+    LLVM::StoreOp::create(b, loc, a.getName(), name);
+    LLVM::StoreOp::create(b, loc, LLVM::ZeroOp::create(b, loc, any), out);
+    auto call = [&](LLVM::LLVMFuncOp fn, ValueRange args) -> Value {
+      return LLVM::CallOp::create(b, loc, fn, args).getResult();
+    };
+    auto eq = [&](Value lhs, Value rhs) -> Value {
+      return LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq, lhs, rhs);
+    };
+    Value status = call(*extract, {binary, name, data, size, cstr});
+    Value null = LLVM::ZeroOp::create(b, loc, ptr);
+    Block *entry = b.getInsertionBlock();
+    Block *done = b.splitBlock(entry, op->getIterator());
+    Block *open = b.createBlock(done), *resolve = b.createBlock(done);
+    Block *wrap = b.createBlock(done), *loadFail = b.createBlock(done);
+    Block *lookupFail = b.createBlock(done), *wrapFail = b.createBlock(done);
+    Block *exit = b.createBlock(done);
+    exit->addArgument(i32, loc);
+    b.setInsertionPointToEnd(entry);
+    LLVM::CondBrOp::create(b, loc, eq(status, zero), open, ValueRange{}, exit,
+                           ValueRange{status});
+    b.setInsertionPointToEnd(open);
+    Value device = LLVM::TruncOp::create(b, loc, i32, a.getDevice());
+    if (failed(setDefaultDevice(op, b, device)))
+      return failure();
+    Value handle = call(*load, {LLVM::LoadOp::create(b, loc, ptr, data),
+                                LLVM::LoadOp::create(b, loc, i64, size)});
+    LLVM::CondBrOp::create(b, loc, eq(handle, null), loadFail, resolve);
+    b.setInsertionPointToEnd(loadFail);
+    LLVM::BrOp::create(b, loc, ValueRange{call(*error, {one})}, exit);
+    b.setInsertionPointToEnd(resolve);
+    Value function =
+        call(*lookup, {handle, LLVM::LoadOp::create(b, loc, ptr, cstr)});
+    LLVM::CondBrOp::create(b, loc, eq(function, null), lookupFail, wrap);
+    b.setInsertionPointToEnd(lookupFail);
+    LLVM::CallOp::create(b, loc, *unload, ValueRange{handle});
+    LLVM::BrOp::create(b, loc, ValueRange{call(*error, {constant(2)})}, exit);
+    b.setInsertionPointToEnd(wrap);
+    int flags = (capability(op, "trident.cuda") ? 1 : 0) |
+                (capability(op, "trident.supports_cluster") ? 2 : 0);
+    Value arch = LLVM::TruncOp::create(b, loc, i32, a.getArch());
+    Value callback = LLVM::AddressOfOp::create(b, loc, *unload);
+    Value result = call(*create, {handle, function, device, arch,
+                                  constant(flags), callback, out});
+    LLVM::CondBrOp::create(b, loc, eq(result, zero), exit, ValueRange{zero},
+                           wrapFail, ValueRange{});
+    b.setInsertionPointToEnd(wrapFail);
+    LLVM::CallOp::create(b, loc, *unload, ValueRange{handle});
+    LLVM::BrOp::create(b, loc, ValueRange{result}, exit);
+    b.setInsertionPointToEnd(exit);
+    Value value = LLVM::LoadOp::create(b, loc, any, out);
+    LLVM::BrOp::create(b, loc, done);
+    b.replaceOp(op, ValueRange{exit->getArgument(0), value});
+    return success();
+  }
+};
+
 template <typename Op>
 class ConvertDynamicLaunchOp final : public mlir::OpConversionPattern<Op> {
 public:
@@ -237,18 +355,12 @@ public:
         std::is_same_v<Op, tvm_ffi::abi::DynamicIndexedNativeKernelLaunchOp>;
     auto module = op->template getParentOfType<ModuleOp>();
     auto getDevice = utils::getOrCreateAOTITorchGetCurrentDeviceIndex(module);
-    auto setDevice = utils::getOrCreateCAPI<void (*)(int32_t)>(
-        module, "mgpuSetDefaultDevice");
     auto getStream = utils::getOrCreateTVMFFIEnvGetStream(module);
     auto launch = utils::getOrCreateCAPI<void (*)(
         void *, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t,
         int32_t, void *, void **, void **, size_t)>(module, "mgpuLaunchKernel");
-    auto launchCluster = utils::getOrCreateCAPI<void (*)(
-        void *, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t,
-        intptr_t, intptr_t, intptr_t, int32_t, void *, void **, void **,
-        size_t)>(module, "mgpuLaunchClusterKernel");
-    if (failed(getDevice) || failed(setDevice) || failed(getStream) ||
-        failed(launch) || failed(launchCluster))
+    bool supportsCluster = capability(op, "trident.supports_cluster");
+    if (failed(getDevice) || failed(getStream) || failed(launch))
       return failure();
 
     auto loc = op.getLoc();
@@ -264,14 +376,28 @@ public:
     auto block = [&]() {
       return b.createBlock(done->getParent(), done->getIterator());
     };
-    Block *pack = block(), *normal = block(), *cluster = block(),
-          *cleanup = block();
+    Block *pack = block(), *normal = block(),
+          *cluster = supportsCluster ? block() : nullptr, *cleanup = block();
     b.setInsertionPointToEnd(entry);
     Value ok = LLVM::ConstantOp::create(b, loc, i32, 0);
     SmallVector<Value> successArgs;
     if (op->getNumResults()) {
       cleanup->addArgument(i32, loc);
       successArgs.push_back(ok);
+    }
+    Value mismatch = LLVM::ConstantOp::create(b, loc, i32, -1);
+    auto plainLaunch = [&]() -> Value {
+      return LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq,
+                                  a.getLaunchKind(), zero);
+    };
+    if (!supportsCluster) {
+      // Reject unsupported kinds even for an empty grid.
+      Block *checkGrid = b.createBlock(pack);
+      b.setInsertionPointToEnd(entry);
+      LLVM::CondBrOp::create(
+          b, loc, plainLaunch(), checkGrid, ValueRange{}, cleanup,
+          op->getNumResults() ? ValueRange{mismatch} : ValueRange{});
+      b.setInsertionPointToEnd(checkGrid);
     }
     Value gx = a.getGridSizeX(), gy = a.getGridSizeY(), gz = a.getGridSizeZ();
     Value cx = a.getClusterSizeX(), cy = a.getClusterSizeY(),
@@ -300,17 +426,20 @@ public:
     Value current = LLVM::SExtOp::create(b, loc, i64, device);
     Value matches = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq,
                                          current, a.getExpectedDevice());
-    Value mismatch = LLVM::ConstantOp::create(b, loc, i32, -1);
     Block *prepare = b.createBlock(normal);
     b.setInsertionPointToEnd(validate);
     LLVM::CondBrOp::create(b, loc, matches, prepare, ValueRange{}, cleanup,
                            op->getNumResults() ? ValueRange{mismatch}
                                                : ValueRange{});
     b.setInsertionPointToEnd(prepare);
-    LLVM::CallOp::create(b, loc, *setDevice, ValueRange{device});
-    Value cuda = LLVM::ConstantOp::create(b, loc, i32, kDLCUDA);
+    if (failed(setDefaultDevice(op, b, device)))
+      return failure();
+    auto dlType =
+        module->template getAttrOfType<IntegerAttr>("trident.dl_device_type");
+    Value deviceType = LLVM::ConstantOp::create(
+        b, loc, i32, dlType ? dlType.getInt() : kDLCUDA);
     Value stream =
-        LLVM::CallOp::create(b, loc, *getStream, ValueRange{cuda, device})
+        LLVM::CallOp::create(b, loc, *getStream, ValueRange{deviceType, device})
             .getResult();
 
     auto element = [&](Value array, Value index, Type type) -> Value {
@@ -387,9 +516,10 @@ public:
     storeArg(args, n, zero);
     storeArg(args, LLVM::AddOp::create(b, loc, n, one), zero);
     Value null = LLVM::ZeroOp::create(b, loc, ptr);
-    Value plain = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq,
-                                       a.getLaunchKind(), zero);
-    LLVM::CondBrOp::create(b, loc, plain, normal, cluster);
+    if (supportsCluster)
+      LLVM::CondBrOp::create(b, loc, plainLaunch(), normal, cluster);
+    else
+      LLVM::BrOp::create(b, loc, normal);
     auto emit = [&](LLVM::LLVMFuncOp callee, SmallVector<Value> operands) {
       operands.append({a.getBlockSizeX(), a.getBlockSizeY(), a.getBlockSizeZ(),
                        a.getDynamicSharedMemorySize(), stream, args, null,
@@ -399,11 +529,19 @@ public:
     };
     b.setInsertionPointToEnd(normal);
     emit(*launch, {a.getFunction(), gx, gy, gz});
-    b.setInsertionPointToEnd(cluster);
-    emit(*launchCluster,
-         {a.getFunction(), cx, cy, cz, LLVM::MulOp::create(b, loc, gx, cx),
-          LLVM::MulOp::create(b, loc, gy, cy),
-          LLVM::MulOp::create(b, loc, gz, cz)});
+    if (supportsCluster) {
+      b.setInsertionPointToEnd(cluster);
+      auto launchCluster = utils::getOrCreateCAPI<void (*)(
+          void *, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t, intptr_t,
+          intptr_t, intptr_t, intptr_t, int32_t, void *, void **, void **,
+          size_t)>(module, "mgpuLaunchClusterKernel");
+      if (failed(launchCluster))
+        return failure();
+      emit(*launchCluster,
+           {a.getFunction(), cx, cy, cz, LLVM::MulOp::create(b, loc, gx, cx),
+            LLVM::MulOp::create(b, loc, gy, cy),
+            LLVM::MulOp::create(b, loc, gz, cz)});
+    }
     b.setInsertionPointToEnd(cleanup);
     LLVM::StackRestoreOp::create(b, loc, stack);
     LLVM::BrOp::create(b, loc, done);
@@ -1372,7 +1510,7 @@ void populateTVMFFIABIToLLVMConversionPatterns(
       ConvertConstantRawStrOp, ConvertEqOp, ConvertExceptionOp,
       ConvertFunctionCallOp, ConvertFunctionGetGlobalOp, ConvertGetOp,
       ConvertIsaOp, ConvertPackGetOp, ConvertPackSizeOp,
-      ConvertFunctionRouteGetOp, ConvertRouteClearOp,
+      ConvertFunctionRouteGetOp, ConvertRouteClearOp, ConvertLoadKernelEntryOp,
       ConvertRecordRouteOp<tvm_ffi::abi::RouteInstallRecordOp>,
       ConvertRecordRouteOp<tvm_ffi::abi::RouteLookupOp>, ConvertRouteReleaseOp,
       ConvertDynamicLaunchOp<tvm_ffi::abi::DynamicNativeKernelLaunchOp>,

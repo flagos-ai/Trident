@@ -32,6 +32,7 @@ from trident.core import ir
 from trident.core.dialects import arith, cf, gpu, scf, tvm_ffi
 from trident.utils.containers import container_read
 from trident.utils.monad import BindScope, ScopeStack, checked_call, pure
+from trident.utils.runtime import current_device, gpu_object
 from trident.utils.types import array_type, value_type
 from trident.utils.values import (
     arithmetic,
@@ -642,7 +643,7 @@ class TridentFxImporter:
                 selected = configs[index].all_kwargs()
                 # Compare argument sources by identity, never by tensor equality.
                 if not (
-                    device == triton.runtime.driver.active.get_current_device()
+                    device == current_device()
                     and binder_args.keys() == call_kwargs.keys()
                     and all(binder_args[k] is v for k, v in call_kwargs.items())
                     and config_kwargs.keys() == selected.keys()
@@ -661,7 +662,7 @@ class TridentFxImporter:
                 "Unsupported launch metadata for %s", node.name
             )
             spec = None
-        site.device = triton.runtime.driver.active.get_current_device()
+        site.device = current_device()
         register_fallback(site, self.owner)
         self.owner._dispatch_sites.append(site)
         if spec is not None:
@@ -992,7 +993,7 @@ class TridentFxImporter:
                                 )
                                 tuner = None
                             wrapped = function
-                            device = triton.runtime.driver.active.get_current_device()
+                            device = current_device()
                             configs: list[triton.Config] = getattr(
                                 function, "configs", []
                             )
@@ -1172,7 +1173,6 @@ class TridentFxImporter:
                                             launch_result_types,
                                             self.build_arguments(grid),
                                         )
-                                        cubin = kernel.asm["cubin"]
                                         binary_name = f"_trident_s{self.specialization_id}_{node.name}"
                                         module_op = self.module.operation
                                         module_op.attributes["gpu.container_module"] = (
@@ -1183,17 +1183,12 @@ class TridentFxImporter:
                                             or op.sym_name != binary_name
                                             for op in self.module.body.operations
                                         ):
-                                            cubin_mlir: str = "".join(
-                                                f"\\{byte:02X}" for byte in cubin
-                                            )
-                                            gpu_object = ir.Attribute.parse(
-                                                f'#gpu.object<#nvvm.target<chip = "sm_{kernel.metadata.target.arch}">, '
-                                                f'"{cubin_mlir}">'
-                                            )
                                             with ir.InsertionPoint(self.module.body):
                                                 gpu.binary(
                                                     binary_name,
-                                                    ir.ArrayAttr.get([gpu_object]),
+                                                    ir.ArrayAttr.get(
+                                                        [gpu_object(kernel)]
+                                                    ),
                                                     offloading_handler=ir.Attribute.parse(
                                                         "#gpu.select_object"
                                                     ),

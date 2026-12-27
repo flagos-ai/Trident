@@ -100,6 +100,37 @@ public:
     std::string siteName =
         trident::conversion::utils::sanitizeFunctionRouteSite(
             route.getSite().getValue());
+    // All dispatch sites in this engine share one packed loader.
+    constexpr llvm::StringLiteral loader("__trident_load_kernel");
+    auto any = AnyType::get(getContext());
+    auto integer = abi::IntType::get(getContext());
+    auto type = rewriter.getFunctionType({any, any, integer, integer}, {any});
+    if (auto existing = module.lookupSymbol(loader)) {
+      auto function = mlir::dyn_cast<FuncOp>(existing);
+      if (!function || function.getFunctionType() != type ||
+          !function->hasAttr("trident.kernel_loader"))
+        return op.emitOpError("kernel loader symbol collision");
+    } else {
+      mlir::OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToEnd(module.getBody());
+      auto function = FuncOp::create(rewriter, loc, loader, type);
+      function->setAttr("trident.kernel_loader", rewriter.getUnitAttr());
+      rewriter.setInsertionPointToStart(function.addEntryBlock(rewriter));
+      auto args = function.getArguments();
+      auto entry = LoadKernelEntryOp::create(
+          rewriter, loc, rewriter.getI32Type(), any, args[0], args[1],
+          abi::GetOp::create(rewriter, loc, args[2]),
+          abi::GetOp::create(rewriter, loc, args[3]));
+      auto zero = mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 32);
+      auto success = mlir::arith::CmpIOp::create(rewriter, loc,
+                                                 mlir::arith::CmpIPredicate::eq,
+                                                 entry.getStatus(), zero);
+      auto yes = abi::ConstantBoolOp::create(rewriter, loc, true);
+      auto no = abi::ConstantBoolOp::create(rewriter, loc, false);
+      auto flag =
+          mlir::arith::SelectOp::create(rewriter, loc, success, yes, no);
+      ReturnOp::create(rewriter, loc, flag, entry.getEntry());
+    }
     // These public packed entries stay with the Host module, so neither
     // installation nor clearing exposes the borrowed state pointer.
     for (bool install : {true, false}) {
@@ -424,6 +455,10 @@ public:
                 adaptor.getExpectedDevice(), operands)
                 .getStatus();
       }
+      for (auto name :
+           {"trident.supports_cluster", "trident.supports_set_default_device"})
+        if (auto attr = op->getAttr(name))
+          status.getDefiningOp()->setAttr(name, attr);
       auto zero = mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 32);
       auto ok = mlir::arith::CmpIOp::create(
           rewriter, loc, mlir::arith::CmpIPredicate::eq, status, zero);

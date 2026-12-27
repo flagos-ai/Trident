@@ -69,7 +69,7 @@ def make_site(names=("m",)):
     validate_grids(site)
     site.layout_catalog = LayoutCatalog(site)
     site.active_function_version = FunctionRouteVersion(
-        site, object(), Mock(return_value=None), Mock()
+        site, object(), Mock(return_value=None), Mock(), Mock()
     )
     return site
 
@@ -295,6 +295,9 @@ class FunctionMapUnitTest(unittest.TestCase):
         clustered = replace(site.seed_spec, num_ctas=2)
         self.assertEqual(launch_kind(clustered), 1)
         self.assertEqual(clustered.body_key(site)[-1], (2, 1, 1))
+        with patch("trident.triton_dispatch.SUPPORTS_CLUSTER", False):
+            self.assertFalse(supported_launch(clustered))
+        version.loader.assert_not_called()
 
     def test_resources_are_version_local_and_verified(self):
         with self.compiled_host() as (gm, site, old, install):
@@ -312,11 +315,38 @@ class FunctionMapUnitTest(unittest.TestCase):
                 other.resource_key(site.device),
                 site.seed_spec.resource_key(site.device),
             )
-            self.assertEqual(install.call_count, 2)
+            install_observation(old, (92,), other)
+            self.assertEqual(install.call_count, 3)
+            self.assertEqual(old.loader.call_count, 2)
+            self.assertEqual(len(old.resources), 2)
+            self.assertEqual(gm._host_jit_count, 1)
             old.invalidate()
             self.assertFalse(old.resources)
             self.assertFalse(old.bodies)
             self.assertFalse(old.routes)
+
+    def test_loader_failure_is_transactional(self):
+        site = make_site()
+        version = site.active_function_version
+        version.loader.side_effect = RuntimeError("load failed")
+        with self.assertRaisesRegex(RuntimeError, "load failed"):
+            install_observation(version, (90,), site.seed_spec)
+        version.loader.assert_called_once_with(b"binary", "kernel", 0, 80)
+        version.installer.assert_not_called()
+        self.assertFalse(version.resources or version.routes or version.bodies)
+        self.assertEqual(site.kernel_load_count, 0)
+
+    def test_target_is_part_of_resource_and_body_identity(self):
+        site = make_site()
+        spec = site.seed_spec
+        for changed in (
+            replace(spec, backend="other"),
+            replace(spec, arch=90),
+            replace(spec, warp_size=64),
+        ):
+            self.assertNotEqual(spec.resource_key(0), changed.resource_key(0))
+            self.assertNotEqual(spec.body_key(site), changed.body_key(site))
+        self.assertNotEqual(spec.resource_key(0), spec.resource_key(1))
 
     def test_rebuild_reuses_payload_for_all_routes(self):
         with self.compiled_host() as (gm, site, old, install):
@@ -333,6 +363,7 @@ class FunctionMapUnitTest(unittest.TestCase):
                 self.assertIs(record, original)
                 install.assert_any_call(*words, original.payload)
             self.assertEqual(install.call_count, 4)
+            new.loader.assert_called_once()
             old.invalidate()
             self.assertIs(new.routes[(91,)], original)
 
@@ -829,7 +860,7 @@ class FunctionMapUnitTest(unittest.TestCase):
         old = site.active_function_version
         update = RouteUpdate(old, make_spec(), (91,), (91,))
         site.active_function_version = FunctionRouteVersion(
-            site, object(), Mock(), Mock()
+            site, object(), Mock(), Mock(), Mock()
         )
         gm._commit_function_route_update(update)
         old.installer.assert_not_called()
@@ -929,15 +960,23 @@ class FunctionMapUnitTest(unittest.TestCase):
         with gm.ctx, ir.Location.unknown():
             gm._sub_modules.append(ir.Module.create())
         install = Mock(return_value=None)
-        fake_runtime = SimpleNamespace(**vars(runtime))
-        fake_runtime.Function = SimpleNamespace(
-            __from_mlir_packed_safe_call__=Mock(
-                side_effect=[install, Mock(), Mock(), install, Mock(), Mock()]
-            )
-        )
         load = Mock(side_effect=lambda *args: object())
+        fake_runtime = SimpleNamespace(**vars(runtime))
+        engine = Mock()
+        engine.raw_lookup.side_effect = lambda symbol: symbol
+        functions = {
+            "__tvm_ffi___trident_load_kernel": load,
+            f"__tvm_ffi_{site.function_route_spec.install_symbol}": install,
+            f"__tvm_ffi_{site.function_route_spec.clear_symbol}": Mock(),
+            f"__tvm_ffi_{gm.fn.__name__}": Mock(),
+        }
+
+        def bind(pointer, keep_alive_object):
+            self.assertIs(keep_alive_object, engine)
+            return functions[pointer]
+
+        fake_runtime.Function = SimpleNamespace(__from_mlir_packed_safe_call__=bind)
         fake_runtime.get_global_func = {
-            "trident.runtime.load_kernel_entry": load,
             "trident.runtime.make_launch_record": Mock(
                 side_effect=lambda *args: object()
             ),
@@ -945,15 +984,15 @@ class FunctionMapUnitTest(unittest.TestCase):
         with (
             patch.object(gm, "_build_dispatcher"),
             patch("trident.backend.passmanager.PassManager"),
-            patch("trident.backend.ExecutionEngine"),
+            patch("trident.backend.ExecutionEngine", return_value=engine),
             patch("trident.backend.runtime", fake_runtime),
         ):
             self.assertTrue(site.is_eligible_on_current_device())
             gm.stub_compile()
             old = site.active_function_version
             self.assertIn(site.seed_key, old.routes)
+            load.assert_called_once_with(b"binary", "kernel", device, 80)
             yield gm, site, old, install
-        load.assert_called_once()
 
     def test_rebuild_keeps_invalidated_site_disabled(self):
         with self.compiled_host() as (gm, site, old, install):
@@ -1044,12 +1083,12 @@ class FunctionMapUnitTest(unittest.TestCase):
         site.active_function_version = None
         gm._dispatch_sites = [site]
         engine = Mock()
-        engine.raw_lookup.side_effect = [11, 12, 0]
+        engine.raw_lookup.side_effect = [10, 11, 12, 0]
         install = Mock(return_value="failed" if failure == "seed" else None)
         clear = Mock()
         fake_runtime = SimpleNamespace(**vars(runtime))
         fake_runtime.Function = SimpleNamespace(
-            __from_mlir_packed_safe_call__=Mock(side_effect=[install, clear])
+            __from_mlir_packed_safe_call__=Mock(side_effect=[Mock(), install, clear])
         )
         with gm.ctx, ir.Location.unknown():
             gm._sub_modules.append(ir.Module.create())
