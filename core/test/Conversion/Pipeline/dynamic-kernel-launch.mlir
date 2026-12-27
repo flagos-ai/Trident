@@ -1,3 +1,7 @@
+// RUN: sed 's/^module {/module attributes {trident.cuda = false, trident.supports_cluster = false, trident.supports_set_default_device = false} {/' %s | trident-core-opt --trident-lowering-pipeline --verify-each | FileCheck %s --check-prefix=MINIMAL --implicit-check-not=mgpuSetDefaultDevice --implicit-check-not=mgpuLaunchClusterKernel
+// MINIMAL: llvm.call @mgpuLaunchKernel(
+// MINIMAL: llvm.call @mgpuModuleLoad(
+// MINIMAL: llvm.call @mgpuModuleGetFunction(
 // RUN: trident-core-opt %s --lower-tvm-ffi-api-kernel-launch --verify-each | FileCheck %s --check-prefix=LEASE --implicit-check-not="arith.remsi" --implicit-check-not="arith.cmpi ne"
 // RUN: trident-core-opt %s --trident-lowering-pipeline --verify-each | FileCheck %s --implicit-check-not="!tvm_ffi_" --implicit-check-not="trident_route_try_call" --implicit-check-not="gpu.launch_func" --implicit-check-not="unrealized_conversion_cast"
 

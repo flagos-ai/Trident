@@ -37,7 +37,7 @@ from trident.core import (
 from trident.core.dialects import gpu, transform, tvm_ffi
 from trident.core.execution_engine import ExecutionEngine
 from trident.ffi import Exception
-from trident.utils.runtime import find_runtime_libraries
+from trident.utils.runtime import configure_gpu_runtime, find_runtime_libraries
 from trident.utils.types import array_type, value_type
 
 from . import pytree as _pytree  # noqa: F401 - Register scalar nodes before export.
@@ -96,6 +96,15 @@ def _launch_payload(site, spec, entry, grid_id, resolved):
     )
 
 
+def _bind_packed(engine, symbol):
+    pointer = engine.raw_lookup(f"__tvm_ffi_{symbol}")
+    if not pointer:
+        raise RuntimeError(f"Function route packed symbol not found: {symbol}")
+    return runtime.Function.__from_mlir_packed_safe_call__(
+        pointer, keep_alive_object=engine
+    )
+
+
 def prepare_record(version, spec):
     """Prepare a launch without publishing any ownership in the route version."""
     site = version.site
@@ -123,9 +132,7 @@ def prepare_record(version, spec):
     resource = spec.resource_key(site.device)
     entry = version.resources.get(resource)
     if entry is None:
-        entry = runtime.get_global_func("trident.runtime.load_kernel_entry")(
-            spec.cubin, spec.kernel_name, site.device, spec.arch
-        )
+        entry = version.loader(spec.cubin, spec.kernel_name, site.device, spec.arch)
         site.kernel_load_count += 1
         owner = site.owner()
         if owner is not None:
@@ -501,6 +508,8 @@ class TridentGraphModule:
 
         self._build_dispatcher(combined)
         with self.ctx:
+            if self._dispatch_sites:
+                configure_gpu_runtime(combined)
             passmanager.PassManager.parse(
                 "builtin.module(trident-lowering-pipeline)"
             ).run(combined.operation)
@@ -510,32 +519,24 @@ class TridentGraphModule:
         )
         clearers = []
         function_versions = []
-        functions = []
+        loader = None
         try:
             engine.initialize()
             for site in self._dispatch_sites:
                 route = getattr(site, "function_route_spec", None)
                 if route is None or site.host_id >= len(modules):
                     continue
-                functions = []
-                for symbol in (route.install_symbol, route.clear_symbol):
-                    pointer = engine.raw_lookup(f"__tvm_ffi_{symbol}")
-                    if not pointer:
-                        raise RuntimeError(
-                            f"Function route packed symbol not found: {symbol}"
-                        )
-                    functions.append(
-                        runtime.Function.__from_mlir_packed_safe_call__(
-                            pointer, keep_alive_object=engine
-                        )
-                    )
-                installer, clearer = functions
+                if loader is None:
+                    loader = _bind_packed(engine, "__trident_load_kernel")
+                installer = _bind_packed(engine, route.install_symbol)
+                clearer = _bind_packed(engine, route.clear_symbol)
                 clearers.append(clearer)
                 version = FunctionRouteVersion(
                     site=site,
                     engine=engine,
                     installer=installer,
                     clearer=clearer,
+                    loader=loader,
                 )
                 function_versions.append(version)
                 old = site.active_function_version
@@ -613,8 +614,7 @@ class TridentGraphModule:
                 version.resources.clear()
             function_versions.clear()
             clearers.clear()
-            functions.clear()
-            fn = version = installer = clearer = engine = None
+            fn = version = loader = installer = clearer = engine = None
             raise
 
     def stub_compile(self, modules=None) -> Callable[..., Any]:

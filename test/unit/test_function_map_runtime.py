@@ -6,7 +6,11 @@ import ctypes
 import gc
 import random
 import re
+import subprocess
+import sys
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from string import Template
 from types import SimpleNamespace
 
@@ -52,6 +56,7 @@ def compile_host(
     on_launch=None,
     grids=None,
     seed_specs=None,
+    mock_library=None,
 ):
     """Build a CPU Host through the same lowering used by CUDA Hosts."""
     name = f"test.function_map.{id(fallback)}"
@@ -183,6 +188,12 @@ def compile_host(
         )
         validate_grids(site)
         emit_dynamic_hit_region(dispatch, dispatch.operands, site, LayoutCatalog(site))
+        if mock_library:
+            for key in ("cuda", "supports_cluster", "supports_set_default_device"):
+                module.operation.attributes[f"trident.{key}"] = ir.BoolAttr.get(False)
+            module.operation.attributes["trident.dl_device_type"] = ir.IntegerAttr.get(
+                ir.IntegerType.get_signless(32), 1
+            )
         module.operation.verify()
         PassManager.parse("builtin.module(trident-lowering-pipeline)").run(
             module.operation
@@ -197,7 +208,9 @@ def compile_host(
             assert count == 1
             module = ir.Module.parse(
                 lowered.replace(
-                    "module {", "module {\n llvm.func @test_function_map_destroyed()", 1
+                    "llvm.func ",
+                    "llvm.func @test_function_map_destroyed()\n llvm.func ",
+                    1,
                 )
             )
 
@@ -222,13 +235,21 @@ def compile_host(
             if on_launch:
                 on_launch(handle, gx, args)
 
-        module = ir.Module.parse(
-            str(module)
-            .replace("@mgpuLaunchKernel", "@test_launch")
-            .replace("@aoti_torch_get_current_device_index", "@test_device")
+        code = str(module).replace(
+            "@aoti_torch_get_current_device_index", "@test_device"
         )
+        libraries = find_runtime_libraries()
+        symbols = ("host", "install_cpu_site", "clear_cpu_site")
+        if mock_library:
+            libraries = [
+                mock_library,
+                *(lib for lib in libraries if "mlir_cuda_runtime" not in lib),
+            ]
+            symbols += ("__trident_load_kernel",)
+        else:
+            code = code.replace("@mgpuLaunchKernel", "@test_launch")
         engine = ExecutionEngine(
-            module, opt_level=3, shared_libs=find_runtime_libraries()
+            ir.Module.parse(code), opt_level=3, shared_libs=libraries
         )
         if on_destroy is not None:
             engine.raw_register_runtime(
@@ -242,12 +263,93 @@ def compile_host(
                 engine.raw_lookup(f"__tvm_ffi_{symbol}"),
                 keep_alive_object=(engine, launch, device, on_destroy),
             )
-            for symbol in ("host", "install_cpu_site", "clear_cpu_site")
+            for symbol in symbols
         )
     return functions, lowered
 
 
 class FunctionMapRuntimeTest(unittest.TestCase):
+    def test_shared_loader_without_cuda(self):
+        # MLIR permanently loads shared libraries into the process. A previously
+        # compiled CUDA Host would shadow the four mock mgpu symbols and vice versa.
+        subprocess.run([sys.executable, __file__], check=True)
+
+    def check_mock_loader(self):
+        with TemporaryDirectory() as directory:
+            events = Path(directory) / "events"
+            events.touch()
+            library = str(Path(directory) / "mock.so")
+            subprocess.run(
+                [
+                    "cc",
+                    "-shared",
+                    "-fPIC",
+                    f'-DEVENTS="{events}"',
+                    str(Path(__file__).with_name("mock_mgpu.c")),
+                    "-o",
+                    library,
+                ],
+                check=True,
+            )
+            destroyed = []
+            callback = ctypes.CFUNCTYPE(None)(lambda: destroyed.append(True))
+            (host, install, clear, loader), ir_text = compile_host(
+                lambda *args: self.fail("unexpected miss"),
+                callback,
+                mock_library=library,
+            )
+            self.assertNotIn("mgpuSetDefaultDevice", ir_text)
+            self.assertNotIn("mgpuLaunchClusterKernel", ir_text)
+            self.assertIn("llvm.call @mgpuLaunchKernel(", ir_text)
+            stats = runtime.get_global_func("trident.runtime.kernel_resource_stats")
+            initial = stats()
+            for binary, name in (
+                ("bad", "f"),
+                (b"a", b"f"),
+                (b"", "f"),
+                (b"a", ""),
+                (b"a", "f\0x"),
+                (b"a", "long_function\0x"),
+            ):
+                with self.assertRaises((ValueError, RuntimeError)):
+                    loader(binary, name, 0, 80)
+            self.assertEqual(events.read_text(), "")
+            with self.assertRaisesRegex(RuntimeError, "mgpuModuleLoad"):
+                loader(b"bad", "f", 0, 80)
+            self.assertEqual(events.read_text(), "L")
+            with self.assertRaisesRegex(RuntimeError, "mgpuModuleGetFunction"):
+                loader(b"a\0b", "missing", 0, 80)
+            self.assertEqual(events.read_text(), "LLGU")
+            before = stats()
+            for key in ("modules_loaded", "modules_unloaded"):
+                self.assertEqual(before[key], initial[key] + 1)
+            entry = loader(b"0123456789", "long_function", 0, 80)
+            self.assertEqual(stats()["modules_loaded"], before["modules_loaded"] + 1)
+            make = runtime.get_global_func("trident.runtime.make_launch_record")
+            block = (32, 1, 1)
+            with self.assertRaisesRegex((ValueError, RuntimeError), "cluster"):
+                make(entry, 0, 0, block, (2, 1, 1), 0, 1)
+            # Bypass creation-time checks to exercise the generated kind guard.
+            fake = runtime.get_global_func("trident.runtime.make_fake_kernel_entry")(
+                1, 0, 80
+            )
+            install(91, make(fake, 0, 0, block, (2, 1, 1), 0, 1))
+            self.assertEqual(host(1264).get_kind(), "GuardMatch")
+            clear()
+            self.assertEqual(events.read_text(), "LLGULG")
+            install(91, make(entry, 0, 0, block, (1, 1, 1), 512, 0))
+            self.assertIsNone(host(1264))
+            del host, install, clear, loader
+            gc.collect()
+            self.assertEqual(destroyed, [True])
+            self.assertEqual(events.read_text(), "LLGULGK")
+            del entry
+            gc.collect()
+            self.assertEqual(events.read_text(), "LLGULGKU")
+            self.assertEqual(
+                stats()["modules_unloaded"], before["modules_unloaded"] + 1
+            )
+
     def test_python_native_word_parity_boundaries_and_random(self):
         lo, hi = -(1 << 31), (1 << 31) - 1
         route = FunctionRouteSpec(
@@ -652,3 +754,7 @@ class FunctionMapRuntimeTest(unittest.TestCase):
         self.assertEqual(events, ["destroy"])
         gc.collect()
         self.assertEqual(events, ["destroy"])
+
+
+if __name__ == "__main__":
+    FunctionMapRuntimeTest().check_mock_loader()

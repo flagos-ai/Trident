@@ -567,6 +567,14 @@ def TVMFFIABI_DynamicIndexedNativeKernelLaunchOp
       "operands attr-dict `:` functional-type(operands, results)";
 }
 
+def TVMFFIABI_LoadKernelEntryOp : TVMFFIABI_Op<"load_kernel_entry"> {
+  let arguments = (ins TVMFFIABI_AnyType:$binary, TVMFFIABI_AnyType:$name,
+                       I64:$device, I64:$arch);
+  let results = (outs I32:$status, TVMFFIABI_AnyType:$entry);
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+}
+
 def TVMFFIABI_RouteInstallRecordOp : TVMFFIABI_Op<"route.install_record"> {
   let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$hash,
       TVMFFIABI_AnyType:$record, Variadic<I64>:$words);

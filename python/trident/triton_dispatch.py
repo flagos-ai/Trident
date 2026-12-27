@@ -23,6 +23,12 @@ import tvm_ffi as runtime
 from trident.core import ir
 from trident.core.dialects import arith, scf, tvm_ffi
 from trident.utils.monad import pure
+from trident.utils.runtime import (
+    BACKEND,
+    SUPPORTS_CLUSTER,
+    current_device,
+    kernel_binary,
+)
 from trident.utils.values import constant, native
 
 _SOURCE_TUNERS = weakref.WeakKeyDictionary()
@@ -291,13 +297,12 @@ class KernelLaunchSpec:
     launch_cooperative_grid: bool = False
     launch_pdl: bool = False
     config_values: tuple = ()
+    backend: str = BACKEND
+    warp_size: int = 32
 
     def body_key(self, site):
         return (
-            site.device,
-            self.arch,
-            self.cubin,
-            self.kernel_name,
+            self.resource_key(site.device),
             site.arg_schema.schema_version,
             self.signature,
             self.constexprs,
@@ -310,7 +315,14 @@ class KernelLaunchSpec:
         )
 
     def resource_key(self, device):
-        return (device, self.arch, self.kernel_name, self.cubin)
+        return (
+            self.backend,
+            self.arch,
+            self.warp_size,
+            device,
+            self.kernel_name,
+            self.cubin,
+        )
 
 
 @dataclass(frozen=True)
@@ -338,7 +350,11 @@ def launch_kind(spec):
 def supported_launch(spec):
     cluster = _effective_cluster(spec)
     return (
-        not (spec.requires_scratch or spec.launch_cooperative_grid or spec.launch_pdl)
+        spec.backend == BACKEND
+        and (SUPPORTS_CLUSTER or cluster == (1, 1, 1))
+        and not (
+            spec.requires_scratch or spec.launch_cooperative_grid or spec.launch_pdl
+        )
         and len(spec.block) == len(cluster) == 3
         and all(type(v) is int and 0 < v < 2**31 for v in (*spec.block, *cluster))
         and (spec.num_ctas == 1 or spec.num_ctas == math.prod(cluster))
@@ -533,6 +549,7 @@ class FunctionRouteVersion:
     engine: Any
     installer: runtime.Function
     clearer: runtime.Function
+    loader: runtime.Function
     routes: dict[RouteKey, KernelRecord] = field(default_factory=dict)
     bodies: dict[tuple, KernelRecord] = field(default_factory=dict)
     resources: dict[tuple, Any] = field(default_factory=dict)
@@ -736,10 +753,7 @@ class DispatchSite:
     layout_catalog: LayoutCatalog | None = None
 
     def is_eligible_on_current_device(self) -> bool:
-        return eligible(self) and (
-            self.device < 0
-            or triton.runtime.driver.active.get_current_device() == self.device
-        )
+        return eligible(self) and (self.device < 0 or current_device() == self.device)
 
     def __post_init__(self):
         # Configs themselves belong to the original tuner. Freeze the grid map
@@ -815,7 +829,7 @@ def resolve_kernel_spec(site, values, config_idx, kernel=None, binding=None):
         for key in site.source_tuner.keys
     ):
         return None
-    device = triton.runtime.driver.active.get_current_device()
+    device = current_device()
     call_kwargs = {name: values[idx] for name, idx in site.call_indices}
     call_kwargs.update(site.call_constants)
     if binding is None:
@@ -846,10 +860,13 @@ def resolve_kernel_spec(site, values, config_idx, kernel=None, binding=None):
     parameter_values = [bound[p.name] for p in site.jit_fn.params]
     if not eligible(site):
         return None
+    binary, target = kernel_binary(kernel)
     return KernelLaunchSpec(
         specializations=build_jit_guard(site.jit_fn, specialization, parameter_values),
-        cubin=bytes(kernel.asm["cubin"]),
-        arch=kernel.metadata.target.arch,
+        cubin=binary,
+        backend=target.backend,
+        warp_size=target.warp_size,
+        arch=target.arch,
         kernel_name=kernel.metadata.name,
         signature=tuple(kernel.src.signature.items()),
         constexprs=tuple(

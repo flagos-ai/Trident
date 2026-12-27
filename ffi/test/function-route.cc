@@ -8,11 +8,14 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <string>
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/error.h>
 #include <tvm/ffi/function.h>
 
 extern "C" {
+int32_t trident_kernel_args(const TVMFFIAny *, const TVMFFIAny *, void **,
+                            size_t *, const char **) noexcept;
 void *trident_route_create() noexcept;
 void trident_route_destroy(void *) noexcept;
 int32_t trident_route_clear(void *) noexcept;
@@ -187,7 +190,30 @@ static void testLaunchRecords(int32_t count, int64_t hash) {
   trident_route_release_v3(nullptr);
 }
 
+static void testKernelArgs() {
+  using namespace tvm::ffi;
+  for (size_t n : {1, 7, 8, 32}) {
+    Bytes binary(std::string(n, '\0').data(), n);
+    String name(std::string(n, 'x').data(), n);
+    auto image = AnyView(binary).CopyToTVMFFIAny();
+    auto symbol = AnyView(name).CopyToTVMFFIAny();
+    void *data;
+    size_t size;
+    const char *cstr;
+    check(trident_kernel_args(&image, &symbol, &data, &size, &cstr) == 0);
+    check(size == n && std::memcmp(data, binary.data(), n) == 0);
+    check(std::strcmp(cstr, name.c_str()) == 0);
+    if (n <= 7)
+      check(data == image.v_bytes && cstr == symbol.v_bytes);
+    String invalid(std::string(n, '\0'));
+    symbol = AnyView(invalid).CopyToTVMFFIAny();
+    check(trident_kernel_args(&image, &symbol, &data, &size, &cstr) == -1);
+    drain();
+  }
+}
+
 int main() {
+  testKernelArgs();
   testLaunchRecords(2, 42);
   testLaunchRecords(16, INT64_MAX);
   testLaunchRecords(20, -1);
