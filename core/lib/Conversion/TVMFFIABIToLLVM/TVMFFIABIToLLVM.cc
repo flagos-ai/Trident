@@ -21,15 +21,16 @@
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVectorExtras.h>
 #include <llvm/ADT/TypeSwitch.h>
+#include <mlir/Conversion/ArithToLLVM/ArithToLLVM.h>
 #include <mlir/Conversion/ConvertToLLVM/ToLLVMInterface.h>
 #include <mlir/Conversion/LLVMCommon/TypeConverter.h>
+#include <mlir/Conversion/UBToLLVM/UBToLLVM.h>
 #include <mlir/Dialect/Arith/IR/Arith.h>
 #include <mlir/Dialect/ControlFlow/IR/ControlFlow.h>
 #include <mlir/Dialect/ControlFlow/IR/ControlFlowOps.h>
 #include <mlir/Dialect/ControlFlow/Transforms/StructuralTypeConversions.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Func/Transforms/FuncConversions.h>
-#include <mlir/Dialect/GPU/IR/GPUDialect.h>
 #include <mlir/Dialect/LLVMIR/LLVMAttrs.h>
 #include <mlir/Dialect/LLVMIR/LLVMDialect.h>
 #include <mlir/Dialect/LLVMIR/LLVMTypes.h>
@@ -1081,6 +1082,8 @@ public:
     mlir::RewritePatternSet patterns(&context);
 
     populateTVMFFIABIToLLVMConversionPatterns(target, typeConverter, patterns);
+    mlir::arith::populateArithToLLVMConversionPatterns(typeConverter, patterns);
+    mlir::ub::populateUBToLLVMConversionPatterns(typeConverter, patterns);
     mlir::populateFunctionOpInterfaceTypeConversionPattern<mlir::func::FuncOp>(
         patterns, typeConverter);
     mlir::populateCallOpTypeConversionPattern(patterns, typeConverter);
@@ -1091,7 +1094,11 @@ public:
         .addLegalDialect<mlir::BuiltinDialect, mlir::LLVM::LLVMDialect,
                          mlir::arith::ArithDialect,
                          mlir::cf::ControlFlowDialect, mlir::func::FuncDialect,
-                         mlir::gpu::GPUDialect, mlir::scf::SCFDialect>();
+                         mlir::scf::SCFDialect>();
+    target.addDynamicallyLegalOp<mlir::arith::SelectOp>(
+        [&](mlir::arith::SelectOp op) -> bool {
+          return typeConverter.isLegal(op.getOperation());
+        });
     target.addDynamicallyLegalOp<mlir::func::FuncOp>(
         [&](mlir::func::FuncOp op) -> bool {
           return typeConverter.isSignatureLegal(op.getFunctionType());

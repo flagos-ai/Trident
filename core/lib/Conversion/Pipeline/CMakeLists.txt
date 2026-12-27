@@ -10,13 +10,11 @@ add_mlir_conversion_library(
   MLIRControlFlowToLLVM
   MLIRControlFlowToSCF
   MLIRFuncToLLVM
-  MLIRGPUToGPURuntimeTransforms
   MLIRPass
   MLIRSCFToControlFlow
   MLIRTransforms
   MLIRUBToLLVM
   TVMFFIABIToFunc
-  TVMFFIABIToGPU
   TVMFFIABIToLLVM
   TVMFFIABITransforms
   TVMFFIAPIToABI

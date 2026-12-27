@@ -240,58 +240,6 @@ mlir::LogicalResult GetOp::verify() {
                    << tvmFFIType << " to " << resultType;
 }
 
-mlir::ParseResult KernelLaunchOp::parseKernelArguments(
-    mlir::OpAsmParser &parser,
-    llvm::SmallVectorImpl<mlir::OpAsmParser::UnresolvedOperand> &operands,
-    llvm::SmallVectorImpl<mlir::Type> &types,
-    mlir::ArrayAttr &specializations) {
-  llvm::SmallVector<mlir::Attribute> parsedSpecializations;
-
-  do {
-    mlir::OpAsmParser::UnresolvedOperand operand;
-    if (parser.parseOperand(operand) || parser.parseColon()) {
-      return mlir::failure();
-    }
-
-    mlir::Type type;
-    if (parser.parseType(type)) {
-      return mlir::failure();
-    }
-
-    mlir::Attribute specialization;
-    if (parser.parseAttribute(specialization)) {
-      return mlir::failure();
-    }
-    parsedSpecializations.push_back(specialization);
-    operands.push_back(operand);
-    types.push_back(type);
-  } while (mlir::succeeded(parser.parseOptionalComma()));
-
-  specializations =
-      mlir::ArrayAttr::get(parser.getContext(), parsedSpecializations);
-  return mlir::success();
-}
-
-void KernelLaunchOp::printKernelArguments(mlir::OpAsmPrinter &printer,
-                                          mlir::Operation *op [[maybe_unused]],
-                                          mlir::OperandRange operands,
-                                          mlir::TypeRange types,
-                                          mlir::ArrayAttr specializations) {
-  assert(operands.size() == types.size());
-  assert(specializations.size() == operands.size());
-
-  llvm::interleaveComma(llvm::enumerate(llvm::zip(operands, types)),
-                        printer.getStream(), [&](auto indexedOperandAndType) {
-                          auto [index, operandsAndType] = indexedOperandAndType;
-                          auto [operand, type] = operandsAndType;
-                          printer.printOperand(operand);
-                          printer << " : ";
-                          printer.printType(type);
-                          printer << ' ';
-                          printer.printAttribute(specializations[index]);
-                        });
-}
-
 template <typename Op> static mlir::LogicalResult verifyLaunch(Op op) {
   if (!mlir::isa<abi::NoneType>(
           mlir::cast<TVMFFIResultTypeInterface>(op.getResult().getType())
@@ -304,8 +252,6 @@ template <typename Op> static mlir::LogicalResult verifyLaunch(Op op) {
   }
   return mlir::success();
 }
-
-mlir::LogicalResult KernelLaunchOp::verify() { return verifyLaunch(*this); }
 
 mlir::LogicalResult DynamicKernelLaunchOp::verify() {
   return verifyLaunch(*this);

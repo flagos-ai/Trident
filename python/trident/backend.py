@@ -34,7 +34,7 @@ from trident.core import (
     register_all_dialects,
     register_all_passes,
 )
-from trident.core.dialects import gpu, transform, tvm_ffi
+from trident.core.dialects import transform, tvm_ffi
 from trident.core.execution_engine import ExecutionEngine
 from trident.ffi import Exception
 from trident.utils.runtime import configure_gpu_runtime, find_runtime_libraries
@@ -475,7 +475,6 @@ class TridentGraphModule:
         else:
             loc = ir.Location.file(fn_file, fn_line, col=0, context=self.ctx)
         combined = ir.Module.create(loc=loc)
-        seen_binaries: dict[str, str] = {}
         for sub_mod in modules:
             with self.ctx, sub_mod.operation.location:
                 for name in sub_mod.operation.attributes:
@@ -488,18 +487,6 @@ class TridentGraphModule:
                         )
                 clone = sub_mod.operation.clone()
                 try:
-                    for op in list(clone.opview.body.operations):
-                        if isinstance(op, gpu.BinaryOp):
-                            name = op.sym_name.value
-                            definition = str(op.operation)
-                            if name in seen_binaries:
-                                if seen_binaries[name] != definition:
-                                    raise ValueError(
-                                        f"conflicting gpu.binary definitions for @{name}"
-                                    )
-                                op.operation.erase()
-                            else:
-                                seen_binaries[name] = definition
                     transform.interpreter.copy_symbols_and_merge_into(
                         combined.operation, clone
                     )

@@ -27,14 +27,6 @@ def kernel_binary(kernel):
     return bytes(kernel.asm["cubin"]), target
 
 
-def gpu_object(kernel) -> ir.Attribute:
-    binary, target = kernel_binary(kernel)
-    escaped = "".join(f"\\{byte:02X}" for byte in binary)
-    return ir.Attribute.parse(
-        f'#gpu.object<#nvvm.target<chip = "sm_{target.arch}">, "{escaped}">'
-    )
-
-
 def configure_gpu_runtime(module: ir.Module) -> None:
     attrs = module.operation.attributes
     attrs["trident.cuda"] = ir.BoolAttr.get(BACKEND == "cuda")
