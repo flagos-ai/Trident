@@ -9,9 +9,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import ExitStack
 from types import TracebackType
-from typing import Self, TypeVar
+from typing import TypeVar
 
-from typing_extensions import override
+from typing_extensions import Self, override
 
 from trident.core import ir
 from trident.core.dialects import tvm_ffi

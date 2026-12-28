@@ -15,9 +15,13 @@
 
 #include "trident/core/Utils/Registration.h"
 #include <cstdint>
+#include <mlir/Conversion/Passes.h>
+#include <mlir/InitAllPasses.h>
 #include <mlir/Tools/mlir-opt/MlirOptMain.h>
 
 int32_t main(int32_t argc, char **argv) {
+  mlir::registerAllPasses();
+  mlir::registerReconcileUnrealizedCastsPass();
   trident::conversion::registerAllPasses();
 
   mlir::DialectRegistry registry;

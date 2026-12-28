@@ -1,10 +1,46 @@
 # Part of the Trident project, under the MIT License.
 # SPDX-License-Identifier: MIT
 
+from __future__ import annotations
+
 import importlib.metadata as im
+from typing import Any
 
 import torch
 import tvm_ffi
+
+try:
+    from triton._flagtree_backend import FLAGTREE_BACKEND
+except ImportError:
+    FLAGTREE_BACKEND = ""
+
+
+def dlpack_device_type_for_guard(device: torch.device) -> int:
+    """Map a PyTorch device tag from Dynamo guards to runtime DLPack device_type.
+
+    FlagTree HCU uses HIP tensors exposed as ``torch.device('cuda')`` in user
+    code and Dynamo, while TVM FFI preserves them as ``rocm`` in DLPack.
+    """
+    device_type = device.type
+    if FLAGTREE_BACKEND == "hcu" and device_type == "cuda":
+        device_type = "rocm"
+    index = 0 if device.index is None else device.index
+    return tvm_ffi.device(f"{device_type}:{index}").dlpack_device_type()
+
+
+_torch_device_for_abi = None
+
+
+def torch_device_for_abi(device: torch.device) -> Any:
+    """Pack ``torch.device`` the same way guard constant_device lowering does."""
+    global _torch_device_for_abi
+    if _torch_device_for_abi is None:
+        _torch_device_for_abi = tvm_ffi.get_global_func(
+            "trident.runtime.torch_device_for_abi", allow_missing=True
+        )
+    if _torch_device_for_abi is None:
+        return tvm_ffi.device(f"{device}")
+    return _torch_device_for_abi(f"{device}")
 
 
 def find_runtime_libraries() -> list[str]:
@@ -20,11 +56,16 @@ def find_runtime_libraries() -> list[str]:
     assert torch_library is not None, "PyTorch C extension has no library path"
     package_dir = (im.distribution("trident")._path.parent / "trident").resolve()
     libraries: list[str] = []
+    gpu_runtime = (
+        ("libTridentHcuRuntime.so", "Trident Hcu runtime")
+        if FLAGTREE_BACKEND == "hcu"
+        else ("libmlir_cuda_runtime.so", "MLIR CUDA runtime")
+    )
     # Load the FFI runtime before its generated ATen wrappers.
     for filename, description in (
         ("libTridentFFI.so", "Trident FFI Exception"),
         ("libTridentAtenFFI.so", "Trident ATen FFI"),
-        ("libmlir_cuda_runtime.so", "MLIR CUDA runtime"),
+        gpu_runtime,
     ):
         library = package_dir / "lib" / filename
         assert library.is_file(), f"missing {description} library: {library}"

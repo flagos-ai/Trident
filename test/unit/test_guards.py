@@ -8,7 +8,9 @@ from __future__ import annotations
 import ast
 import unittest
 from dataclasses import dataclass
+from unittest import mock
 
+import torch
 from torch._guards import GuardSource
 from trident.core import ir
 from trident.core.dialects import func, tvm_ffi
@@ -400,7 +402,7 @@ class DispatcherTreeTest(unittest.TestCase):
             for _ in range(2):
                 module = self._build_dispatcher(dispatcher)
                 self.assertNotIn("tvm_ffi_api.pack.size", f"{module}")
-                self.assertNotIn("tvm_ffi_api.isa", f"{module}")
+                self.assertEqual(f"{module}".count("tvm_ffi_api.isa"), 1)
                 self.assertEqual(f"{module}".count("tvm_ffi_arith.ge"), 1)
             previous = f"{module}"
             dispatcher.add(
@@ -433,6 +435,18 @@ class DispatcherTreeTest(unittest.TestCase):
                 dispatcher.add((), signature, f"run_{index}")
             self.assertEqual(len(dispatcher.children), len(signatures))
             self._build_dispatcher(dispatcher)
+
+    def test_string_signature_uses_concrete_runtime_tags(self) -> None:
+        with new_context(), ir.Location.unknown():
+            dispatcher = Root()
+            dispatcher.add((), {"value": tvm_ffi.api.StrType.get()}, "run")
+            text = f"{self._build_dispatcher(dispatcher)}"
+            for target in (
+                "!tvm_ffi_abi.raw_str",
+                "!tvm_ffi_abi.small_str",
+                "!tvm_ffi_abi.str",
+            ):
+                self.assertIn(f"is {target}", text)
 
 
 class GuardParsingTest(unittest.TestCase):
@@ -476,6 +490,14 @@ class GuardParsingTest(unittest.TestCase):
         self.assertEqual(tuple(code.priority for code in codes), (1, 1, 2, 2))
         _, _, *remaining = codes
         self.assertEqual(tuple(code.text for code in remaining), (general, other))
+
+    def test_container_length_precedes_nested_index(self) -> None:
+        nested = "L['shape'][0] == 16"
+        length = "len(L['shape']) == 0"
+        codes = parse_guards(
+            [FakeGuard("SEQUENCE_LENGTH", [nested, length], "L['shape']")]
+        )
+        self.assertEqual(tuple(code.text for code in codes), (length, nested))
 
     def test_constant_values(self) -> None:
         supported = (
@@ -677,6 +699,25 @@ class GuardParsingTest(unittest.TestCase):
         self.assertTrue(grad.expected)
         self.assertEqual(rank.expected, 4)
         self.assertEqual(attribute.attribute, "_dynamo_static_indices")
+
+
+class HcuDeviceGuardTest(unittest.TestCase):
+    def test_dlpack_device_type_for_guard_maps_cuda_to_rocm_on_hcu(self) -> None:
+        import tvm_ffi
+
+        from trident.utils import runtime as runtime_utils
+
+        device = torch.device("cuda", 0)
+        with mock.patch.object(runtime_utils, "FLAGTREE_BACKEND", "hcu"):
+            self.assertEqual(
+                runtime_utils.dlpack_device_type_for_guard(device),
+                tvm_ffi.device("rocm").dlpack_device_type(),
+            )
+        with mock.patch.object(runtime_utils, "FLAGTREE_BACKEND", ""):
+            self.assertEqual(
+                runtime_utils.dlpack_device_type_for_guard(device),
+                tvm_ffi.device("cuda").dlpack_device_type(),
+            )
 
 
 if __name__ == "__main__":

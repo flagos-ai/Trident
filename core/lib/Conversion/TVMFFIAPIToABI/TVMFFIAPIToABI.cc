@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "trident/core/Conversion/TVMFFIAPIToABI/TVMFFIAPIToABI.h" // NOLINT(misc-include-cleaner)
+#include "trident/core/Dialect/DLPack/IR/DLPackDialect.h" // NOLINT(misc-include-cleaner)
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFIDialect.h" // NOLINT(misc-include-cleaner)
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFIOps.h"
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFITypes.h"
@@ -12,6 +13,7 @@
 #include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFIOps.h"
 #include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFITypes.h"
 #include "trident/core/Dialect/TVMFFI/Support/TVMFFITypes.h"
+#include "trident/core/Utils/BranchConversion.h"
 #include <cassert>
 #include <cstdint>
 #include <llvm/ADT/STLExtras.h>
@@ -20,9 +22,10 @@
 #include <llvm/ADT/StringRef.h>
 #include <mlir/Dialect/Arith/IR/Arith.h>
 #include <mlir/Dialect/ControlFlow/IR/ControlFlow.h> // NOLINT(misc-include-cleaner)
-#include <mlir/Dialect/ControlFlow/Transforms/StructuralTypeConversions.h>
+#include <mlir/Dialect/ControlFlow/IR/ControlFlowOps.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Func/Transforms/FuncConversions.h>
+#include <mlir/Dialect/GPU/IR/GPUDialect.h> // NOLINT(misc-include-cleaner)
 #include <mlir/Dialect/SCF/IR/SCF.h>
 #include <mlir/IR/AttrTypeSubElements.h>
 #include <mlir/IR/Block.h>
@@ -593,8 +596,8 @@ void populateConvertTVMFFIAPIToABIConversionPatterns(
                                                                context);
   mlir::populateFunctionOpInterfaceTypeConversionPattern<mlir::func::FuncOp>(
       patterns, converter);
-  mlir::cf::populateCFStructuralTypeConversionsAndLegality(converter, patterns,
-                                                           target);
+  trident::populateCFStructuralTypeConversionsAndLegality(converter, patterns,
+                                                          target);
   target.addIllegalDialect<TVMFFIAPIDialect>();
   target.addDynamicallyLegalOp<tvm_ffi::monad::FailOp, tvm_ffi::monad::PureOp,
                                tvm_ffi::monad::UnpackOp>(

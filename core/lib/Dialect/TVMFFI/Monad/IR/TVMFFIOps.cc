@@ -6,6 +6,7 @@
 #include "trident/core/Dialect/TVMFFI/API/IR/TVMFFITypes.h"
 #include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFIOps.h"
 #include "trident/core/Dialect/TVMFFI/Monad/IR/TVMFFITypes.h"
+#include "trident/core/Utils/InferTypeProperties.h"
 #include <cstddef>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
@@ -120,8 +121,9 @@ bool UnpackOp::isCompatibleReturnTypes(mlir::TypeRange lhs,
 
 mlir::LogicalResult UnpackOp::inferReturnTypes(
     mlir::MLIRContext *context, std::optional<mlir::Location>,
-    mlir::ValueRange operands, mlir::DictionaryAttr, mlir::PropertyRef,
-    mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
+    mlir::ValueRange operands, mlir::DictionaryAttr,
+    trident::InferTypeProperties, mlir::RegionRange,
+    llvm::SmallVectorImpl<mlir::Type> &inferredReturnTypes) {
   if (operands.size() != 1) {
     return mlir::failure();
   }

@@ -190,6 +190,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 #undef X
              throw std::runtime_error("unsupported DLPack device type");
            })
+      .def("trident.runtime.torch_device_for_abi",
+           [](const std::string &spec) -> DLDevice {
+             return at::torchDeviceToDLDevice(c10::Device(spec));
+           })
       .def("trident.runtime.tvm_ffi_to_torch_type",
            [](DLDataType dtype) -> int32_t {
 #define X(dlpack_code, dlpack_bits, torch_fn)                                  \

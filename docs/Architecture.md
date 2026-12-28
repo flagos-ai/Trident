@@ -48,6 +48,17 @@ remain unchanged. Shared classification traits and interfaces live in `Support/`
 
 ## Frontend and symbolic values
 
+For eligible factory functions, `@trident.jit` allocates the output eagerly
+and compiles the remaining computation with the output as an argument.
+Functions that compute metadata before allocation or capture closure variables
+use the ordinary JIT path. Set `TRIDENT_ALLOC_SPLIT=0` to disable splitting.
+Set `TRIDENT_CODEGEN_DUMP_DIR` before decoration to write the generated
+functions or an unavailable marker on first use.
+
+HCU imports HIP HSACO objects with a ROCDL target and launches them through
+`libTridentHcuRuntime.so`. Tensor guards map PyTorch CUDA devices to the
+ROCm DLPack tag on this backend.
+
 `python/trident/backend.py` captures a graph and its Dynamo guards. It exports
 without running functionalization or decompositions, executes a warmup to
 populate Triton's compilation cache, and calls
@@ -55,7 +66,7 @@ populate Triton's compilation cache, and calls
 mutations; cached calls execute the compiled program. Private `tvm_ffi_api.func`
 functions hold each graph and adapt original parameters to FX inputs internally;
 the Python guard tree generates the dispatcher CFG and forwards the original pack. The Python executor converts runtime
-tensors through DLPack and reconstructs the output pytree. The semantic
+tensors through DLPack and reconstructs the output pytree from the exported output specification. The semantic
 `tvm_ffi_api.pack.func` dispatcher tries ordered specializations through a native
 execute-region state machine, selecting the first candidate whose guards match and returning its execution
 result without retrying. Automatic ownership releases rejected Exception payloads.
