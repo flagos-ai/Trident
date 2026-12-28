@@ -88,7 +88,7 @@ void bindAggregateType(nb::module_ &module, char const *className,
       [checkedGet](const std::vector<MlirType> &types,
                    MlirContext context) -> MlirType {
         DiagnosticCapture diagnostics(context);
-        const MlirType type = 
+        const MlirType type =
             checkedGet(mlirLocationUnknownGet(context),
                        static_cast<intptr_t>(types.size()), types.data());
         if (mlirTypeIsNull(type)) {
