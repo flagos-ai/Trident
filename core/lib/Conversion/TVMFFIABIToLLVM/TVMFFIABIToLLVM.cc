@@ -174,7 +174,7 @@ public:
     auto callee = utils::getOrCreateCAPI<int32_t (*)(
         void *, int64_t, const int64_t *, int32_t, void *)>(
         op->template getParentOfType<ModuleOp>(),
-        lookup ? "trident_route_lookup_v3" : "trident_route_install_v3");
+        lookup ? "trident_route_lookup" : "trident_route_install");
     if (failed(callee))
       return failure();
     auto loc = op.getLoc();
@@ -217,7 +217,7 @@ public:
   matchAndRewrite(tvm_ffi::abi::RouteReleaseOp op, OpAdaptor a,
                   mlir::ConversionPatternRewriter &b) const override {
     auto callee = utils::getOrCreateCAPI<void (*)(void *)>(
-        op->getParentOfType<mlir::ModuleOp>(), "trident_route_release_v3");
+        op->getParentOfType<mlir::ModuleOp>(), "trident_route_release");
     if (mlir::failed(callee))
       return mlir::failure();
     b.replaceOpWithNewOp<mlir::LLVM::CallOp>(op, *callee,
@@ -463,7 +463,7 @@ public:
       // host's candidate list before dereferencing the candidate pointer.
       auto query = utils::getOrCreateCAPI<int32_t (*)(
           void *, const uint16_t **, int32_t *)>(module,
-                                                 "trident_route_slot_map_v3");
+                                                 "trident_route_slot_map");
       if (failed(query))
         return failure();
       Value base = args, capacity = n;

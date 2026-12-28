@@ -17,11 +17,10 @@ static_assert(sizeof(TridentLaunchView) == 104 &&
               alignof(TridentLaunchView) == 8);
 
 extern "C" {
-int32_t trident_route_install_v3(void *, int64_t, const int64_t *, int32_t,
-                                 const TVMFFIAny *) noexcept;
-int32_t trident_route_lookup_v3(void *, int64_t, const int64_t *, int32_t,
-                                TridentLaunchView *) noexcept;
-void trident_route_release_v3(void *) noexcept;
-int32_t trident_route_slot_map_v3(void *, const uint16_t **,
-                                  int32_t *) noexcept;
+int32_t trident_route_install(void *, int64_t, const int64_t *, int32_t,
+                              const TVMFFIAny *) noexcept;
+int32_t trident_route_lookup(void *, int64_t, const int64_t *, int32_t,
+                             TridentLaunchView *) noexcept;
+void trident_route_release(void *) noexcept;
+int32_t trident_route_slot_map(void *, const uint16_t **, int32_t *) noexcept;
 }

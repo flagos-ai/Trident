@@ -466,12 +466,12 @@ trident_route_clear(void *raw) noexcept {
 }
 
 extern "C" __attribute__((visibility("default"))) int32_t
-trident_route_install_v3(void *raw, int64_t hash, const int64_t *words,
-                         int32_t count, const TVMFFIAny *recordAny) noexcept {
+trident_route_install(void *raw, int64_t hash, const int64_t *words,
+                      int32_t count, const TVMFFIAny *recordAny) noexcept {
   using namespace trident::runtime;
   if (!raw || !words || count <= 0 || !recordAny)
     return routeError("RuntimeError",
-                      "invalid arguments to trident_route_install_v3");
+                      "invalid arguments to trident_route_install");
   if (recordAny->type_index != LaunchRecordObj::RuntimeTypeIndex() ||
       !recordAny->v_obj)
     return routeError("TypeError",
@@ -503,14 +503,14 @@ trident_route_install_v3(void *raw, int64_t hash, const int64_t *words,
 }
 
 extern "C" __attribute__((visibility("default"))) int32_t
-trident_route_lookup_v3(void *raw, int64_t hash, const int64_t *words,
-                        int32_t count, TridentLaunchView *out) noexcept {
+trident_route_lookup(void *raw, int64_t hash, const int64_t *words,
+                     int32_t count, TridentLaunchView *out) noexcept {
   using namespace trident::runtime;
   if (out)
     *out = {};
   if (!raw || !words || count <= 0 || !out)
     return routeError("RuntimeError",
-                      "invalid arguments to trident_route_lookup_v3");
+                      "invalid arguments to trident_route_lookup");
   try {
     auto *state = static_cast<FunctionRouteState *>(raw);
     if (state->expected_count >= 0 && state->expected_count != count)
@@ -545,17 +545,17 @@ trident_route_lookup_v3(void *raw, int64_t hash, const int64_t *words,
 }
 
 extern "C" __attribute__((visibility("default"))) void
-trident_route_release_v3(void *owned) noexcept {
+trident_route_release(void *owned) noexcept {
   if (owned)
     TVMFFIObjectDecRef(owned);
 }
 
 extern "C" __attribute__((visibility("default"))) int32_t
-trident_route_slot_map_v3(void *owned, const uint16_t **slots,
-                          int32_t *count) noexcept {
+trident_route_slot_map(void *owned, const uint16_t **slots,
+                       int32_t *count) noexcept {
   if (!owned || !slots || !count)
     return routeError("RuntimeError",
-                      "invalid arguments to trident_route_slot_map_v3");
+                      "invalid arguments to trident_route_slot_map");
   auto *entry = static_cast<trident::runtime::RouteEntryObj *>(owned);
   if (entry->record->abi_id != -1)
     return routeError("TypeError", "expected indexed launch record");

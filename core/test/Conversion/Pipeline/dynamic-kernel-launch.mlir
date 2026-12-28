@@ -34,7 +34,7 @@
 // CHECK: llvm.mlir.constant(1099511628211 : i64)
 // CHECK: llvm.xor
 // CHECK: llvm.mul
-// CHECK: llvm.call @trident_route_lookup_v3
+// CHECK: llvm.call @trident_route_lookup
 // CHECK-NEXT: %[[ADDRESS:[0-9]+]] = llvm.getelementptr {{.*}}[0, 0]
 // CHECK-NEXT: %[[ENTRY:[0-9]+]] = llvm.load %[[ADDRESS]]
 // CHECK-NEXT: %[[FNADDR:[0-9]+]] = llvm.getelementptr {{.*}}[0, 1]
@@ -42,14 +42,14 @@
 // CHECK: %[[DEVICEADDR:[0-9]+]] = llvm.getelementptr {{.*}}[0, 12]
 // CHECK-NEXT: %[[EXPECTED:[0-9]+]] = llvm.load %[[DEVICEADDR]]
 // CHECK-DAG: llvm.icmp "eq" %{{.*}}, %[[EXPECTED]]
-// CHECK-DAG: llvm.call @trident_route_slot_map_v3(%[[ENTRY]]
+// CHECK-DAG: llvm.call @trident_route_slot_map(%[[ENTRY]]
 // CHECK-DAG: llvm.call @TVMFFIEnvGetStream
 // CHECK-DAG: llvm.call @mgpuLaunchKernel(%[[FUNCTION]],
 // CHECK-DAG: llvm.call @mgpuLaunchClusterKernel(%[[FUNCTION]],
-// CHECK-DAG: llvm.call @trident_route_release_v3(%[[ENTRY]]
-// CHECK-NOT: llvm.call @trident_route_release_v3
+// CHECK-DAG: llvm.call @trident_route_release(%[[ENTRY]]
+// CHECK-NOT: llvm.call @trident_route_release
 // CHECK-DAG: llvm.func @__tvm_ffi_install_dynamic(
-// CHECK-DAG: llvm.call @trident_route_install_v3
+// CHECK-DAG: llvm.call @trident_route_install
 // CHECK-DAG: llvm.func @__tvm_ffi_clear_dynamic(
 // CHECK-DAG: llvm.call @trident_route_clear
 
