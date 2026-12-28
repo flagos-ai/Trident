@@ -29,7 +29,7 @@ void bindSimpleType(nb::module_ &module, char const *className, GetFn getType,
 NB_MODULE(_tvm_ffi_abi, module) {
   module.doc() = "TVM FFI ABI dialect bindings";
 #define BIND_GENERIC_TYPE(Name)                                                \
-  bindSimpleType(module, #Name "Type", mlirTVMFFIABI##Name##TypeGet,          \
+  bindSimpleType(module, #Name "Type", mlirTVMFFIABI##Name##TypeGet,           \
                  mlirTypeIsATVMFFIABI##Name##Type,                             \
                  mlirTVMFFIABI##Name##TypeGetTypeID)
 

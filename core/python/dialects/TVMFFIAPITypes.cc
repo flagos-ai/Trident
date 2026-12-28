@@ -26,9 +26,7 @@ public:
   explicit DiagnosticCapture(MlirContext context)
       : context(context), handler(mlirContextAttachDiagnosticHandler(
                               context, handle, this, nullptr)) {}
-  ~DiagnosticCapture() {
-    mlirContextDetachDiagnosticHandler(context, handler);
-  }
+  ~DiagnosticCapture() { mlirContextDetachDiagnosticHandler(context, handler); }
 
   std::string const &message() const { return diagnostics; }
 
@@ -90,16 +88,15 @@ void bindAggregateType(nb::module_ &module, char const *className,
       [checkedGet](const std::vector<MlirType> &types,
                    MlirContext context) -> MlirType {
         DiagnosticCapture diagnostics(context);
-        const MlirType type = checkedGet(
-            mlirLocationUnknownGet(context), static_cast<intptr_t>(types.size()),
-            types.data());
+        const MlirType type = 
+            checkedGet(mlirLocationUnknownGet(context),
+                       static_cast<intptr_t>(types.size()), types.data());
         if (mlirTypeIsNull(type)) {
           throw nb::value_error(diagnostics.message().c_str());
         }
         return type;
       },
-      nb::arg("types"), nb::kw_only(),
-      nb::arg("context").none() = nb::none());
+      nb::arg("types"), nb::kw_only(), nb::arg("context").none() = nb::none());
   typeClass.def_property_readonly(
       "types", [getNumTypes, getType](MlirType type) -> nb::tuple {
         nb::list members;
@@ -116,7 +113,7 @@ void bindAggregateType(nb::module_ &module, char const *className,
 NB_MODULE(_tvm_ffi_api, module) {
   module.doc() = "TVM FFI API dialect bindings";
 #define BIND_GENERIC_TYPE(Name)                                                \
-  bindSimpleType(module, #Name "Type", mlirTVMFFIAPI##Name##TypeGet,          \
+  bindSimpleType(module, #Name "Type", mlirTVMFFIAPI##Name##TypeGet,           \
                  mlirTypeIsATVMFFIAPI##Name##Type,                             \
                  mlirTVMFFIAPI##Name##TypeGetTypeID)
 
@@ -129,16 +126,14 @@ NB_MODULE(_tvm_ffi_api, module) {
 #undef BIND_GENERIC_TYPE
 
   bindArrayType(module);
-  bindAggregateType(module, "TupleType", mlirTVMFFIAPITupleTypeGetChecked,
-                    mlirTVMFFIAPITupleTypeGetNumTypes,
-                    mlirTVMFFIAPITupleTypeGetType,
-                    mlirTypeIsATVMFFIAPITupleType,
-                    mlirTVMFFIAPITupleTypeGetTypeID);
-  bindAggregateType(module, "UnionType", mlirTVMFFIAPIUnionTypeGetChecked,
-                    mlirTVMFFIAPIUnionTypeGetNumTypes,
-                    mlirTVMFFIAPIUnionTypeGetType,
-                    mlirTypeIsATVMFFIAPIUnionType,
-                    mlirTVMFFIAPIUnionTypeGetTypeID);
+  bindAggregateType(
+      module, "TupleType", mlirTVMFFIAPITupleTypeGetChecked,
+      mlirTVMFFIAPITupleTypeGetNumTypes, mlirTVMFFIAPITupleTypeGetType,
+      mlirTypeIsATVMFFIAPITupleType, mlirTVMFFIAPITupleTypeGetTypeID);
+  bindAggregateType(
+      module, "UnionType", mlirTVMFFIAPIUnionTypeGetChecked,
+      mlirTVMFFIAPIUnionTypeGetNumTypes, mlirTVMFFIAPIUnionTypeGetType,
+      mlirTypeIsATVMFFIAPIUnionType, mlirTVMFFIAPIUnionTypeGetTypeID);
 
   module.def(
       "register_dialect",

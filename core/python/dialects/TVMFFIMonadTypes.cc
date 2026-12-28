@@ -22,9 +22,7 @@ public:
   explicit DiagnosticCapture(MlirContext context)
       : context(context), handler(mlirContextAttachDiagnosticHandler(
                               context, handle, this, nullptr)) {}
-  ~DiagnosticCapture() {
-    mlirContextDetachDiagnosticHandler(context, handler);
-  }
+  ~DiagnosticCapture() { mlirContextDetachDiagnosticHandler(context, handler); }
 
   std::string const &message() const { return diagnostics; }
 

@@ -41,7 +41,8 @@ def ConvertTVMFFIABIToGPU
   let dependentDialects = ["mlir::LLVM::LLVMDialect",
                            "mlir::arith::ArithDialect",
                            "mlir::cf::ControlFlowDialect",
-                           "mlir::func::FuncDialect", "mlir::gpu::GPUDialect",
+                           "mlir::func::FuncDialect",
+                           "mlir::gpu::GPUDialect",
                            "mlir::scf::SCFDialect",
                            "trident::dlpack::DLPackDialect",
                            "trident::tvm_ffi::abi::TVMFFIABIDialect"];
