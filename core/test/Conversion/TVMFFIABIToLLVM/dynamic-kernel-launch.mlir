@@ -6,14 +6,14 @@
 // CHECK-DAG: llvm.func @mgpuLaunchKernel(!llvm.ptr, i64, i64, i64, i64, i64, i64, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64)
 // CHECK-DAG: llvm.func @mgpuLaunchClusterKernel(!llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64)
 // CHECK-LABEL: func.func @route(
-// CHECK: llvm.call @trident_route_install_v3
+// CHECK: llvm.call @trident_route_install
 // CHECK: %[[VIEW:.*]] = llvm.alloca %{{.*}} x !llvm.struct<(ptr, ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64)>
-// CHECK: llvm.call @trident_route_lookup_v3({{.*}}, %[[VIEW]])
+// CHECK: llvm.call @trident_route_lookup({{.*}}, %[[VIEW]])
 // CHECK: %[[ADDR:.*]] = llvm.getelementptr %[[VIEW]][0, 0]
 // CHECK: %[[LEASE:.*]] = llvm.load %[[ADDR]]
 // CHECK-COUNT-11: llvm.getelementptr %[[VIEW]]
 // CHECK: llvm.getelementptr %[[VIEW]][0, 12]
-// CHECK: llvm.call @trident_route_release_v3(%[[LEASE]])
+// CHECK: llvm.call @trident_route_release(%[[LEASE]])
 func.func @route(%hash: i64, %w: i64, %record: !tvm_ffi_abi.any) -> i32 {
   %map = tvm_ffi_abi.function_route.get "site" : !tvm_ffi_abi.route_map_ref
   %install = tvm_ffi_abi.route.install_record %map, %hash, %record, %w : (!tvm_ffi_abi.route_map_ref, i64, !tvm_ffi_abi.any, i64) -> i32
@@ -60,7 +60,7 @@ func.func @launch(%fn: !llvm.ptr, %g: i64, %b: i64, %c: i64, %s: i32, %k: i64, %
 
 // CHECK-LABEL: func.func @indexed(
 // CHECK: llvm.intr.stacksave
-// CHECK: llvm.call @trident_route_slot_map_v3
+// CHECK: llvm.call @trident_route_slot_map
 // CHECK: llvm.cond_br
 // CHECK: llvm.zext %{{.*}} : i32 to i64
 // CHECK: %[[COUNT:.*]] = llvm.add
