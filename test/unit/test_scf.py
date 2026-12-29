@@ -38,7 +38,9 @@ class SCFTest(unittest.TestCase):
                     ir.Location.unknown(),
                 ):
                     module = ir.Module.create()
-                    result_types = [ir.IntegerType.get_signless(1)] if has_result else []
+                    result_types = (
+                        [ir.IntegerType.get_signless(1)] if has_result else []
+                    )
                     with ir.InsertionPoint(module.body):
                         function = func.FuncOp("test", ([], result_types))
                     with ir.InsertionPoint(function.add_entry_block()):
