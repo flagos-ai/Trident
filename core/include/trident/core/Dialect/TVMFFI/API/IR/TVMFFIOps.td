@@ -546,7 +546,7 @@ def TVMFFIAPI_DynamicIndexedKernelLaunchOp
 
 def TVMFFIAPI_LoadKernelEntryOp : TVMFFIAPI_Op<"load_kernel_entry"> {
   let arguments = (ins TVMFFIAPI_AnyValue:$binary, TVMFFIAPI_AnyValue:$name,
-                       I64:$device, I64:$arch);
+      I64:$device, I64:$arch);
   let results = (outs I32:$status, TVMFFIAPI_AnyValue:$entry);
   let assemblyFormat =
       "operands attr-dict `:` functional-type(operands, results)";

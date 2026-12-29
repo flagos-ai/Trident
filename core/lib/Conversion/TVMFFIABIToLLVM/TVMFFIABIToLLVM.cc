@@ -1090,11 +1090,10 @@ public:
     mlir::populateReturnOpTypeConversionPattern(patterns, typeConverter);
     trident::populateCFStructuralTypeConversionsAndLegality(typeConverter,
                                                             patterns, target);
-    target
-        .addLegalDialect<mlir::BuiltinDialect, mlir::LLVM::LLVMDialect,
-                         mlir::arith::ArithDialect,
-                         mlir::cf::ControlFlowDialect, mlir::func::FuncDialect,
-                         mlir::scf::SCFDialect>();
+    target.addLegalDialect<mlir::BuiltinDialect, mlir::LLVM::LLVMDialect,
+                           mlir::arith::ArithDialect,
+                           mlir::cf::ControlFlowDialect,
+                           mlir::func::FuncDialect, mlir::scf::SCFDialect>();
     target.addDynamicallyLegalOp<mlir::arith::SelectOp>(
         [&](mlir::arith::SelectOp op) -> bool {
           return typeConverter.isLegal(op.getOperation());
