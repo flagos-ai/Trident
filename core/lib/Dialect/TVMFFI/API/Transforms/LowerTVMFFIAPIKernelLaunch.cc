@@ -430,16 +430,15 @@ public:
               adaptor.getLaunchKind(), adaptor.getExpectedDevice(), operands)
               .getStatus();
     } else {
-      status =
-          abi::DynamicNativeKernelLaunchOp::create(
-              rewriter, loc, rewriter.getI32Type(), adaptor.getFunction(),
-              adaptor.getGridSizeX(), adaptor.getGridSizeY(),
-              adaptor.getGridSizeZ(), adaptor.getBlockSizeX(),
-              adaptor.getBlockSizeY(), adaptor.getBlockSizeZ(),
-              adaptor.getClusterSizeX(), adaptor.getClusterSizeY(),
-              adaptor.getClusterSizeZ(), shared, adaptor.getLaunchKind(),
-              adaptor.getExpectedDevice(), operands)
-              .getStatus();
+      status = abi::DynamicNativeKernelLaunchOp::create(
+                   rewriter, loc, rewriter.getI32Type(), adaptor.getFunction(),
+                   adaptor.getGridSizeX(), adaptor.getGridSizeY(),
+                   adaptor.getGridSizeZ(), adaptor.getBlockSizeX(),
+                   adaptor.getBlockSizeY(), adaptor.getBlockSizeZ(),
+                   adaptor.getClusterSizeX(), adaptor.getClusterSizeY(),
+                   adaptor.getClusterSizeZ(), shared, adaptor.getLaunchKind(),
+                   adaptor.getExpectedDevice(), operands)
+                   .getStatus();
     }
     for (auto name :
          {"trident.supports_cluster", "trident.supports_set_default_device"})
@@ -448,8 +447,8 @@ public:
     auto zero = mlir::arith::ConstantIntOp::create(rewriter, loc, 0, 32);
     auto ok = mlir::arith::CmpIOp::create(
         rewriter, loc, mlir::arith::CmpIPredicate::eq, status, zero);
-    auto checked = mlir::scf::IfOp::create(rewriter, loc, op->getResultTypes(),
-                                           ok, true);
+    auto checked =
+        mlir::scf::IfOp::create(rewriter, loc, op->getResultTypes(), ok, true);
     if (branch)
       mlir::scf::YieldOp::create(rewriter, loc, checked.getResults());
     else
