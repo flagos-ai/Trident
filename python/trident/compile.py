@@ -8,6 +8,7 @@ from typing import ParamSpec, TypeVar, cast, overload
 
 from .backend import TridentGraphModule
 from .codegen import alloc_split_enabled, codegen_dump_dir, try_alloc_split_codegen
+from .codegen.source import strip_libentry
 from .codegen.wrapper import bind_alloc_split_public, bind_no_alloc_split_dump
 
 P = ParamSpec("P")
@@ -15,6 +16,8 @@ R = TypeVar("R")
 
 
 def compile(fn: Callable[P, R]) -> Callable[P, R]:
+    fn = cast(Callable[P, R], strip_libentry(fn))
+
     def f(*args: P.args, **kwargs: P.kwargs) -> R:
         gm: TridentGraphModule = TridentGraphModule(fn)
         gm.compile(*args, **kwargs)
@@ -45,6 +48,7 @@ def jit(
     if fn is None:
         return lambda decorated_fn: jit(decorated_fn, dynamic=dynamic)
 
+    fn = cast(Callable[P, R], strip_libentry(fn))
     split = try_alloc_split_codegen(fn) if alloc_split_enabled() else None
     if split is not None:
         kernel = TridentGraphModule(split.kernel_fn, dynamic=dynamic)
