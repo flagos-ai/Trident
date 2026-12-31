@@ -1,4 +1,4 @@
-// RUN: sed 's/^module {/module attributes {trident.cuda = false, trident.supports_cluster = false, trident.supports_set_default_device = false} {/' %s | trident-core-opt --trident-lowering-pipeline --verify-each | FileCheck %s --check-prefix=MINIMAL --implicit-check-not=mgpuSetDefaultDevice --implicit-check-not=mgpuLaunchClusterKernel
+// RUN: sed 's/^module {/module attributes {trident.supports_cluster = false, trident.supports_set_default_device = false} {/' %s | trident-core-opt --trident-lowering-pipeline --verify-each | FileCheck %s --check-prefix=MINIMAL --implicit-check-not=mgpuSetDefaultDevice --implicit-check-not=mgpuLaunchClusterKernel
 // MINIMAL: llvm.call @mgpuLaunchKernel(
 // MINIMAL: llvm.call @mgpuModuleLoad(
 // MINIMAL: llvm.call @mgpuModuleGetFunction(
