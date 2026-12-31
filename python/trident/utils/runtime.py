@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
-import importlib.metadata as im
 from typing import Any
 
 import torch
 import tvm_ffi
+
+from .. import _runtime_library_dir
 
 try:
     from triton._flagtree_backend import FLAGTREE_BACKEND
@@ -54,7 +55,7 @@ def find_runtime_libraries() -> list[str]:
     """
     torch_library: str | None = torch._C.__file__
     assert torch_library is not None, "PyTorch C extension has no library path"
-    package_dir = (im.distribution("trident")._path.parent / "trident").resolve()
+    package_dir = _runtime_library_dir()
     libraries: list[str] = []
     gpu_runtime = (
         ("libTridentHcuRuntime.so", "Trident Hcu runtime")
@@ -67,7 +68,7 @@ def find_runtime_libraries() -> list[str]:
         ("libTridentAtenFFI.so", "Trident ATen FFI"),
         gpu_runtime,
     ):
-        library = package_dir / "lib" / filename
+        library = package_dir / filename
         assert library.is_file(), f"missing {description} library: {library}"
         libraries.append(f"{library}")
     return [

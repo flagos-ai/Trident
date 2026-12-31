@@ -8,8 +8,8 @@ from collections.abc import Callable
 from types import FunctionType
 from typing import Any
 
-from trident.backend import TridentGraphModule
-from trident.codegen.alloc_split import (
+from ..backend import TridentGraphModule
+from ..codegen.alloc_split import (
     AllocSplitResult,
     codegen_dump_dir,
     dump_alloc_split,

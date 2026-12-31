@@ -10,8 +10,8 @@ from typing import Any
 import torch
 import tvm_ffi as runtime
 
-from trident.core import ir
-from trident.core.dialects import tvm_ffi
+from ..core import ir
+from ..core.dialects import tvm_ffi
 
 _NUMERIC_SCALAR_TYPES = (
     tvm_ffi.abi.BoolType,

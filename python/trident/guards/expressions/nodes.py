@@ -12,12 +12,12 @@ from typing import TYPE_CHECKING, Final, Literal
 import torch
 from typing_extensions import override
 
-from trident.core import ir
-from trident.core.dialects import scf, tvm_ffi
-from trident.utils.monad import BindScope, pure
-from trident.utils.scf import if_op
-from trident.utils.types import value_type
-from trident.utils.values import (
+from ...core import ir
+from ...core.dialects import scf, tvm_ffi
+from ...utils.monad import BindScope, pure
+from ...utils.types import value_type
+from ...utils.scf import if_op
+from ...utils.values import (
     arithmetic,
     constant,
     equal,

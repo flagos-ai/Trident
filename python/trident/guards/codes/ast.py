@@ -9,10 +9,10 @@ from typing import Final
 
 from typing_extensions import Self, override
 
-from trident.core import ir
-from trident.core.dialects import tvm_ffi
-from trident.utils.guards import input_path
-from trident.utils.monad import BindScope
+from ...core import ir
+from ...core.dialects import tvm_ffi
+from ...utils.guards import input_path
+from ...utils.monad import BindScope
 
 from ..expressions.lowering import ExpressionContext
 from ..expressions.nodes import Expression, UnsupportedExpression

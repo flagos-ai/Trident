@@ -9,7 +9,7 @@ import ast
 
 import torch
 
-from trident.utils.guards import input_path
+from ...utils.guards import input_path
 
 from .nodes import (
     BaseExpression,

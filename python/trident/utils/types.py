@@ -10,8 +10,8 @@ from typing import Any
 
 import torch
 
-from trident.core import ir
-from trident.core.dialects import tvm_ffi
+from ..core import ir
+from ..core.dialects import tvm_ffi
 
 
 def array_type(types: Sequence[ir.Type]) -> tvm_ffi.api.ArrayType:

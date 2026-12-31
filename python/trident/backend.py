@@ -28,18 +28,18 @@ from torch.export.graph_signature import (
 )
 from torch.utils import _pytree as pytree
 
-from trident.core import (
+from .core import (
     ir,
     passmanager,
     register_all_dialects,
     register_all_passes,
 )
-from trident.core.dialects import tvm_ffi
-from trident.core.dialects.transform import interpreter as transform_interpreter
-from trident.core.execution_engine import ExecutionEngine
-from trident.ffi import Exception
-from trident.utils.runtime import find_runtime_libraries, torch_device_for_abi
-from trident.utils.types import array_type, value_type
+from .core.dialects import tvm_ffi
+from .core.dialects.transform import interpreter as transform_interpreter
+from .core.execution_engine import ExecutionEngine
+from .ffi import Exception
+from .utils.runtime import find_runtime_libraries, torch_device_for_abi
+from .utils.types import array_type, value_type
 
 from . import pytree as _pytree  # noqa: F401 - Register scalar nodes before export.
 from .guards import parse_guards

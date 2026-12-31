@@ -15,3 +15,10 @@ wheels/
 .clangd
 .python-version
 uv.lock
+
+# Native build results of the Python package. They appear next to the sources
+# as directories (standalone editable installs) or as links to a host project's
+# build tree (when built as part of FlagTree), hence no trailing slash.
+python/trident/core
+python/trident/ffi
+python/trident/lib

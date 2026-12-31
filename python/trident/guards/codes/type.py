@@ -8,8 +8,8 @@ import re
 
 from typing_extensions import Self, override
 
-from trident.core import ir
-from trident.utils.values import constant
+from ...core import ir
+from ...utils.values import constant
 
 from ..scope import Scope
 from .base import GuardCode

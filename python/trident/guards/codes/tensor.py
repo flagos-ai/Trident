@@ -13,11 +13,11 @@ import torch
 import tvm_ffi as runtime
 from typing_extensions import Self, override
 
-from trident.core import ir
-from trident.core.dialects import arith, tvm_ffi
-from trident.utils.guards import input_path
-from trident.utils.runtime import dlpack_device_type_for_guard
-from trident.utils.values import constant, equal
+from ...core import ir
+from ...core.dialects import arith, tvm_ffi
+from ...utils.guards import input_path
+from ...utils.runtime import dlpack_device_type_for_guard
+from ...utils.values import constant, equal
 
 from ..scope import Scope
 from .base import GuardCode

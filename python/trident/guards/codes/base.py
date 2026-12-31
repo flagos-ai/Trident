@@ -10,8 +10,8 @@ from typing import Final
 
 from typing_extensions import Self
 
-from trident.core import ir
-from trident.utils.monad import pure
+from ...core import ir
+from ...utils.monad import pure
 
 from ..scope import Scope
 

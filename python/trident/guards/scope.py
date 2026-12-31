@@ -6,10 +6,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Final
 
-from trident.core import ir
-from trident.core.dialects import tvm_ffi
-from trident.utils.containers import container_read
-from trident.utils.monad import pure
+from ..core import ir
+from ..core.dialects import tvm_ffi
+from ..utils.containers import container_read
+from ..utils.monad import pure
 
 
 class Scope:

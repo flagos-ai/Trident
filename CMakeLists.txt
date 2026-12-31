@@ -14,12 +14,39 @@ if("$ENV{FLAGTREE_BACKEND}" STREQUAL "hcu")
   set(_TRIDENT_ENABLE_CUDA_RUNNER OFF)
 endif()
 
+# LLVM/MLIR resolution.
+#
+# Dedicated ``TRIDENT_*`` variables take precedence so that a host project can
+# select the LLVM/MLIR tree for Trident explicitly, independently of the
+# ``LLVM_SYSPATH`` convention it may use for itself. The environment variable
+# is only consulted when Trident is configured on its own.
+if(NOT DEFINED TRIDENT_MLIR_ROOT AND DEFINED ENV{TRIDENT_MLIR_ROOT})
+  set(TRIDENT_MLIR_ROOT "$ENV{TRIDENT_MLIR_ROOT}")
+endif()
+if(NOT DEFINED TRIDENT_LLVM_SYSPATH AND DEFINED ENV{TRIDENT_LLVM_SYSPATH})
+  set(TRIDENT_LLVM_SYSPATH "$ENV{TRIDENT_LLVM_SYSPATH}")
+endif()
+
+set(TRIDENT_LLVM_SYSPATH "${TRIDENT_LLVM_SYSPATH}" CACHE PATH
+    "LLVM/MLIR installation used to build Trident (takes precedence over LLVM_SYSPATH)")
+set(TRIDENT_MLIR_ROOT "${TRIDENT_MLIR_ROOT}" CACHE PATH
+    "MLIR installation used to build Trident (takes precedence over TRIDENT_LLVM_SYSPATH)")
+
 set(LLVM_SYSPATH "$ENV{LLVM_SYSPATH}" CACHE PATH
     "Path to system LLVM installation")
 
-if(NOT MLIR_ROOT AND LLVM_SYSPATH)
+if(NOT MLIR_ROOT AND TRIDENT_MLIR_ROOT)
+  set(MLIR_ROOT "${TRIDENT_MLIR_ROOT}")
+elseif(NOT MLIR_ROOT AND TRIDENT_LLVM_SYSPATH)
+  set(MLIR_ROOT "${TRIDENT_LLVM_SYSPATH}")
+elseif(NOT MLIR_ROOT AND LLVM_SYSPATH)
   set(MLIR_ROOT "${LLVM_SYSPATH}")
 endif()
+
+# Python package the built ``core`` bindings are imported from. It is forwarded
+# to the core project, which compiles it into the extensions.
+set(TRIDENT_PYTHON_PACKAGE_PREFIX "trident" CACHE STRING
+    "Python package containing the generated MLIR bindings (default: trident)")
 
 find_package(MLIR QUIET CONFIG)
 
@@ -75,6 +102,7 @@ ExternalProject_Add(
              -DLLVM_DIR=${LLVM_DIR}
              -DLLVM_ENABLE_LLD=${LLVM_ENABLE_LLD}
              -DMLIR_DIR=${MLIR_DIR}
+             -DTRIDENT_PYTHON_PACKAGE_PREFIX=${TRIDENT_PYTHON_PACKAGE_PREFIX}
              -DPYTHON_EXECUTABLE=${PYTHON_EXECUTABLE}
              -DPython3_EXECUTABLE=${Python3_EXECUTABLE}
              -DPython3_FIND_VIRTUALENV=ONLY
