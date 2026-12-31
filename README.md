@@ -13,8 +13,8 @@ The repository contains:
 ## Current Status
 
 - Build system is wired through `scikit-build-core` + CMake.
-- LLVM/MLIR can be supplied from a local installation or fetched and built as an
-  external project.
+- LLVM/MLIR is supplied from an existing installation (`MLIR_ROOT`,
+  `TRIDENT_MLIR_ROOT` or `LLVM_SYSPATH`); Trident does not build LLVM.
 - Python extension artifacts are installed directly under `trident/` in wheel/editable builds.
 
 ## Repository Layout
@@ -63,8 +63,9 @@ CC=clang CXX=clang++ uv pip install -ve . \
 	-Ccmake.define.CMAKE_EXPORT_COMPILE_COMMANDS=ON
 ```
 
-Set `MLIR_ROOT` to use an existing LLVM/MLIR installation. CMake searches for
-MLIR and fetches and builds the pinned revision if none is found.
+Trident is built against an existing LLVM/MLIR installation and does not build
+LLVM itself. Set `MLIR_ROOT` (or `TRIDENT_MLIR_ROOT`) to point at one; the
+configuration fails with a message if CMake cannot find MLIR.
 
 Alternatively, set the `LLVM_SYSPATH` environment variable used by Triton. It
 is used as the MLIR package root when `MLIR_ROOT` is not set:
@@ -169,5 +170,5 @@ Source files in this repository use MIT SPDX headers (`SPDX-License-Identifier: 
 ## Notes
 
 - GPU/CUDA availability is expected by the provided examples/tests.
-- Initial builds can take a long time because LLVM/MLIR is
-	built/fetched as dependencies.
+- Initial builds can take a long time because the MLIR dialects and the
+	Python bindings are compiled from source.
