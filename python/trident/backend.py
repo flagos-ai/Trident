@@ -527,7 +527,15 @@ class TridentGraphModule:
                 if tuner is not None and hasattr(tuner, name):
                     setattr(tuner, name, empty)
         torch._dynamo.reset()
-        self._dispatcher.add(parse_guards(gs), input_types, main_func_name)
+        guards = {
+            code.key: code
+            for code in (*parse_guards(gs), *importer.specialization_guards)
+        }
+        self._dispatcher.add(
+            tuple(sorted(guards.values(), key=lambda code: code.priority)),
+            input_types,
+            main_func_name,
+        )
         self._sub_modules.append(importer.module)
         self.stub_compile()
         gc.collect()
