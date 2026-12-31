@@ -7,6 +7,8 @@ import unittest
 
 from trident.codegen.source import (
     bind_unwrapped_triton_kernels,
+    strip_libentry_decorators_from_source,
+    try_libentry_strip_codegen,
     unwrap_libentry_kernel,
 )
 
@@ -23,6 +25,25 @@ class _FakeLibEntry:
 
 def _launch(kernel: object) -> object:
     return kernel
+
+
+def libentry():
+    def decorator(fn):
+        wrapped = _FakeLibEntry(fn)
+        wrapped.fn = fn
+        wrapped.jit_function = fn
+        return wrapped
+
+    return decorator
+
+
+@libentry()
+def _TEST_DUMP_KERNEL(x):
+    return x
+
+
+def _launch_dump_kernel(x):
+    return _TEST_DUMP_KERNEL(x)
 
 
 class UnwrapLibentryTest(unittest.TestCase):
@@ -52,6 +73,32 @@ class UnwrapLibentryTest(unittest.TestCase):
                 globals_.pop("_TEST_LIBENTRY_KERNEL", None)
             else:
                 globals_["_TEST_LIBENTRY_KERNEL"] = previous
+
+    def test_strip_libentry_decorators_from_source(self) -> None:
+        source = (
+            "@libentry()\n"
+            "@triton.jit\n"
+            "def embedding_kernel(x):\n"
+            "    return x\n"
+        )
+        stripped = strip_libentry_decorators_from_source(source)
+        self.assertNotIn("libentry", stripped)
+        self.assertIn("@triton.jit", stripped)
+        self.assertIn("def embedding_kernel", stripped)
+
+    def test_codegen_executes_kernel_without_libentry(self) -> None:
+        generated = try_libentry_strip_codegen(_launch_dump_kernel)
+        self.assertIsNotNone(generated)
+        assert generated is not None
+        self.assertNotIn("@libentry", generated.dump_source)
+        self.assertIn("def _TEST_DUMP_KERNEL", generated.dump_source)
+        self.assertIn("def _launch_dump_kernel", generated.dump_source)
+        self.assertIsInstance(_TEST_DUMP_KERNEL, _FakeLibEntry)
+        self.assertTrue(callable(generated.fn.__globals__["_TEST_DUMP_KERNEL"]))
+        self.assertNotIsInstance(
+            generated.fn.__globals__["_TEST_DUMP_KERNEL"], _FakeLibEntry
+        )
+        self.assertEqual(generated.fn(3), 3)
 
 
 if __name__ == "__main__":

@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import ast
 import inspect
+import os
+import tempfile
 import textwrap
 from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 from types import FunctionType
 from typing import Any
 
@@ -133,3 +137,136 @@ def bind_unwrapped_triton_kernels(fn: Callable[..., Any]) -> Callable[..., Any]:
     rebuilt.__qualname__ = fn.__qualname__
     rebuilt.__doc__ = fn.__doc__
     return rebuilt
+
+
+def python_function_for_kernel(obj: Any) -> Callable[..., Any] | None:
+    """Walk LibEntry / JITFunction wrappers down to the original Python function."""
+    current: Any = obj
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        if inspect.isfunction(current):
+            return current
+        seen.add(id(current))
+        current = getattr(current, "fn", None)
+    return None
+
+
+def strip_libentry_decorators_from_source(source: str) -> str:
+    """Remove ``@libentry`` decorator lines while keeping the rest of the source."""
+    dedented = textwrap.dedent(source)
+    try:
+        module = ast.parse(dedented)
+    except SyntaxError:
+        return dedented
+    function = next(
+        (
+            node
+            for node in module.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ),
+        None,
+    )
+    if function is None:
+        return dedented
+    drop: set[int] = set()
+    for decorator in function.decorator_list:
+        if not _is_libentry_decorator(decorator):
+            continue
+        start = decorator.lineno
+        end = decorator.end_lineno or decorator.lineno
+        drop.update(range(start, end + 1))
+    if not drop:
+        return dedented
+    lines = dedented.splitlines(keepends=True)
+    return "".join(
+        line for index, line in enumerate(lines, start=1) if index not in drop
+    )
+
+
+def _copy_function(
+    fn: Callable[..., Any], globals_: dict[str, Any]
+) -> Callable[..., Any]:
+    rebuilt = FunctionType(
+        fn.__code__,
+        globals_,
+        fn.__name__,
+        fn.__defaults__,
+        fn.__closure__,
+    )
+    rebuilt.__kwdefaults__ = fn.__kwdefaults__
+    rebuilt.__annotations__ = dict(getattr(fn, "__annotations__", {}))
+    rebuilt.__dict__.update(fn.__dict__)
+    rebuilt.__module__ = fn.__module__
+    rebuilt.__qualname__ = fn.__qualname__
+    rebuilt.__doc__ = fn.__doc__
+    return rebuilt
+
+
+@dataclass(frozen=True)
+class LibentryStripResult:
+    original_name: str
+    fn: Callable[..., Any]
+    dump_source: str
+    kernel_sources: tuple[str, ...]
+
+
+def _codegen_kernel_path(module_name: str, kernel_name: str) -> Path:
+    """Triton ``@jit`` requires the kernel to live in a real Python file."""
+    root = Path(tempfile.gettempdir()) / "trident-codegen"
+    root.mkdir(parents=True, exist_ok=True)
+    safe_module = module_name.replace(".", "_")
+    return root / f"{safe_module}_{kernel_name}.py"
+
+
+def try_libentry_strip_codegen(
+    fn: Callable[..., Any],
+) -> LibentryStripResult | None:
+    """Codegen referenced Triton kernels without ``@libentry``, then rebind ``fn``.
+
+    The generated kernels are executed from source so tracing sees plain
+    ``@triton.jit`` functions. Original module globals stay unchanged.
+    """
+    if not inspect.isfunction(fn) or fn.__closure__:
+        return None
+    rebuilt_kernels: dict[str, Any] = {}
+    kernel_sources: list[str] = []
+    seen: set[str] = set()
+    for name in fn.__code__.co_names:
+        if name in seen or name not in fn.__globals__:
+            continue
+        seen.add(name)
+        py_fn = python_function_for_kernel(fn.__globals__[name])
+        if py_fn is None:
+            continue
+        try:
+            raw = inspect.getsource(py_fn)
+        except (OSError, TypeError):
+            continue
+        stripped = strip_libentry_decorators_from_source(raw)
+        if stripped == textwrap.dedent(raw):
+            continue
+        kernel_path = _codegen_kernel_path(py_fn.__module__, py_fn.__name__)
+        kernel_path.write_text(stripped, encoding="utf-8")
+        namespace = dict(py_fn.__globals__)
+        exec(  # noqa: S102
+            compile(stripped, str(kernel_path), "exec"),
+            namespace,
+        )
+        rebuilt_kernels[name] = namespace[py_fn.__name__]
+        kernel_sources.append(stripped.rstrip() + "\n")
+    if not rebuilt_kernels:
+        return None
+    rebuilt_fn = _copy_function(fn, {**fn.__globals__, **rebuilt_kernels})
+    try:
+        wrapper = textwrap.dedent(inspect.getsource(fn)).rstrip() + "\n"
+    except (OSError, TypeError):
+        wrapper = ""
+    dump_parts = [*kernel_sources]
+    if wrapper:
+        dump_parts.append(wrapper)
+    return LibentryStripResult(
+        original_name=fn.__name__,
+        fn=rebuilt_fn,
+        dump_source="\n".join(dump_parts),
+        kernel_sources=tuple(kernel_sources),
+    )

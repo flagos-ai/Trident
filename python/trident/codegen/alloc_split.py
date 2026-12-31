@@ -364,8 +364,10 @@ def try_alloc_split_codegen(fn: Callable[..., Any]) -> AllocSplitResult | None:
         kernel_name=kernel_name,
         kernel_arg_names=kernel_arg_names,
     )
+    dump_public_def = copy.deepcopy(public_def)
+    dump_public_def.decorator_list = copy.deepcopy(func_def.decorator_list)
 
-    public_module = ast.Module(body=[public_def], type_ignores=[])
+    public_module = ast.Module(body=[dump_public_def], type_ignores=[])
     kernel_module = ast.Module(body=[kernel_def], type_ignores=[])
     ast.fix_missing_locations(public_module)
     ast.fix_missing_locations(kernel_module)
@@ -398,6 +400,18 @@ def dump_alloc_split_unavailable(op_name: str, root: Path | None = None) -> Path
     dump_root.mkdir(parents=True, exist_ok=True)
     path = dump_root / f"{op_name}.py"
     path.write_text(ALLOC_SPLIT_NA_MARKER, encoding="utf-8")
+    return path
+
+
+def dump_codegen_source(
+    op_name: str, source: str, root: Path | None = None
+) -> Path:
+    dump_root = root or codegen_dump_dir()
+    if dump_root is None:
+        raise ValueError("TRIDENT_CODEGEN_DUMP_DIR is not set")
+    dump_root.mkdir(parents=True, exist_ok=True)
+    path = dump_root / f"{op_name}.py"
+    path.write_text(source, encoding="utf-8")
     return path
 
 
