@@ -5,7 +5,9 @@
 
 import operator
 import unittest
+from types import SimpleNamespace
 from typing import cast
+from unittest import mock
 
 import sympy
 import torch
@@ -37,6 +39,49 @@ class ImporterTest(unittest.TestCase):
 
         module.operation.walk(collect)
         return len(extractions)
+
+    def test_hcu_runtime_configuration_and_binary(self) -> None:
+        from trident.triton_dispatch import KernelLaunchSpec, supported_launch
+        from trident.utils import runtime as runtime_utils
+
+        metadata = SimpleNamespace(
+            target=SimpleNamespace(backend="hip", arch="gfx1250"),
+            name="embedding",
+        )
+        kernel = SimpleNamespace(metadata=metadata, asm={"hsaco": b"\x7fELF"})
+        with (
+            mock.patch.object(runtime_utils, "FLAGTREE_BACKEND", "hcu"),
+            new_context() as context,
+            ir.Location.unknown(context),
+        ):
+            binary, target = runtime_utils.kernel_binary(kernel)
+            self.assertEqual(binary, b"\x7fELF")
+            self.assertEqual(target.arch, "gfx1250")
+            self.assertIsInstance(runtime_utils.kernel_arch_id(target.arch), int)
+
+            module = ir.Module.create()
+            runtime_utils.configure_gpu_runtime(module)
+            attrs = module.operation.attributes
+            self.assertEqual(str(attrs["trident.supports_cluster"]), "false")
+            self.assertEqual(str(attrs["trident.supports_set_default_device"]), "false")
+
+            spec = KernelLaunchSpec(
+                specializations=(),
+                binary=binary,
+                arch=target.arch,
+                kernel_name="embedding",
+                signature=(),
+                constexprs=(),
+                grid=(("const", 1), ("const", 1), ("const", 1)),
+                block=(64, 1, 1),
+                shared=0,
+                backend="hip",
+                warp_size=64,
+            )
+            self.assertTrue(supported_launch(spec))
+            self.assertFalse(
+                supported_launch(KernelLaunchSpec(**{**spec.__dict__, "num_ctas": 2}))
+            )
 
     def test_import_program_packed_boundary(self) -> None:
         class Outputs(torch.nn.Module):

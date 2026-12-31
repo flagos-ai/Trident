@@ -17,7 +17,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <cuda.h>
 #include <dlfcn.h>
 #include <dlpack/dlpack.h>
 #include <new>
@@ -78,89 +77,8 @@ namespace trident::runtime {
 
 namespace {
 std::atomic<int64_t> modulesLoaded{0}, modulesUnloaded{0};
-
-// Resolve once on the first CUDA entry. Keep the driver resident through
-// shutdown because FFI objects may outlive other static destructors.
-struct Driver {
-  void *library;
-  template <typename T> T resolve(const char *name) {
-    void *symbol = library ? dlsym(library, name) : nullptr;
-    if (!symbol && library &&
-        !std::strcmp(name, "cuDevicePrimaryCtxRelease_v2"))
-      symbol = dlsym(library, "cuDevicePrimaryCtxRelease");
-    if (!symbol)
-      throw std::runtime_error(std::string("CUDA driver unavailable: ") + name);
-    return reinterpret_cast<T>(symbol);
-  }
-#define CUDA_ENTRY(name, symbol)                                               \
-  decltype(&name) name##Fn = resolve<decltype(&name)>(symbol)
-  CUDA_ENTRY(cuInit, "cuInit");
-  CUDA_ENTRY(cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain");
-  CUDA_ENTRY(cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease_v2");
-  CUDA_ENTRY(cuCtxPushCurrent, "cuCtxPushCurrent_v2");
-  CUDA_ENTRY(cuCtxPopCurrent, "cuCtxPopCurrent_v2");
-  CUDA_ENTRY(cuCtxSynchronize, "cuCtxSynchronize");
-  CUDA_ENTRY(cuFuncSetAttribute, "cuFuncSetAttribute");
-#undef CUDA_ENTRY
-};
-
-Driver &driver() {
-  static void *library = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
-  static Driver instance{library};
-  return instance;
-}
-
-void checkCuda(CUresult result, const char *operation) {
-  if (result != CUDA_SUCCESS)
-    throw std::runtime_error(std::string(operation) +
-                             " failed with CUDA error " +
-                             std::to_string(result));
-}
-
-struct CurrentContext {
-  explicit CurrentContext(CUcontext ctx) {
-    checkCuda(driver().cuCtxPushCurrentFn(ctx), "cuCtxPushCurrent");
-  }
-  ~CurrentContext() {
-    CUcontext unused;
-    driver().cuCtxPopCurrentFn(&unused);
-  }
-};
 using UnloadFn = void (*)(void *);
-constexpr int32_t kCuda = 1, kSupportsCluster = 2;
-
-CUcontext retainCudaContext(int32_t device) {
-  auto &cuda = driver();
-  checkCuda(cuda.cuInitFn(0), "cuInit");
-  CUcontext context;
-  checkCuda(cuda.cuDevicePrimaryCtxRetainFn(&context, device),
-            "cuDevicePrimaryCtxRetain");
-  return context;
-}
-
-void unloadCudaModule(int32_t device, CUcontext context, UnloadFn unload,
-                      void *module) noexcept {
-  auto &cuda = driver();
-  if (cuda.cuCtxPushCurrentFn(context) == CUDA_SUCCESS) {
-    // A lease protects submission only. Complete asynchronous work before
-    // destroying the module, never synchronize a normal route hit.
-    if (cuda.cuCtxSynchronizeFn() != CUDA_ERROR_DEINITIALIZED) {
-      unload(module);
-      ++modulesUnloaded;
-    }
-    CUcontext unused;
-    cuda.cuCtxPopCurrentFn(&unused);
-  }
-  cuda.cuDevicePrimaryCtxReleaseFn(device);
-}
-
-void enableCudaCluster(CUcontext context, void *function) {
-  CurrentContext scope(context);
-  checkCuda(driver().cuFuncSetAttributeFn(
-                static_cast<CUfunction>(function),
-                CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1),
-            "cuFuncSetAttribute");
-}
+constexpr int32_t kSupportsCluster = 1;
 } // namespace
 
 class KernelEntryObj : public tvm::ffi::Object {
@@ -174,16 +92,13 @@ public:
   void *function = nullptr;
   int32_t device, arch;
   bool supports_cluster = true;
-  CUcontext context = nullptr;
   UnloadFn unload_fn = nullptr;
   void *library = nullptr;
 
   KernelEntryObj(int32_t device, int32_t arch) : device(device), arch(arch) {}
 
   ~KernelEntryObj() noexcept {
-    if (context)
-      unloadCudaModule(device, context, unload_fn, module);
-    else if (unload_fn) {
+    if (unload_fn) {
       unload_fn(module);
       ++modulesUnloaded;
     }
@@ -277,8 +192,6 @@ static void makeLaunchRecord(tvm::ffi::PackedArgs args, tvm::ffi::Any *out) {
     throw std::invalid_argument("non-unit cluster requires cluster launch");
   if (r->kind && !kernel->supports_cluster)
     throw std::invalid_argument("backend does not support cluster launch");
-  if (clustered && kernel->context)
-    enableCudaCluster(kernel->context, kernel->function);
   *out = LaunchRecord(std::move(r));
 }
 
@@ -415,9 +328,7 @@ trident_kernel_entry_create(void *module, void *function, int32_t device,
     if (!dladdr(reinterpret_cast<void *>(unload), &info) || !info.dli_fname ||
         !(entry->library = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD)))
       throw std::runtime_error("cannot pin mgpuModuleUnload library");
-    if (flags & kCuda)
-      entry->context = retainCudaContext(device);
-    entry->supports_cluster = flags & kSupportsCluster;
+    entry->supports_cluster = (flags & kSupportsCluster) != 0;
     entry->module = module;
     entry->function = function;
     entry->unload_fn = unload;

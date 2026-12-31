@@ -45,6 +45,7 @@ from trident.ffi import Exception
 from trident.utils.runtime import (
     configure_gpu_runtime,
     find_runtime_libraries,
+    kernel_arch_id,
     torch_device_for_abi,
 )
 from trident.utils.types import array_type, value_type
@@ -160,7 +161,9 @@ def prepare_record(version, spec):
     resource = spec.resource_key(site.device)
     entry = version.resources.get(resource)
     if entry is None:
-        entry = version.loader(spec.cubin, spec.kernel_name, site.device, spec.arch)
+        entry = version.loader(
+            spec.binary, spec.kernel_name, site.device, kernel_arch_id(spec.arch)
+        )
         site.kernel_load_count += 1
         owner = site.owner()
         if owner is not None:
@@ -176,7 +179,7 @@ def _publish_record(version, words, record):
         if result is not None:
             raise RuntimeError(f"Triton function installer failed: {result}")
     except BaseException as exc:
-        # A v3 conflict clears the native table, unlike other install errors.
+        # A route map conflict clears the native table, unlike other install errors.
         if "trident route map conflict for key" in str(exc):
             version.invalidate()
         raise

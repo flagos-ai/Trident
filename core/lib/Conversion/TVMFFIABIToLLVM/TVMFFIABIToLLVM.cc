@@ -325,8 +325,7 @@ public:
     LLVM::CallOp::create(b, loc, *unload, ValueRange{handle});
     LLVM::BrOp::create(b, loc, ValueRange{call(*error, {constant(2)})}, exit);
     b.setInsertionPointToEnd(wrap);
-    int flags = (capability(op, "trident.cuda") ? 1 : 0) |
-                (capability(op, "trident.supports_cluster") ? 2 : 0);
+    int flags = capability(op, "trident.supports_cluster") ? 1 : 0;
     Value arch = LLVM::TruncOp::create(b, loc, i32, a.getArch());
     Value callback = LLVM::AddressOfOp::create(b, loc, *unload);
     Value result = call(*create, {handle, function, device, arch,

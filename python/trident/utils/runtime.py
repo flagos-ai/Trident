@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.metadata as im
+import zlib
 from typing import Any
 
 import torch
@@ -17,11 +18,29 @@ try:
 except ImportError:
     FLAGTREE_BACKEND = ""
 
-# One CUDA primary context per device is retained by owned runtime entries.
-BACKEND = "cuda"
-SUPPORTS_CLUSTER = True
-SUPPORTS_SET_DEFAULT_DEVICE = True
 DL_DEVICE_TYPE = 2  # kDLCUDA
+
+
+def _is_hcu() -> bool:
+    return FLAGTREE_BACKEND == "hcu"
+
+
+def target_backend() -> str:
+    return "hip" if _is_hcu() else "cuda"
+
+
+def supports_cluster() -> bool:
+    return not _is_hcu()
+
+
+def supports_set_default_device() -> bool:
+    return not _is_hcu()
+
+
+def kernel_arch_id(arch: int | str) -> int:
+    if isinstance(arch, int):
+        return arch
+    return zlib.crc32(str(arch).encode("utf-8")) & 0x7FFFFFFF
 
 
 def current_device() -> int:
@@ -30,17 +49,23 @@ def current_device() -> int:
 
 def kernel_binary(kernel):
     target = kernel.metadata.target
-    if target.backend != BACKEND:
+    expected = target_backend()
+    if target.backend != expected:
         raise ValueError(f"Unsupported Triton target: {target}")
-    return bytes(kernel.asm["cubin"]), target
+    asm_key = "hsaco" if _is_hcu() else "cubin"
+    binary = kernel.asm[asm_key]
+    if not isinstance(binary, (bytes, bytearray)):
+        raise TypeError(
+            f"expected {asm_key} to contain bytes, got {type(binary).__name__}"
+        )
+    return bytes(binary), target
 
 
 def configure_gpu_runtime(module: ir.Module) -> None:
     attrs = module.operation.attributes
-    attrs["trident.cuda"] = ir.BoolAttr.get(BACKEND == "cuda")
-    attrs["trident.supports_cluster"] = ir.BoolAttr.get(SUPPORTS_CLUSTER)
+    attrs["trident.supports_cluster"] = ir.BoolAttr.get(supports_cluster())
     attrs["trident.supports_set_default_device"] = ir.BoolAttr.get(
-        SUPPORTS_SET_DEFAULT_DEVICE
+        supports_set_default_device()
     )
     attrs["trident.dl_device_type"] = ir.IntegerAttr.get(
         ir.IntegerType.get_signless(32), DL_DEVICE_TYPE

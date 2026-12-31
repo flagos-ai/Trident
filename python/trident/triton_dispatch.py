@@ -24,11 +24,12 @@ from trident.core import ir
 from trident.core.dialects import arith, scf, tvm_ffi
 from trident.utils.monad import pure
 from trident.utils.runtime import (
-    BACKEND,
-    SUPPORTS_CLUSTER,
     current_device,
     kernel_binary,
+    supports_cluster,
+    target_backend,
 )
+from trident.utils.scf import if_op
 from trident.utils.values import constant, native
 
 _SOURCE_TUNERS = weakref.WeakKeyDictionary()
@@ -246,7 +247,7 @@ def build_jit_guard(jit_fn, specialization, values):
             if descriptor == "D":
                 fields.append(("divisibility", 16))
             elif isinstance(descriptor, int) and not isinstance(descriptor, bool):
-                # Annotated constants still occupy an integer slot in the cubin ABI.
+                # Annotated constants still occupy an integer slot in the kernel ABI.
                 specs.append(("variable_const", tuple(fields), descriptor))
                 continue
             elif descriptor == "" and not param.do_not_specialize:
@@ -282,8 +283,8 @@ def specialization_attr(spec):
 @dataclass(frozen=True)
 class KernelLaunchSpec:
     specializations: tuple
-    cubin: bytes
-    arch: int
+    binary: bytes
+    arch: int | str
     kernel_name: str
     signature: tuple
     constexprs: tuple
@@ -297,7 +298,7 @@ class KernelLaunchSpec:
     launch_cooperative_grid: bool = False
     launch_pdl: bool = False
     config_values: tuple = ()
-    backend: str = BACKEND
+    backend: str = "cuda"
     warp_size: int = 32
 
     def body_key(self, site):
@@ -321,7 +322,7 @@ class KernelLaunchSpec:
             self.warp_size,
             device,
             self.kernel_name,
-            self.cubin,
+            self.binary,
         )
 
 
@@ -350,8 +351,8 @@ def launch_kind(spec):
 def supported_launch(spec):
     cluster = _effective_cluster(spec)
     return (
-        spec.backend == BACKEND
-        and (SUPPORTS_CLUSTER or cluster == (1, 1, 1))
+        spec.backend == target_backend()
+        and (supports_cluster() or cluster == (1, 1, 1))
         and not (
             spec.requires_scratch or spec.launch_cooperative_grid or spec.launch_pdl
         )
@@ -863,7 +864,7 @@ def resolve_kernel_spec(site, values, config_idx, kernel=None, binding=None):
     binary, target = kernel_binary(kernel)
     return KernelLaunchSpec(
         specializations=build_jit_guard(site.jit_fn, specialization, parameter_values),
-        cubin=binary,
+        binary=binary,
         backend=target.backend,
         warp_size=target.warp_size,
         arch=target.arch,
@@ -885,6 +886,10 @@ def resolve_kernel_spec(site, values, config_idx, kernel=None, binding=None):
         requires_scratch=bool(
             getattr(kernel.metadata, "global_scratch_size", 0)
             or getattr(kernel.metadata, "profile_scratch_size", 0)
+            or getattr(kernel.metadata, "kernel_init_hooks", None)
+            or getattr(kernel.metadata, "use_dushmem", False)
+            or getattr(kernel.metadata, "use_nvshmem", False)
+            or any(getattr(kernel.metadata, "tensordesc_meta", ()) or ())
         ),
         launch_cooperative_grid=getattr(
             kernel.metadata, "launch_cooperative_grid", False
@@ -1053,7 +1058,7 @@ def emit_fallback(operands, name):
     success = tvm_ffi.api.GlobalCallOp(
         tvm_ffi.abi.BoolType.get(), name, operands
     ).result
-    branch = scf.IfOp(native(success), [result_type], has_else=True)
+    branch = if_op(native(success), [result_type], has_else=True)
     with ir.InsertionPoint(branch.then_block):
         scf.yield_([pure(constant(None))])
     with ir.InsertionPoint(branch.else_block):
@@ -1258,7 +1263,7 @@ def emit_dynamic_hit_region(dispatch, dispatch_values, site, layout_catalog):
         return tvm_ffi.monad.FailOp([result]).results[0]
 
     def choose(condition, yes, no):
-        branch = scf.IfOp(condition, [result], has_else=True)
+        branch = if_op(condition, [result], has_else=True)
         with ir.InsertionPoint(branch.then_block):
             scf.yield_([yes()])
         with ir.InsertionPoint(branch.else_block):
