@@ -30,6 +30,7 @@ from trident.core import ir
 from trident.core.dialects import arith, cf, gpu, scf, tvm_ffi
 from trident.utils.containers import container_read
 from trident.utils.monad import BindScope, ScopeStack, checked_call, pure
+from trident.utils.scf import if_op
 from trident.utils.types import array_type, value_type
 from trident.utils.values import (
     arithmetic,
@@ -492,7 +493,7 @@ class TridentFxImporter:
                 [packed_result] = packed_outputs_results
                 packed_success, packed_payload = tvm_ffi.monad.unpack(packed_result)
                 packed_success = tvm_ffi.abi.to(packed_success)
-                packed_outcome = scf.IfOp(
+                packed_outcome = if_op(
                     native(packed_success), [packed_any_type], has_else=True
                 )
                 with ir.InsertionPoint(packed_outcome.then_block):
@@ -1052,7 +1053,7 @@ class TridentFxImporter:
                             ) as scope:
                                 payloads = scope.arguments
                                 *operand_values, condition = payloads
-                                conditional = scf.IfOp(
+                                conditional = if_op(
                                     native(condition),
                                     branch_types,
                                     has_else=True,

@@ -20,6 +20,7 @@ from trident.importer import _make_result_types as make_result_types
 from trident.importer import _power as power
 from trident.importer import _scalar as scalar
 from trident.utils.monad import BindScope, ScopeStack, checked_call, pure
+from trident.utils.scf import if_op
 from trident.utils.values import arithmetic, constant, native
 from typing_extensions import override
 
@@ -295,7 +296,7 @@ class ImporterTest(unittest.TestCase):
                 [values] = block.arguments
                 scope = Scope(values, {"values": Scope(values)})
                 predicate = constant(True)
-                branch = scf.IfOp(native(predicate), [], has_else=True)
+                branch = if_op(native(predicate), [], has_else=True)
                 for child in (branch.then_block, branch.else_block):
                     with ir.InsertionPoint(child):
                         with BindScope([unit], [pure(constant(None))]) as bind_scope:
@@ -674,7 +675,7 @@ class ImporterTest(unittest.TestCase):
             with ir.InsertionPoint(block):
                 with ScopeStack() as outer:
                     payloads = outer.bind(types, block.arguments)
-                    conditional = scf.IfOp(native(constant(True)), types, has_else=True)
+                    conditional = if_op(native(constant(True)), types, has_else=True)
                     for child in (conditional.then_block, conditional.else_block):
                         with ir.InsertionPoint(child):
                             with ScopeStack() as inner:
