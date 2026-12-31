@@ -9,6 +9,7 @@ import ast
 import inspect
 import textwrap
 from collections.abc import Callable
+from types import FunctionType
 from typing import Any
 
 
@@ -72,4 +73,63 @@ def strip_libentry(fn: Callable[..., Any]) -> Callable[..., Any]:
     rebuilt.__qualname__ = source_fn.__qualname__
     rebuilt.__module__ = source_fn.__module__
     rebuilt.__doc__ = source_fn.__doc__
+    return rebuilt
+
+
+def unwrap_libentry_kernel(obj: Any) -> Any:
+    """Return the inner Triton ``JITFunction`` when ``obj`` is a FlagGems LibEntry."""
+    jit_function = getattr(obj, "jit_function", None)
+    if jit_function is None:
+        return obj
+    try:
+        import triton
+    except ImportError:
+        return obj
+    jit_type = triton.runtime.jit.JITFunction
+    if isinstance(obj, jit_type):
+        return obj
+    current: Any = obj
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        if isinstance(current, jit_type):
+            return current
+        seen.add(id(current))
+        current = getattr(current, "fn", None)
+    if isinstance(jit_function, jit_type):
+        return jit_function
+    return jit_function
+
+
+def bind_unwrapped_triton_kernels(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Rebind LibEntry-wrapped kernels in a private globals dict for Dynamo tracing.
+
+    ``@trident.jit`` wraps the Python launcher, while FlagGems puts ``@libentry()``
+    on the Triton kernels that launcher calls. Dynamo cannot trace ``LibEntry.run``.
+    The original module globals stay unchanged so eager FlagGems paths keep libentry.
+    """
+    if not inspect.isfunction(fn):
+        return fn
+    updates: dict[str, Any] = {}
+    for name in fn.__code__.co_names:
+        if name not in fn.__globals__:
+            continue
+        original = fn.__globals__[name]
+        unwrapped = unwrap_libentry_kernel(original)
+        if unwrapped is not original:
+            updates[name] = unwrapped
+    if not updates:
+        return fn
+    rebuilt = FunctionType(
+        fn.__code__,
+        {**fn.__globals__, **updates},
+        fn.__name__,
+        fn.__defaults__,
+        fn.__closure__,
+    )
+    rebuilt.__kwdefaults__ = fn.__kwdefaults__
+    rebuilt.__annotations__ = dict(getattr(fn, "__annotations__", {}))
+    rebuilt.__dict__.update(fn.__dict__)
+    rebuilt.__module__ = fn.__module__
+    rebuilt.__qualname__ = fn.__qualname__
+    rebuilt.__doc__ = fn.__doc__
     return rebuilt

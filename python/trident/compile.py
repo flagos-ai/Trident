@@ -8,7 +8,7 @@ from typing import ParamSpec, TypeVar, cast, overload
 
 from .backend import TridentGraphModule
 from .codegen import alloc_split_enabled, codegen_dump_dir, try_alloc_split_codegen
-from .codegen.source import strip_libentry
+from .codegen.source import bind_unwrapped_triton_kernels, strip_libentry
 from .codegen.wrapper import bind_alloc_split_public, bind_no_alloc_split_dump
 
 P = ParamSpec("P")
@@ -16,7 +16,7 @@ R = TypeVar("R")
 
 
 def compile(fn: Callable[P, R]) -> Callable[P, R]:
-    fn = cast(Callable[P, R], strip_libentry(fn))
+    fn = cast(Callable[P, R], bind_unwrapped_triton_kernels(strip_libentry(fn)))
 
     def f(*args: P.args, **kwargs: P.kwargs) -> R:
         gm: TridentGraphModule = TridentGraphModule(fn)
@@ -51,8 +51,10 @@ def jit(
     fn = cast(Callable[P, R], strip_libentry(fn))
     split = try_alloc_split_codegen(fn) if alloc_split_enabled() else None
     if split is not None:
-        kernel = TridentGraphModule(split.kernel_fn, dynamic=dynamic)
+        kernel_fn = bind_unwrapped_triton_kernels(split.kernel_fn)
+        kernel = TridentGraphModule(kernel_fn, dynamic=dynamic)
         return bind_alloc_split_public(split, kernel)
+    fn = cast(Callable[P, R], bind_unwrapped_triton_kernels(fn))
     kernel = TridentGraphModule(fn, dynamic=dynamic)
     if codegen_dump_dir() is not None:
         return bind_no_alloc_split_dump(kernel, fn.__name__)
