@@ -13,8 +13,8 @@ from typing import TypeVar
 
 from typing_extensions import Self, override
 
-from trident.core import ir
-from trident.core.dialects import tvm_ffi
+from ..core import ir
+from ..core.dialects import tvm_ffi
 
 
 class Scope(ABC):

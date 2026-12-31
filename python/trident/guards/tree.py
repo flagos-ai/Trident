@@ -11,9 +11,9 @@ from typing import Final
 
 from typing_extensions import override
 
-from trident.core import ir
-from trident.core.dialects import cf, scf, tvm_ffi
-from trident.utils.values import constant, native
+from ..core import ir
+from ..core.dialects import cf, scf, tvm_ffi
+from ..utils.values import constant, native
 
 from .codes import GuardCode
 from .scope import Scope

@@ -10,7 +10,7 @@ from typing import Final
 import torch._guards
 from torch._guards import GuardSource
 
-from trident.utils.guards import input_path
+from ..utils.guards import input_path
 
 from .codes import (
     ASTCode,

@@ -26,13 +26,13 @@ from torch.export.graph_signature import (
 )
 from torch.utils import _pytree as pytree
 
-from trident.core import ir
-from trident.core.dialects import arith, cf, gpu, scf, tvm_ffi
-from trident.utils.containers import container_read
-from trident.utils.monad import BindScope, ScopeStack, checked_call, pure
-from trident.utils.scf import if_op
-from trident.utils.types import array_type, value_type
-from trident.utils.values import (
+from .core import ir
+from .core.dialects import arith, cf, gpu, scf, tvm_ffi
+from .utils.containers import container_read
+from .utils.monad import BindScope, ScopeStack, checked_call, pure
+from .utils.types import array_type, value_type
+from .utils.scf import if_op
+from .utils.values import (
     arithmetic,
     constant,
     native,
@@ -40,7 +40,7 @@ from trident.utils.values import (
 
 from .guards.scope import Scope
 
-from trident.utils.runtime import FLAGTREE_BACKEND
+from .utils.runtime import FLAGTREE_BACKEND
 
 ImportedValue: TypeAlias = (
     ir.Value

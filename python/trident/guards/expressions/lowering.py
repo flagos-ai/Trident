@@ -9,10 +9,10 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Final
 
-from trident.core import ir
-from trident.core.dialects import tvm_ffi
-from trident.utils.monad import BindScope, ScopeStack, checked_call, pure
-from trident.utils.values import constant
+from ...core import ir
+from ...core.dialects import tvm_ffi
+from ...utils.monad import BindScope, ScopeStack, checked_call, pure
+from ...utils.values import constant
 
 from ..scope import Scope
 

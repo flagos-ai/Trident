@@ -9,52 +9,59 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(Python_EXECUTABLE ${Python3_EXECUTABLE})
 set(PYTHON_EXECUTABLE ${Python3_EXECUTABLE})
 
-set(_TRIDENT_ENABLE_CUDA_RUNNER ON)
-if("$ENV{FLAGTREE_BACKEND}" STREQUAL "hcu")
-  set(_TRIDENT_ENABLE_CUDA_RUNNER OFF)
+# LLVM/MLIR resolution.
+#
+# Trident does not build LLVM itself: it is always built against an existing
+# MLIR installation. Dedicated ``TRIDENT_*`` variables take precedence so that
+# a host project can select the LLVM/MLIR tree for Trident explicitly,
+# independently of the ``LLVM_SYSPATH`` convention it may use for itself. The
+# environment variables are also consulted when Trident is configured on its
+# own.
+if(NOT DEFINED TRIDENT_MLIR_ROOT AND DEFINED ENV{TRIDENT_MLIR_ROOT})
+  set(TRIDENT_MLIR_ROOT "$ENV{TRIDENT_MLIR_ROOT}")
 endif()
+if(NOT DEFINED TRIDENT_LLVM_SYSPATH AND DEFINED ENV{TRIDENT_LLVM_SYSPATH})
+  set(TRIDENT_LLVM_SYSPATH "$ENV{TRIDENT_LLVM_SYSPATH}")
+endif()
+
+set(TRIDENT_LLVM_SYSPATH "${TRIDENT_LLVM_SYSPATH}" CACHE PATH
+    "LLVM/MLIR installation used to build Trident (takes precedence over LLVM_SYSPATH)")
+set(TRIDENT_MLIR_ROOT "${TRIDENT_MLIR_ROOT}" CACHE PATH
+    "MLIR installation used to build Trident (takes precedence over TRIDENT_LLVM_SYSPATH)")
 
 set(LLVM_SYSPATH "$ENV{LLVM_SYSPATH}" CACHE PATH
     "Path to system LLVM installation")
 
-if(NOT MLIR_ROOT AND LLVM_SYSPATH)
+if(NOT MLIR_ROOT AND TRIDENT_MLIR_ROOT)
+  set(MLIR_ROOT "${TRIDENT_MLIR_ROOT}")
+elseif(NOT MLIR_ROOT AND TRIDENT_LLVM_SYSPATH)
+  set(MLIR_ROOT "${TRIDENT_LLVM_SYSPATH}")
+elseif(NOT MLIR_ROOT AND LLVM_SYSPATH)
   set(MLIR_ROOT "${LLVM_SYSPATH}")
 endif()
 
 find_package(MLIR QUIET CONFIG)
-
-if(MLIR_FOUND)
-  add_custom_target(llvm-project)
-else()
-  ExternalProject_Add(
-    llvm-project
-    GIT_REPOSITORY https://github.com/llvm/llvm-project.git
-    GIT_TAG 10dbfc4863c9aea2fb237022c3f47fc24c02265e
-    SOURCE_SUBDIR llvm
-    INSTALL_DIR ${CMAKE_BINARY_DIR}/install/llvm-project
-    CMAKE_ARGS -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-               -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
-               -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
-               -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-               -DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}
-               -DCMAKE_EXPORT_COMPILE_COMMANDS=${CMAKE_EXPORT_COMPILE_COMMANDS}
-               -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
-               -DCMAKE_LINKER_TYPE=${CMAKE_LINKER_TYPE}
-               -DLLVM_ENABLE_LLD=${LLVM_ENABLE_LLD}
-               -DLLVM_ENABLE_PROJECTS=mlir
-               -DLLVM_INCLUDE_UTILS=ON
-               -DLLVM_INSTALL_UTILS=ON
-               -DMLIR_ENABLE_BINDINGS_PYTHON=ON
-               -DMLIR_ENABLE_CUDA_RUNNER=${_TRIDENT_ENABLE_CUDA_RUNNER}
-               -DPYTHON_EXECUTABLE=${PYTHON_EXECUTABLE}
-               -DPython3_EXECUTABLE=${Python3_EXECUTABLE}
-               -DPython3_FIND_VIRTUALENV=ONLY
-               -DPython_EXECUTABLE=${Python_EXECUTABLE}
-               -DPython_FIND_VIRTUALENV=ONLY)
-  ExternalProject_Get_Property(llvm-project INSTALL_DIR)
-  set(LLVM_DIR "${INSTALL_DIR}/lib/cmake/llvm")
-  set(MLIR_DIR "${INSTALL_DIR}/lib/cmake/mlir")
+if(NOT MLIR_FOUND)
+  message(FATAL_ERROR
+    "MLIR was not found. Trident is built against an existing LLVM/MLIR installation; "
+    "point TRIDENT_MLIR_ROOT (or MLIR_ROOT) at one, e.g. "
+    "-DTRIDENT_MLIR_ROOT=/path/to/llvm-install, or set TRIDENT_LLVM_SYSPATH / LLVM_SYSPATH.")
 endif()
+
+# Python package the built ``core`` bindings are imported from. It is forwarded
+# to the core project, which compiles it into the extensions.
+set(TRIDENT_PYTHON_PACKAGE_PREFIX "trident" CACHE STRING
+    "Python package containing the generated MLIR bindings (default: trident)")
+
+# Backend. A host project passes it as a CMake variable; a standalone build
+# exports it in the environment. The core project decides the HCU runtime on it.
+if(NOT FLAGTREE_BACKEND AND DEFINED ENV{FLAGTREE_BACKEND})
+  set(FLAGTREE_BACKEND "$ENV{FLAGTREE_BACKEND}")
+endif()
+
+# MLIR was found above (find_package is fatal otherwise). The sub-projects
+# locate it through MLIR_DIR; the empty target keeps their DEPENDS intact.
+add_custom_target(llvm-project)
 
 ExternalProject_Add(
   trident-core
@@ -75,6 +82,8 @@ ExternalProject_Add(
              -DLLVM_DIR=${LLVM_DIR}
              -DLLVM_ENABLE_LLD=${LLVM_ENABLE_LLD}
              -DMLIR_DIR=${MLIR_DIR}
+             -DFLAGTREE_BACKEND=${FLAGTREE_BACKEND}
+             -DTRIDENT_PYTHON_PACKAGE_PREFIX=${TRIDENT_PYTHON_PACKAGE_PREFIX}
              -DPYTHON_EXECUTABLE=${PYTHON_EXECUTABLE}
              -DPython3_EXECUTABLE=${Python3_EXECUTABLE}
              -DPython3_FIND_VIRTUALENV=ONLY

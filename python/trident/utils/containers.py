@@ -5,8 +5,8 @@
 
 from __future__ import annotations
 
-from trident.core import ir
-from trident.core.dialects import tvm_ffi
+from ..core import ir
+from ..core.dialects import tvm_ffi
 
 from .values import constant, native
 

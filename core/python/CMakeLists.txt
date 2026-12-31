@@ -4,7 +4,19 @@ set(CMAKE_PLATFORM_NO_VERSIONED_SONAME ON)
 set(TRIDENT_CORE_PYTHON_INSTALL_ROOT "core")
 set(TRIDENT_CORE_PYTHON_OUTPUT_ROOT "${CMAKE_BINARY_DIR}/python_packages/core")
 
-add_compile_definitions("MLIR_PYTHON_PACKAGE_PREFIX=trident.core.")
+# Python package that the generated MLIR bindings are imported from. The
+# compiled extensions resolve their Python wrappers at runtime through the
+# `MLIR_PYTHON_PACKAGE_PREFIX` string they are compiled with, so the value has
+# to match the location the ``core`` directory is installed to: ``trident.core``
+# for a standalone install, e.g. ``flagtree.trident.core`` when bundled into
+# another package.
+set(TRIDENT_PYTHON_PACKAGE_PREFIX "trident" CACHE STRING
+    "Python package that contains the generated ``core`` MLIR bindings (without the trailing ``.core``)")
+if(TRIDENT_PYTHON_PACKAGE_PREFIX MATCHES "(^\\.|\\.$|\\.\\.)")
+  message(FATAL_ERROR "TRIDENT_PYTHON_PACKAGE_PREFIX must be a dotted Python package name: "
+                      "'${TRIDENT_PYTHON_PACKAGE_PREFIX}'")
+endif()
+add_compile_definitions("MLIR_PYTHON_PACKAGE_PREFIX=${TRIDENT_PYTHON_PACKAGE_PREFIX}.core.")
 
 # Do not include MLIRPythonExtension.RegisterEverything here. Its module
 # initializer registers every upstream MLIR pass globally, which conflicts

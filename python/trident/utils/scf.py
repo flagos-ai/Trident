@@ -7,8 +7,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from trident.core import ir
-from trident.core.dialects import scf
+from ..core import ir
+from ..core.dialects import scf
 
 
 def if_op(
