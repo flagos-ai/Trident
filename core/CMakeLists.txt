@@ -9,7 +9,11 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 find_package(Python REQUIRED COMPONENTS Interpreter Development)
 find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
 
-set(FLAGTREE_BACKEND "$ENV{FLAGTREE_BACKEND}")
+# Set by the top-level project (as a CMake variable) or exported in the
+# environment for a standalone build.
+if(DEFINED ENV{FLAGTREE_BACKEND} AND NOT "$ENV{FLAGTREE_BACKEND}" STREQUAL "")
+  set(FLAGTREE_BACKEND "$ENV{FLAGTREE_BACKEND}")
+endif()
 if(NOT FLAGTREE_BACKEND STREQUAL "hcu")
   find_package(CUDAToolkit REQUIRED)
 endif()
