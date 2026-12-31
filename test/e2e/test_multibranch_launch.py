@@ -62,7 +62,8 @@ class MultibranchLaunchTest(unittest.TestCase):
                 y, marker = compiled(x)
                 torch.testing.assert_close(y, x)
                 self.assertEqual(marker.item(), 16 if n <= 32 else 128)
-                self.assertIsNone(compiled._pending_dispatch_update)
+                gm = getattr(compiled, "_trident_kernel", compiled)
+                self.assertIsNone(gm._pending_dispatch_update)
             check_pruned_routes(self, compiled, copy_kernel, "BLOCK", order)
 
     def test_missing_seed_runs_once_per_call(self):
@@ -218,8 +219,8 @@ def strided_copy_kernel(X, Y, N, STRIDE_X, BLOCK: tl.constexpr):
 
 def strided_copy_wrapper(x, step):
     y = torch.empty(16, device=x.device, dtype=x.dtype)
-    # Derive a dynamic stride from a non-1 dimension so stride 1 stays under one Host Guard.
-    stride_x = step.numel() - 1
+    # Derive a dynamic stride without colliding with y.size(0) == 16 under alloc_split.
+    stride_x = step.numel() - 2
     strided_copy_kernel[(1,)](x, y, 16, stride_x, BLOCK=16)
     return y
 
@@ -415,7 +416,7 @@ class DispatchCacheTest(unittest.TestCase):
             compiled = trident.jit(strided_copy_wrapper)
             seen_records = {}
             for stride, expected_fallbacks, expected_routes in order:
-                step = torch.empty(stride + 1, device="cuda")
+                step = torch.empty(stride + 2, device="cuda")
                 out = compiled(buf, step)
                 expected = buf[: 16 * stride : stride]
                 torch.testing.assert_close(out, expected)

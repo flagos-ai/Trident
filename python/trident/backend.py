@@ -3,14 +3,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import functools
 import gc
 import inspect
 import operator
+import threading
 import time
 import traceback
 import warnings
-from collections.abc import Callable
+import weakref
+from collections.abc import Callable, Iterator
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Final
 
@@ -34,10 +38,15 @@ from trident.core import (
     register_all_dialects,
     register_all_passes,
 )
-from trident.core.dialects import transform, tvm_ffi
+from trident.core.dialects import tvm_ffi
+from trident.core.dialects.transform import interpreter as transform_interpreter
 from trident.core.execution_engine import ExecutionEngine
 from trident.ffi import Exception
-from trident.utils.runtime import configure_gpu_runtime, find_runtime_libraries
+from trident.utils.runtime import (
+    configure_gpu_runtime,
+    find_runtime_libraries,
+    torch_device_for_abi,
+)
 from trident.utils.types import array_type, value_type
 
 from . import pytree as _pytree  # noqa: F401 - Register scalar nodes before export.
@@ -59,6 +68,25 @@ from .triton_dispatch import (
 
 if TYPE_CHECKING:
     from torch.export.dynamic_shapes import _DimHint
+
+_compilation_state = threading.local()
+
+
+def _compilation_depth() -> int:
+    return int(getattr(_compilation_state, "depth", 0))
+
+
+@contextlib.contextmanager
+def _compiling() -> Iterator[None]:
+    _compilation_state.depth = _compilation_depth() + 1
+    try:
+        yield
+    finally:
+        depth = _compilation_depth() - 1
+        if depth:
+            _compilation_state.depth = depth
+        else:
+            delattr(_compilation_state, "depth")
 
 
 def _map_containers(value: Any, convert: Callable[[Any], Any]) -> Any:
@@ -137,6 +165,7 @@ def prepare_record(version, spec):
         owner = site.owner()
         if owner is not None:
             owner._kernel_load_count += 1
+            owner._sync_public_surfaces()
     payload = _launch_payload(site, spec, entry, grid_id, resolved)
     return KernelRecord(spec, payload, layout, entry)
 
@@ -186,6 +215,8 @@ class TridentGraphModule:
     """
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if _compilation_depth():
+            return self.fn(*args, **kwargs)
         self._pending_dispatch_update = None
         self._pending_fallback_error = None
         # Keep this call's engine alive through any pending commit.
@@ -238,12 +269,14 @@ class TridentGraphModule:
     ) -> None:
         self._signature: Final[inspect.Signature] = inspect.signature(fn)
         self.fn: Final[Callable[..., Any]] = fn
+        functools.update_wrapper(self, fn, updated=())
         self.dynamic: Final[bool] = dynamic
         self.ctx: Final[ir.Context] = ir.Context()
         register_all_dialects(self.ctx)
         register_all_passes()
         self._sub_modules: list[ir.Module] = []
         self._dispatcher: Root = Root()
+        self._output_spec: pytree.TreeSpec | None = None
         self.executor: Callable[..., Any] = self.compile
         self._dispatch_sites = []
         self._host_capture_count = 0
@@ -251,12 +284,45 @@ class TridentGraphModule:
         self._kernel_load_count = 0
         self._pending_dispatch_update = None
         self._pending_fallback_error = None
+        self._public_surfaces: list[weakref.ref[Any]] = []
 
-    def __name__(self) -> str:
-        return self.fn.__name__
+    def _attach_public_surface(self, surface: Any) -> None:
+        self._public_surfaces.append(weakref.ref(surface))
+        self._sync_public_surfaces()
+
+    def _sync_public_surfaces(self) -> None:
+        alive: list[weakref.ref[Any]] = []
+        for ref in self._public_surfaces:
+            surface = ref()
+            if surface is None:
+                continue
+            surface._host_capture_count = self._host_capture_count
+            surface._host_jit_count = self._host_jit_count
+            surface._kernel_load_count = self._kernel_load_count
+            alive.append(ref)
+        self._public_surfaces = alive
+
+    def _pack_user_output(self, result: Any) -> Any:
+        assert self._output_spec is not None
+        count = self._output_spec.num_leaves
+        if count == 0:
+            leaves: list[Any] = []
+        elif count == 1:
+            leaves = [result]
+        elif isinstance(result, (list, tuple)):
+            leaves = list(result)
+        else:
+            leaves = pytree.tree_leaves(result)
+        return pytree.tree_unflatten(leaves, self._output_spec)
 
     def compile(self, *args: Any, **kwargs: Any) -> Any:
         """Export and import one specialization, then rebuild its dispatcher."""
+        if _compilation_depth():
+            return self.fn(*args, **kwargs)
+        with _compiling():
+            return self._compile_specialization(*args, **kwargs)
+
+    def _compile_specialization(self, *args: Any, **kwargs: Any) -> Any:
         index = len(self._sub_modules)
 
         bound: inspect.BoundArguments = self._signature.bind(*args, **kwargs)
@@ -362,8 +428,8 @@ class TridentGraphModule:
             *pytree.tree_leaves(exported_program.example_inputs)
         )
         self._host_capture_count += 1
-
-        self._output_spec: pytree.TreeSpec = pytree.tree_structure(warmup_result)
+        self._sync_public_surfaces()
+        self._output_spec = exported_program.call_spec.out_spec
 
         importer = TridentFxImporter(
             context=self.ctx,
@@ -471,23 +537,26 @@ class TridentGraphModule:
             fn_file = inspect.getfile(self.fn)
             _, fn_line = inspect.getsourcelines(self.fn)
         except (OSError, TypeError):
-            loc = ir.Location.unknown(self.ctx)
-        else:
-            loc = ir.Location.file(fn_file, fn_line, col=0, context=self.ctx)
-        combined = ir.Module.create(loc=loc)
+            fn_file = "<trident-codegen>"
+            fn_line = 1
+        combined: ir.Module = ir.Module.create(
+            loc=ir.Location.file(fn_file, fn_line, col=0, context=self.ctx)
+        )
         for sub_mod in modules:
             with self.ctx, sub_mod.operation.location:
-                for name in sub_mod.operation.attributes:
+                source_attributes = sub_mod.operation.attributes
+                for attribute in source_attributes:
+                    name = (
+                        attribute if isinstance(attribute, str) else str(attribute.name)
+                    )
                     if (
                         name not in combined.operation.attributes
                         and not name.startswith("sym_name")
                     ):
-                        combined.operation.attributes[name] = (
-                            sub_mod.operation.attributes[name]
-                        )
+                        combined.operation.attributes[name] = source_attributes[name]
                 clone = sub_mod.operation.clone()
                 try:
-                    transform.interpreter.copy_symbols_and_merge_into(
+                    transform_interpreter.copy_symbols_and_merge_into(
                         combined.operation, clone
                     )
                 finally:
@@ -554,7 +623,7 @@ class TridentGraphModule:
                             _map_containers(
                                 value,
                                 lambda leaf: (
-                                    runtime.device(f"{leaf}")
+                                    torch_device_for_abi(leaf)
                                     if isinstance(leaf, torch.device)
                                     else runtime.convert(leaf)
                                     if isinstance(leaf, torch.dtype)
@@ -577,11 +646,7 @@ class TridentGraphModule:
                     if kind != "GuardMiss":
                         raise RuntimeError(f"Compiled execution failed: {kind}")
                     return result
-                count = self._output_spec.num_leaves
-                leaves: list[Any] = (
-                    [] if count == 0 else [result] if count == 1 else list(result)
-                )
-                return pytree.tree_unflatten(leaves, self._output_spec)
+                return self._pack_user_output(result)
 
             executor = runtime_utils.kwargs_wrapper.make_kwargs_wrapper_from_signature(
                 invoke, self._signature
@@ -614,6 +679,7 @@ class TridentGraphModule:
             self._host_jit_count += 1
             self._last_host_jit_seconds = elapsed
             self.executor = executor
+            self._sync_public_surfaces()
         return executor
 
     def _build_dispatcher(self, combined: ir.Module) -> None:

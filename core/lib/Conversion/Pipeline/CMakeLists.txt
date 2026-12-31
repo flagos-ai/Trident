@@ -11,6 +11,7 @@ add_mlir_conversion_library(
   MLIRControlFlowToSCF
   MLIRFuncToLLVM
   MLIRPass
+  MLIRReconcileUnrealizedCasts
   MLIRSCFToControlFlow
   MLIRTransforms
   MLIRUBToLLVM

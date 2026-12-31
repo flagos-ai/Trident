@@ -701,7 +701,8 @@ class FunctionMapLaunchTest(unittest.TestCase):
             self.assertEqual(marker.item(), 512)
             self.assertEqual(site.fallback_call_count, 1)
             self.assertEqual(len(version.routes), 2)
-            self.assertIsNone(compiled._pending_dispatch_update)
+            gm = getattr(compiled, "_trident_kernel", compiled)
+            self.assertIsNone(gm._pending_dispatch_update)
         self.check_copy(compiled, 48)
         self.assertEqual(site.fallback_call_count, 1)
         self.assertIs(site.active_function_version, version)
@@ -753,15 +754,16 @@ class FunctionMapLaunchTest(unittest.TestCase):
         def unsupported_spec(*args):
             return replace(resolve_kernel_spec(*args), requires_scratch=True)
 
+        gm = getattr(compiled, "_trident_kernel", compiled)
         with (
             patch(
                 "trident.triton_dispatch.resolve_kernel_spec",
                 side_effect=unsupported_spec,
             ),
             patch.object(
-                compiled,
+                gm,
                 "_commit_function_route_update",
-                wraps=compiled._commit_function_route_update,
+                wraps=gm._commit_function_route_update,
             ) as commit,
         ):
             self.check_copy(compiled, 65)

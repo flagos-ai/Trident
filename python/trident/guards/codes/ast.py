@@ -21,6 +21,26 @@ from ..scope import Scope
 from .base import GuardCode
 
 
+def _is_input_length(expression: ast.expr) -> bool:
+    """Return whether an expression reads the length of a dispatcher input."""
+    if not (
+        isinstance(expression, ast.Call)
+        and isinstance(expression.func, ast.Name)
+        and expression.func.id == "len"
+        and len(expression.args) == 1
+        and not expression.keywords
+    ):
+        return False
+    [operand] = expression.args
+    if input_path(operand) is not None:
+        return True
+    return (
+        isinstance(operand, ast.Attribute)
+        and operand.attr == "shape"
+        and input_path(operand.value) is not None
+    )
+
+
 class ASTCode(GuardCode):
     def __init__(
         self,
@@ -36,18 +56,22 @@ class ASTCode(GuardCode):
         )
         # Preserve early constant checks independently of the Dynamo category.
         self.priority = 2
-        if (
-            isinstance(expression, ast.Compare)
-            and len(expression.ops) == 1
-            and input_path(expression.left) is not None
-        ):
+        if isinstance(expression, ast.Compare) and len(expression.ops) == 1:
             [operation], [comparator] = expression.ops, expression.comparators
-            if (
-                isinstance(operation, ast.Eq)
-                and input_path(comparator) is None
-                or isinstance(operation, ast.Is)
-                and isinstance(comparator, ast.Constant)
-                and comparator.value is None
+            path = input_path(expression.left)
+            if _is_input_length(expression.left):
+                # Bounds checks must precede guards such as L["shape"][0].
+                self.priority = 1
+            elif (
+                path is not None
+                and len(path) == 1
+                and (
+                    isinstance(operation, ast.Eq)
+                    and input_path(comparator) is None
+                    or isinstance(operation, ast.Is)
+                    and isinstance(comparator, ast.Constant)
+                    and comparator.value is None
+                )
             ):
                 self.priority = 1
 

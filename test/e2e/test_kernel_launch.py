@@ -69,8 +69,9 @@ class KernelLaunchTest(unittest.TestCase):
     def test_default_dtype_intermediate(self):
         @trident.jit
         def compiled(x):
+            n = x.numel()
             output = torch.empty((1,), device=x.device)
-            store_unsigned[(1,)](output, x.numel())
+            store_unsigned[(1,)](output, n)
             return output
 
         self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())

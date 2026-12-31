@@ -164,8 +164,15 @@ def test_traceable_pruning_splits_hosts():
 def test_single_graph_guard():
     compiled = exercise("native", (127,))
     x = torch.arange(127, device="cuda", dtype=torch.float32)
-    torch.testing.assert_close(compiled.executor(x), x)
-    assert compiled.executor(torch.empty(129, device="cuda")).get_kind() == "GuardMiss"
+    gm = getattr(compiled, "_trident_kernel", compiled)
+    if gm is compiled:
+        torch.testing.assert_close(gm.executor(x), x)
+        assert gm.executor(torch.empty(129, device="cuda")).get_kind() == "GuardMiss"
+    else:
+        out = torch.empty_like(x)
+        torch.testing.assert_close(gm.executor(x, out), x)
+        x129 = torch.empty(129, device="cuda")
+        assert gm.executor(x129, torch.empty_like(x129)).get_kind() == "GuardMiss"
 
 
 @pytest.mark.parametrize("strategy", ["native", "log", "align32"])

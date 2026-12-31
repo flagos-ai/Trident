@@ -102,17 +102,16 @@ public:
               mlir::arith::ConstantIntOp::create(
                   rewriter, loc, static_cast<int64_t>(index), 64));
         });
-    mlir::Value const matches = llvm::accumulate(
-        llvm::zip_equal(values, function.getArgumentTypes()),
-        mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 1).getResult(),
-        [&rewriter, loc](mlir::Value matches, auto argument) -> mlir::Value {
-          auto [value, argumentType] = argument;
-          return mlir::isa<AnyType>(argumentType)
-                     ? matches
-                     : mlir::arith::AndIOp::create(
-                           rewriter, loc, matches,
-                           IsaOp::create(rewriter, loc, value, argumentType));
-        });
+    mlir::Value matches =
+        mlir::arith::ConstantIntOp::create(rewriter, loc, 1, 1).getResult();
+    for (auto [value, argumentType] :
+         llvm::zip_equal(values, function.getArgumentTypes())) {
+      if (!mlir::isa<AnyType>(argumentType)) {
+        matches = mlir::arith::AndIOp::create(
+            rewriter, loc, matches,
+            IsaOp::create(rewriter, loc, value, argumentType));
+      }
+    }
     mlir::cf::CondBranchOp::create(rewriter, loc, matches, accepted, rejected);
     rewriter.setInsertionPointToEnd(accepted);
     for (auto [value, argumentType] :

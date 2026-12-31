@@ -48,9 +48,7 @@ def TridentLoweringPipeline
   // clang-format off
   let description = [{Lower TVM FFI and GPU operations to LLVM dialect.}];
   // clang-format on
-  let dependentDialects = ["mlir::LLVM::LLVMDialect",
-                           "mlir::arith::ArithDialect",
-                           "mlir::scf::SCFDialect"];
+  // The pipeline collects dependencies from its child passes.
 }
 
 def ConvertTVMFFIAPIToABI
@@ -73,7 +71,9 @@ def ConvertTVMFFIAPIToABI
   // clang-format on
   let dependentDialects = ["mlir::arith::ArithDialect",
                            "mlir::cf::ControlFlowDialect",
-                           "mlir::func::FuncDialect", "mlir::scf::SCFDialect",
+                           "trident::dlpack::DLPackDialect",
+                           "mlir::func::FuncDialect", "mlir::gpu::GPUDialect",
+                           "mlir::scf::SCFDialect",
                            "trident::tvm_ffi::abi::TVMFFIABIDialect",
                            "trident::tvm_ffi::api::TVMFFIAPIDialect",
                            "trident::tvm_ffi::monad::TVMFFIMonadDialect"];

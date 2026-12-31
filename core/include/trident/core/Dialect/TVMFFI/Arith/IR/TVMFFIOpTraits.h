@@ -5,6 +5,7 @@
 #define TRIDENT_CORE_DIALECT_TVMFFI_IR_ARITH_TVMFFIOPTRAITS_H_
 
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFITypes.h"
+#include "trident/core/Utils/InferTypeProperties.h"
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <mlir/IR/BuiltinAttributes.h>
@@ -35,7 +36,7 @@ public:
   static mlir::LogicalResult
   inferReturnTypes(mlir::MLIRContext *, std::optional<mlir::Location>,
                    mlir::ValueRange operands, mlir::DictionaryAttr,
-                   mlir::PropertyRef, mlir::RegionRange,
+                   trident::InferTypeProperties, mlir::RegionRange,
                    llvm::SmallVectorImpl<mlir::Type> &types) {
     mlir::FailureOr<mlir::Type> const type =
         ConcreteOp::getArithType(operands.getTypes());
