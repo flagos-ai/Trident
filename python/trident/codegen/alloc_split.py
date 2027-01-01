@@ -419,9 +419,7 @@ def dump_alloc_split_unavailable(op_name: str, root: Path | None = None) -> Path
     return path
 
 
-def dump_codegen_source(
-    op_name: str, source: str, root: Path | None = None
-) -> Path:
+def dump_codegen_source(op_name: str, source: str, root: Path | None = None) -> Path:
     dump_root = root or codegen_dump_dir()
     if dump_root is None:
         raise ValueError("TRIDENT_CODEGEN_DUMP_DIR is not set")

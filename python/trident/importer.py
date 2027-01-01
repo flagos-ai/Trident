@@ -166,9 +166,7 @@ def _specialization_guard(text: str) -> ASTCode:
     return code
 
 
-def _match_config_index(
-    configs: Sequence[Any], best_config: Any
-) -> int | None:
+def _match_config_index(configs: Sequence[Any], best_config: Any) -> int | None:
     best = _config_kwargs(best_config)
     for index, config in enumerate(configs):
         if _config_kwargs(config) == best:

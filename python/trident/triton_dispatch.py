@@ -989,18 +989,20 @@ def execute_fallback(site, *ffi_args) -> RouteUpdate | None:
             tuner = site.source_tuner
             nargs = getattr(tuner, "nargs", None)
             jit_fn = tuner.fn
-            while not isinstance(jit_fn, triton.JITFunction) and hasattr(
-                jit_fn, "fn"
-            ):
+            while not isinstance(jit_fn, triton.JITFunction) and hasattr(jit_fn, "fn"):
                 jit_fn = jit_fn.fn
-            if adjust is not None and nargs is not None and isinstance(
-                jit_fn, triton.JITFunction
+            if (
+                adjust is not None
+                and nargs is not None
+                and isinstance(jit_fn, triton.JITFunction)
             ):
                 config_keys = {
                     name for kwargs in site.grid_config_kwargs for name, _ in kwargs
                 }
                 base_meta = {
-                    name: value for name, value in meta.items() if name not in config_keys
+                    name: value
+                    for name, value in meta.items()
+                    if name not in config_keys
                 }
                 for i, candidate in enumerate(site.configs):
                     adjusted = deepcopy(candidate)
@@ -1016,9 +1018,7 @@ def execute_fallback(site, *ffi_args) -> RouteUpdate | None:
         active_kwargs = benchmarking_config[0]
         if len(matches) > 1 and active_kwargs is not None:
             selected = [
-                i
-                for i in matches
-                if dict(site.grid_config_kwargs[i]) == active_kwargs
+                i for i in matches if dict(site.grid_config_kwargs[i]) == active_kwargs
             ]
             if selected:
                 matches = selected
