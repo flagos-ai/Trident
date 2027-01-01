@@ -968,6 +968,9 @@ def execute_fallback(site, *ffi_args) -> RouteUpdate | None:
     call_kwargs.update(site.call_constants)
     last = [0]
     last_matches = []
+    last_grids = []
+    entry = site.source_tuner or site.jit_fn
+    benchmarking_config = [None]
 
     def grid_fn(meta):
         matches = [
@@ -975,17 +978,102 @@ def execute_fallback(site, *ffi_args) -> RouteUpdate | None:
             for i, kwargs in enumerate(site.grid_config_kwargs)
             if all(meta.get(k) == v for k, v in kwargs)
         ]
+        if site.configs and not matches and site.source_tuner is not None:
+            # HCU AABS can adjust a selected config after capture (for
+            # example BLOCK_SIZE_M 32 -> 16 for M=2). Normalize each captured
+            # candidate with this invocation's arguments before matching it.
+            from copy import deepcopy
+            from triton.runtime import autotuner
+
+            adjust = getattr(autotuner, "auto_adjust_block_sizes", None)
+            tuner = site.source_tuner
+            nargs = getattr(tuner, "nargs", None)
+            jit_fn = tuner.fn
+            while not isinstance(jit_fn, triton.JITFunction) and hasattr(
+                jit_fn, "fn"
+            ):
+                jit_fn = jit_fn.fn
+            if adjust is not None and nargs is not None and isinstance(
+                jit_fn, triton.JITFunction
+            ):
+                config_keys = {
+                    name for kwargs in site.grid_config_kwargs for name, _ in kwargs
+                }
+                base_meta = {
+                    name: value for name, value in meta.items() if name not in config_keys
+                }
+                for i, candidate in enumerate(site.configs):
+                    adjusted = deepcopy(candidate)
+                    current = {**base_meta, **adjusted.all_kwargs()}
+                    adjust(nargs, jit_fn, site.configs, current, adjusted)
+                    if all(
+                        name not in meta or meta[name] == value
+                        for name, value in adjusted.all_kwargs().items()
+                    ):
+                        matches.append(i)
         if site.configs and not matches:
             raise RuntimeError("actual launch meta does not match an unpruned config")
-        if len(matches) > 1 and len({site.grids[i] for i in matches}) != 1:
-            raise RuntimeError("ambiguous configs have different symbolic grids")
+        active_kwargs = benchmarking_config[0]
+        if len(matches) > 1 and active_kwargs is not None:
+            selected = [
+                i
+                for i in matches
+                if dict(site.grid_config_kwargs[i]) == active_kwargs
+            ]
+            if selected:
+                matches = selected
+        if len(matches) > 1 and site.source_tuner is not None:
+            chosen = getattr(site.source_tuner, "best_config", None)
+            if chosen is not None:
+                selected = [
+                    i
+                    for i, candidate in enumerate(site.configs)
+                    if candidate is chosen
+                    or candidate.all_kwargs() == chosen.all_kwargs()
+                ]
+                selected = [i for i in selected if i in matches]
+                if selected:
+                    matches = selected
+                origins = getattr(site.source_tuner, "_trident_config_origins", {})
+                original_kwargs = origins.get(id(chosen))
+                if original_kwargs is not None:
+                    original_kwargs = dict(original_kwargs)
+                    selected = [
+                        i
+                        for i in matches
+                        if dict(site.grid_config_kwargs[i]) == original_kwargs
+                    ]
+                    if selected:
+                        matches = selected
+                config_keys = {
+                    name for kwargs in site.grid_config_kwargs for name, _ in kwargs
+                }
+                chosen_kwargs = chosen.all_kwargs()
+                fixed_keys = chosen_kwargs.keys() - config_keys
+                selected = [
+                    i
+                    for i in matches
+                    if all(
+                        site.configs[i].all_kwargs().get(name) == chosen_kwargs[name]
+                        for name in fixed_keys
+                    )
+                ]
+                if selected:
+                    matches = selected
+        resolved_grids = [
+            tuple(
+                entry[1] if entry[0] == "const" else values[entry[1]]
+                for entry in site.grids[i]
+            )
+            for i in matches
+        ]
+        if len(matches) > 1 and len(set(resolved_grids)) != 1:
+            raise RuntimeError("ambiguous configs have different runtime grids")
         last_matches[:] = matches
+        last_grids[:] = resolved_grids
         last[0] = matches[0] if matches else 0
-        return tuple(
-            e[1] if e[0] == "const" else values[e[1]] for e in site.grids[last[0]]
-        )
+        return resolved_grids[0] if resolved_grids else ()
 
-    entry = site.source_tuner or site.jit_fn
     try:
         launch_kwargs = call_kwargs
         if site.source_tuner is None and site.configs:
@@ -995,7 +1083,26 @@ def execute_fallback(site, *ffi_args) -> RouteUpdate | None:
             if name not in launch_kwargs:
                 break
             launch_args.append(launch_kwargs.pop(name))
-        ret = entry[grid_fn](*launch_args, **launch_kwargs)
+        if site.source_tuner is not None and hasattr(entry, "_bench"):
+            origins = getattr(entry, "_trident_config_origins", None)
+            if origins is None:
+                origins = {}
+                entry._trident_config_origins = origins
+            original_bench = entry._bench
+
+            def record_config_origin(*args, config, **kwargs):
+                original_kwargs = tuple(config.kwargs.items())
+                benchmarking_config[0] = dict(original_kwargs)
+                try:
+                    return original_bench(*args, config=config, **kwargs)
+                finally:
+                    origins[id(config)] = original_kwargs
+                    benchmarking_config[0] = None
+
+            with patch.object(entry, "_bench", record_config_origin):
+                ret = entry[grid_fn](*launch_args, **launch_kwargs)
+        else:
+            ret = entry[grid_fn](*launch_args, **launch_kwargs)
         if learn and len(last_matches) > 1:
             chosen = getattr(entry, "best_config", None)
             matches = (
@@ -1007,6 +1114,24 @@ def execute_fallback(site, *ffi_args) -> RouteUpdate | None:
                 if chosen is not None
                 else []
             )
+            if not matches and chosen is not None:
+                origins = getattr(entry, "_trident_config_origins", {})
+                original_kwargs = origins.get(id(chosen))
+                if original_kwargs is not None:
+                    original_kwargs = dict(original_kwargs)
+                    matches = [
+                        i
+                        for i in last_matches
+                        if dict(site.grid_config_kwargs[i]) == original_kwargs
+                    ]
+            if not matches and isinstance(ret, triton.compiler.CompiledKernel):
+                matches = [
+                    i
+                    for i in last_matches
+                    if resolve_kernel_spec(site, values, i, ret) is not None
+                ]
+            if not matches and len(set(last_grids)) == 1:
+                matches = [last_matches[0]]
             if len(matches) != 1:
                 raise RuntimeError(
                     "cannot identify this call's config including launch options"
@@ -1333,12 +1458,15 @@ def emit_dynamic_hit_region(dispatch, dispatch_values, site, layout_catalog):
                 [i64, i64, i64, i1],
                 arith.index_cast(ir.IndexType.get(), grid_id),
                 list(range(len(entries))),
+                len(entries),
             )
-            with ir.InsertionPoint(switch.default_block):
+            default_block = ir.Block.create_at_start(switch.defaultRegion, [])
+            with ir.InsertionPoint(default_block):
                 zero = arith.constant(i64, 0)
                 scf.yield_([zero, zero, zero, arith.constant(i1, False)])
             for index, entry in enumerate(entries):
-                with ir.InsertionPoint(switch.case_block(index)):
+                case_block = ir.Block.create_at_start(switch.caseRegions[index], [])
+                with ir.InsertionPoint(case_block):
                     scf.yield_([*dimensions(entry), arith.constant(i1, True)])
             *grid, valid = switch.results
             outcome = choose(valid, lambda: select_abi(grid), reject)

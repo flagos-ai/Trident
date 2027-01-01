@@ -332,8 +332,13 @@ trident_kernel_entry_create(void *module, void *function, int32_t device,
     entry->module = module;
     entry->function = function;
     entry->unload_fn = unload;
+#if __has_include(<tvm/ffi/base_detail.h>)
     *out = tvm::ffi::detail::AnyUnsafe::MoveAnyToTVMFFIAny(
         KernelEntry(std::move(entry)));
+#else
+    *out = tvm::ffi::details::AnyUnsafe::MoveAnyToTVMFFIAny(
+        KernelEntry(std::move(entry)));
+#endif
     return 0;
   } catch (const std::exception &error) {
     // On failure ownership remains with the loader, which immediately unloads.

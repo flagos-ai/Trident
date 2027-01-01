@@ -17,6 +17,7 @@ import weakref
 from collections.abc import Callable, Iterator
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Final
+from unittest.mock import patch
 
 import sympy
 import torch
@@ -416,8 +417,40 @@ class TridentGraphModule:
         class CaptureInterpreter(torch.fx.Interpreter):
             def run_node(interpreter, node):
                 args_, kwargs_ = interpreter.fetch_args_kwargs_from_env(node)
-                result = super().run_node(node)
-                if getattr(node.target, "__name__", "") in (
+                target_name = getattr(node.target, "__name__", "")
+                if target_name in (
+                    "triton_kernel_wrapper_functional",
+                    "triton_kernel_wrapper_mutation",
+                ):
+                    from torch._higher_order_ops.triton_kernel_wrap import (
+                        kernel_side_table,
+                    )
+                    from triton.runtime import autotuner
+
+                    kernel = kernel_side_table.get_kernel(kwargs_["kernel_idx"])
+                    if isinstance(kernel, autotuner.Autotuner):
+                        # Cached configs and shape-adjusted configs can be absent
+                        # from the grid candidates Dynamo captured for this HOP.
+                        # Use this launch's captured candidates during warmup only.
+                        saved_cache = kernel.cache
+                        kernel.cache = {}
+                        try:
+                            if hasattr(autotuner, "auto_adjust_block_sizes"):
+                                with patch.object(
+                                    autotuner,
+                                    "auto_adjust_block_sizes",
+                                    lambda *args, **kwargs: None,
+                                ):
+                                    result = super().run_node(node)
+                            else:
+                                result = super().run_node(node)
+                        finally:
+                            kernel.cache = saved_cache
+                    else:
+                        result = super().run_node(node)
+                else:
+                    result = super().run_node(node)
+                if target_name in (
                     "triton_kernel_wrapper_functional",
                     "triton_kernel_wrapper_mutation",
                 ):

@@ -1099,7 +1099,17 @@ public:
         });
     target.addDynamicallyLegalOp<mlir::func::FuncOp>(
         [&](mlir::func::FuncOp op) -> bool {
-          return typeConverter.isSignatureLegal(op.getFunctionType());
+          if (!typeConverter.isSignatureLegal(op.getFunctionType()))
+            return false;
+          // A function can have an already-legal external signature while
+          // control-flow blocks created by earlier lowering still carry ABI
+          // types. Run function conversion for those bodies as well so their
+          // block arguments are converted before branch operands are lowered.
+          for (mlir::Block &block : op.getBody())
+            for (mlir::BlockArgument argument : block.getArguments())
+              if (!typeConverter.isLegal(argument.getType()))
+                return false;
+          return true;
         });
     target.addDynamicallyLegalOp<mlir::func::CallOp>(
         [&](mlir::func::CallOp op) -> bool {
