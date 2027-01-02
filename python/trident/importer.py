@@ -38,6 +38,7 @@ from trident.utils.values import (
     native,
 )
 
+from .guards.codes.ast import ASTCode
 from .guards.scope import Scope
 
 from trident.utils.runtime import FLAGTREE_BACKEND
@@ -75,6 +76,143 @@ def _constant_value_attribute(value: Any, name: str) -> ir.Attribute:
         raise NotImplementedError(
             f"unsupported constexpr specialization {name!r}: {value!r}"
         )
+
+
+def _config_kwargs(config: Any) -> dict[str, Any]:
+    return {str(key): value for key, value in config.all_kwargs().items()}
+
+
+_GUARD_BINOPS: dict[Any, str] = {
+    operator.add: "+",
+    operator.sub: "-",
+    operator.mul: "*",
+    operator.floordiv: "//",
+    operator.mod: "%",
+    operator.truediv: "/",
+}
+
+
+def _format_dispatcher_source(path: Sequence[int | str]) -> str:
+    source = "L"
+    for key in path:
+        source += f"[{key!r}]"
+    return source
+
+
+def _fx_guard_source(
+    value: Any,
+    input_paths: Mapping[str, Sequence[int | str]],
+) -> str | None:
+    """Rebuild a dispatcher guard expression from an FX kernel argument."""
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if isinstance(value, int):
+        return str(value)
+    if not isinstance(value, torch.fx.Node):
+        return None
+    if value.op == "placeholder":
+        path = input_paths.get(value.name)
+        if path is None and isinstance(value.target, str):
+            path = input_paths.get(value.target)
+        return None if path is None else _format_dispatcher_source(path)
+    if value.op != "call_function":
+        return None
+    target = value.target
+    if target in _GUARD_BINOPS and len(value.args) >= 2:
+        left = _fx_guard_source(value.args[0], input_paths)
+        right = _fx_guard_source(value.args[1], input_paths)
+        if left is None or right is None:
+            return None
+        return f"({left} {_GUARD_BINOPS[target]} {right})"
+    if isinstance(target, torch._ops.OpOverload):
+        name = target._schema.name.removeprefix("aten::")
+        if name in {"sym_size", "sym_stride", "sym_storage_offset"} and value.args:
+            tensor, *indices = value.args
+            if name == "sym_storage_offset":
+                tensor_source = _fx_guard_source(tensor, input_paths)
+                return (
+                    None
+                    if tensor_source is None
+                    else f"{tensor_source}.storage_offset()"
+                )
+            if len(indices) != 1 or not isinstance(indices[0], int):
+                return None
+            dimension = indices[0]
+            if (
+                name == "sym_size"
+                and isinstance(tensor, torch.fx.Node)
+                and tensor.op == "call_function"
+                and isinstance(tensor.target, torch._ops.OpOverload)
+                and tensor.target._schema.name.removeprefix("aten::") == "view"
+                and len(tensor.args) >= 2
+                and isinstance(tensor.args[1], (list, tuple))
+                and 0 <= dimension < len(tensor.args[1])
+            ):
+                return _fx_guard_source(tensor.args[1][dimension], input_paths)
+            tensor_source = _fx_guard_source(tensor, input_paths)
+            if tensor_source is None:
+                return None
+            method = "size" if name == "sym_size" else "stride"
+            return f"{tensor_source}.{method}()[{dimension}]"
+    return None
+
+
+def _specialization_guard(text: str) -> ASTCode:
+    code = ASTCode.parse(text, None)
+    assert code is not None, f"unsupported kernel specialization guard: {text!r}"
+    return code
+
+
+def _match_config_index(configs: Sequence[Any], best_config: Any) -> int | None:
+    best = _config_kwargs(best_config)
+    for index, config in enumerate(configs):
+        if _config_kwargs(config) == best:
+            return index
+    return None
+
+
+def _cdiv_operands(dimension: Any) -> tuple[Any, int] | None:
+    """Return ``(extent, divisor)`` for a Dynamo ``cdiv`` grid dimension."""
+    if not isinstance(dimension, torch.fx.Node):
+        return None
+    if dimension.op != "call_function" or dimension.target is not operator.floordiv:
+        return None
+    left, divisor = dimension.args
+    if not isinstance(divisor, int) or not isinstance(left, torch.fx.Node):
+        return None
+    if left.op != "call_function" or left.target is not operator.sub:
+        return None
+    add_node, one = left.args
+    if one != 1 or not isinstance(add_node, torch.fx.Node):
+        return None
+    if add_node.op != "call_function" or add_node.target is not operator.add:
+        return None
+    extent, add_divisor = add_node.args
+    if add_divisor != divisor:
+        return None
+    return extent, divisor
+
+
+def _meta_key_for_grid_divisor(
+    configs: Sequence[Any],
+    grids: Sequence[Any],
+    dimension_index: int,
+    divisor: int,
+) -> str | None:
+    if not configs or not grids:
+        return None
+    keys = [str(key) for key, value in configs[0].kwargs.items() if value == divisor]
+    for key in keys:
+        matched = True
+        for config, grid in zip(configs, grids, strict=False):
+            operands = _cdiv_operands(grid[dimension_index])
+            config_kwargs = {str(k): v for k, v in config.kwargs.items()}
+            if operands is None or operands[1] != config_kwargs.get(key):
+                matched = False
+                break
+        if matched:
+            return key
+    return None
 
 
 def _container_get(
@@ -180,6 +318,8 @@ class TridentFxImporter:
             self.module: ir.Module = ir.Module.create()
         self.values: dict[torch.fx.Node, ImportedValue] = {}
         self.symbols: dict[sympy.Basic, ir.Value] = {}
+        self.input_paths: dict[str, list[int | str]] = {}
+        self.specialization_guards: list[ASTCode] = []
 
     def _bind(self, node: torch.fx.Node, value: ImportedValue) -> None:
         self.values[node] = value
@@ -303,6 +443,69 @@ class TridentFxImporter:
         else:
             return constant(value)
 
+    def native_launch_grid(self, grid: Sequence[Any]) -> list[ir.Value]:
+        dimensions: list[ir.Value] = []
+        for item in grid:
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], int):
+                extent, divisor = item
+                extent_value = self.argument(extent)
+                added = arithmetic("add", extent_value, constant(divisor))
+                numerator = arithmetic("sub", added, constant(1))
+                divided = arithmetic("floordiv", numerator, constant(divisor))
+                dimensions.append(divided)
+            else:
+                dimensions.append(self.argument(item))
+        return dimensions
+
+    def _record_kernel_specialization_guard(
+        self,
+        parameter: Any,
+        name: str,
+        triton_type: Any,
+        descriptor: Any,
+        operand: Any,
+    ) -> None:
+        """Expose baked Triton launch assumptions as dispatcher guards."""
+        if bool(parameter.is_constexpr) or not isinstance(operand, torch.fx.Node):
+            return
+        source = _fx_guard_source(operand, self.input_paths)
+        text: str | None = None
+        if triton_type == "constexpr":
+            if source is None:
+                raise NotImplementedError(
+                    f"cannot guard kernel constant specialization for {name}"
+                )
+            literal = (
+                "True"
+                if descriptor is True
+                else "False"
+                if descriptor is False
+                else repr(descriptor)
+                if isinstance(descriptor, (int, float, str))
+                else None
+            )
+            if literal is None:
+                raise NotImplementedError(
+                    f"unsupported kernel constant specialization for {name}: "
+                    f"{descriptor!r}"
+                )
+            text = f"{source} == {literal}"
+        elif (
+            descriptor == "D"
+            and isinstance(triton_type, str)
+            and not triton_type.startswith("*")
+        ):
+            if source is None:
+                raise NotImplementedError(
+                    f"cannot guard kernel divisibility specialization for {name}"
+                )
+            text = f"({source}) % 16 == 0"
+        if text is None:
+            return
+        guard = _specialization_guard(text)
+        if all(existing.key != guard.key for existing in self.specialization_guards):
+            self.specialization_guards.append(guard)
+
     def argument_type(self, value: Any) -> ir.Type:
         if isinstance(value, torch.fx.Node):
             value = self.values[value]
@@ -384,6 +587,7 @@ class TridentFxImporter:
         input_paths: Mapping[str, list[int | str]],
     ) -> tvm_ffi.api.FuncOp:
         """Build execution with the original signature and bind FX inputs locally."""
+        self.input_paths = {name: list(path) for name, path in input_paths.items()}
         producers: dict[str, torch.fx.Node] = {
             node.name: node for node in program.graph.nodes
         }
@@ -804,7 +1008,9 @@ class TridentFxImporter:
                                 if parameter.name in binder_values
                             }
                             config_kwargs = (
-                                {} if best_config is None else best_config.all_kwargs()
+                                {}
+                                if best_config is None
+                                else _config_kwargs(best_config)
                             )
                             runtime_kwargs = {
                                 "debug": binder_args.get("debug", function.debug)
@@ -847,10 +1053,48 @@ class TridentFxImporter:
                                 f"failed to get compiled Triton kernel for {node.name}"
                             )
                             grids = node.kwargs["grid"]
+                            rebuilt_grid: tuple[Any, ...] | None = None
                             if configs and best_config is not None:
-                                grid = grids[configs.index(best_config)]
+                                config_index = _match_config_index(configs, best_config)
+                                if config_index is not None:
+                                    grid = grids[config_index]
+                                else:
+                                    best_kwargs = _config_kwargs(best_config)
+                                    rebuilt: list[Any] = []
+                                    for dimension_index, dimension in enumerate(
+                                        grids[0]
+                                    ):
+                                        operands = _cdiv_operands(dimension)
+                                        if operands is None:
+                                            rebuilt.append(dimension)
+                                            continue
+                                        extent, divisor = operands
+                                        meta_key = _meta_key_for_grid_divisor(
+                                            configs,
+                                            grids,
+                                            dimension_index,
+                                            divisor,
+                                        )
+                                        if (
+                                            meta_key is None
+                                            or meta_key not in best_kwargs
+                                        ):
+                                            raise ValueError(
+                                                "unable to rebuild autotune grid for "
+                                                f"{best_config!r}"
+                                            )
+                                        rebuilt.append(
+                                            (extent, int(best_kwargs[meta_key]))
+                                        )
+                                    rebuilt_grid = tuple(rebuilt)
+                                    grid = rebuilt_grid
                             else:
                                 [grid] = grids
+                            rebuilt_dimensions = (
+                                None
+                                if rebuilt_grid is None
+                                else self.native_launch_grid(grid)
+                            )
                             arguments = cast(dict[str, Any], node.kwargs["kwargs"])
                             output_names: list[str] = node.kwargs.get(
                                 "tensors_to_clone", []
@@ -932,6 +1176,13 @@ class TridentFxImporter:
                                     raise RuntimeError(
                                         f"missing runtime argument for {name} of type {triton_type}"
                                     )
+                                self._record_kernel_specialization_guard(
+                                    parameter,
+                                    name,
+                                    triton_type,
+                                    descriptor,
+                                    operand,
+                                )
                                 specifications[name] = (
                                     specialization_attr,
                                     operand,
@@ -977,10 +1228,13 @@ class TridentFxImporter:
                                             attribute,
                                             tensor,
                                         )
-                                    dimensions = launch_stack.bind(
-                                        launch_result_types,
-                                        self.build_arguments(grid),
-                                    )
+                                    if rebuilt_dimensions is None:
+                                        dimensions = launch_stack.bind(
+                                            launch_result_types,
+                                            self.build_arguments(grid),
+                                        )
+                                    else:
+                                        dimensions = rebuilt_dimensions
                                     symbol = self._import_binary(kernel, node, loc)
                                     launched = tvm_ffi.api.kernel_launch(
                                         tvm_ffi.monad.ResultType.get(
@@ -1070,6 +1324,10 @@ class TridentFxImporter:
                                         specialization_id=self.specialization_id,
                                     )
                                     importer.module = self.module
+                                    importer.input_paths = self.input_paths
+                                    importer.specialization_guards = (
+                                        self.specialization_guards
+                                    )
                                     with ir.InsertionPoint(block):
                                         placeholders = [
                                             n

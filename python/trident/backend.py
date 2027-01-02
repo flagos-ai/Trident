@@ -227,9 +227,10 @@ class TridentGraphModule:
             dynamic_shapes=dynamic_shapes,
             strict=False,
         )
-        warmup_result = torch.fx.Interpreter(exported_program.module()).run(
-            *pytree.tree_leaves(exported_program.example_inputs)
-        )
+        # Autotuned kernels export one grid per config. Replaying that graph
+        # through FX/HOP passes the whole grid list into the launcher and fails.
+        # Run the original function so warmup, including mutations, matches eager.
+        warmup_result = self.fn(*args, **kwargs)
         self._output_spec = exported_program.call_spec.out_spec
 
         importer = TridentFxImporter(context=self.ctx, specialization_id=index)
@@ -310,7 +311,15 @@ class TridentGraphModule:
             input_paths=input_paths,
         )
         torch._dynamo.reset()
-        self._dispatcher.add(parse_guards(gs), input_types, main_func_name)
+        guards = {
+            code.key: code
+            for code in (*parse_guards(gs), *importer.specialization_guards)
+        }
+        self._dispatcher.add(
+            tuple(sorted(guards.values(), key=lambda code: code.priority)),
+            input_types,
+            main_func_name,
+        )
         self._sub_modules.append(importer.module)
         self.executor = self.stub_compile()
         gc.collect()

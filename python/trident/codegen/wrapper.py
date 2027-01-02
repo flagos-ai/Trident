@@ -14,6 +14,7 @@ from trident.codegen.alloc_split import (
     codegen_dump_dir,
     dump_alloc_split,
     dump_alloc_split_unavailable,
+    dump_codegen_source,
 )
 
 
@@ -50,11 +51,17 @@ def _attach_kernel_surface(
 
 
 class _JitNoSplitDump:
-    """Delegates to ``TridentGraphModule``; first call may write an N/A codegen stub."""
+    """Delegates to ``TridentGraphModule``; first call may dump codegen output."""
 
-    def __init__(self, kernel: TridentGraphModule, op_name: str) -> None:
+    def __init__(
+        self,
+        kernel: TridentGraphModule,
+        op_name: str,
+        dump_source: str | None = None,
+    ) -> None:
         self._kernel = kernel
         self._op_name = op_name
+        self._dump_source = dump_source
         self._dumped = False
         functools.update_wrapper(self, kernel.fn)
         self.fn = kernel.fn
@@ -63,7 +70,10 @@ class _JitNoSplitDump:
     def _maybe_dump(self) -> None:
         if self._dumped or codegen_dump_dir() is None:
             return
-        dump_alloc_split_unavailable(self._op_name)
+        if self._dump_source is None:
+            dump_alloc_split_unavailable(self._op_name)
+        else:
+            dump_codegen_source(self._op_name, self._dump_source)
         self._dumped = True
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -77,10 +87,11 @@ class _JitNoSplitDump:
 def bind_no_alloc_split_dump(
     kernel: TridentGraphModule,
     op_name: str,
+    dump_source: str | None = None,
 ) -> Callable[..., Any]:
     if codegen_dump_dir() is None:
         return kernel
-    return _JitNoSplitDump(kernel, op_name)
+    return _JitNoSplitDump(kernel, op_name, dump_source)
 
 
 def bind_alloc_split_public(
