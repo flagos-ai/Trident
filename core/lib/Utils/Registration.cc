@@ -25,6 +25,27 @@
 #include <mlir/InitAllDialects.h>
 #include <mlir/InitAllExtensions.h>
 #include <mlir/InitAllPasses.h>
+#include <mutex>
+namespace trident::conversion {
+#define GEN_PASS_REGISTRATION
+#include "trident/core/Conversion/Passes.h.inc"
+}
+namespace trident::tvm_ffi::abi {
+#define GEN_PASS_REGISTRATION
+#include "trident/core/Dialect/TVMFFI/ABI/Transforms/Passes.h.inc"
+}
+namespace trident::tvm_ffi::api {
+#define GEN_PASS_REGISTRATION
+#include "trident/core/Dialect/TVMFFI/API/Transforms/Passes.h.inc"
+}
+namespace trident::tvm_ffi::arith {
+#define GEN_PASS_REGISTRATION
+#include "trident/core/Dialect/TVMFFI/Arith/Transforms/Passes.h.inc"
+}
+namespace trident::tvm_ffi::monad {
+#define GEN_PASS_REGISTRATION
+#include "trident/core/Dialect/TVMFFI/Monad/Transforms/Passes.h.inc"
+}
 
 void trident::conversion::registerAllDialects(mlir::DialectRegistry &registry) {
   // Register base dialects before extensions and external interfaces.
@@ -40,16 +61,19 @@ void trident::conversion::registerAllDialects(mlir::DialectRegistry &registry) {
 }
 
 void trident::conversion::registerAllPasses() {
-  mlir::registerAllPasses();
-  trident::conversion::registerConvertDLPackToLLVMPass();
-  trident::conversion::registerConvertTVMFFIABIToFuncPass();
-  trident::conversion::registerConvertTVMFFIABIToLLVMPass();
-  trident::conversion::registerConvertTVMFFIAPIToABIPass();
-  trident::conversion::registerTridentLoweringPipelinePass();
-  trident::tvm_ffi::abi::registerLowerTVMFFIABIDeferPass();
-  trident::tvm_ffi::abi::registerLowerTVMFFIABITensorMetadataPass();
-  trident::tvm_ffi::abi::registerLowerTVMFFIABIToPackPass();
-  trident::tvm_ffi::api::registerLowerTVMFFIAPIKernelLaunchPass();
-  trident::tvm_ffi::arith::registerLowerTVMFFIArithPass();
-  trident::tvm_ffi::monad::registerLowerTVMFFIMonadPass();
+  static std::once_flag registrationFlag;
+  std::call_once(registrationFlag, [] {
+    mlir::registerAllPasses();
+    trident::conversion::registerConvertDLPackToLLVMPass();
+    trident::conversion::registerConvertTVMFFIABIToFuncPass();
+    trident::conversion::registerConvertTVMFFIABIToLLVMPass();
+    trident::conversion::registerConvertTVMFFIAPIToABIPass();
+    trident::conversion::registerTridentLoweringPipelinePass();
+    trident::tvm_ffi::abi::registerLowerTVMFFIABIDeferPass();
+    trident::tvm_ffi::abi::registerLowerTVMFFIABITensorMetadataPass();
+    trident::tvm_ffi::abi::registerLowerTVMFFIABIToPackPass();
+    trident::tvm_ffi::api::registerLowerTVMFFIAPIKernelLaunchPass();
+    trident::tvm_ffi::arith::registerLowerTVMFFIArithPass();
+    trident::tvm_ffi::monad::registerLowerTVMFFIMonadPass();
+  });
 }

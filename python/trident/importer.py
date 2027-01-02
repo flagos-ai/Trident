@@ -33,6 +33,7 @@ from trident.core.dialects import cf, scf, tvm_ffi
 from trident.utils.containers import container_read
 from trident.utils.monad import BindScope, ScopeStack, checked_call, pure
 from trident.utils.runtime import current_device
+from trident.utils.scf import if_op
 from trident.utils.types import array_type, value_type
 from trident.utils.values import (
     arithmetic,
@@ -603,7 +604,7 @@ class TridentFxImporter:
                 [packed_result] = packed_outputs_results
                 packed_success, packed_payload = tvm_ffi.monad.unpack(packed_result)
                 packed_success = tvm_ffi.abi.to(packed_success)
-                packed_outcome = scf.IfOp(
+                packed_outcome = if_op(
                     native(packed_success),
                     [tvm_ffi.abi.BoolType.get(), packed_any_type],
                     has_else=True,
@@ -614,7 +615,7 @@ class TridentFxImporter:
                     is_exc = tvm_ffi.api.isa(
                         packed_payload, tvm_ffi.api.ExceptionType.get()
                     )
-                    exc_branch = scf.IfOp(
+                    exc_branch = if_op(
                         is_exc,
                         [tvm_ffi.abi.BoolType.get(), packed_any_type],
                         has_else=True,
@@ -625,7 +626,7 @@ class TridentFxImporter:
                         is_tls = tvm_ffi.api.isa(
                             packed_payload, tvm_ffi.abi.BoolType.get()
                         )
-                        tls_branch = scf.IfOp(
+                        tls_branch = if_op(
                             is_tls,
                             [tvm_ffi.abi.BoolType.get(), packed_any_type],
                             has_else=True,
@@ -1276,7 +1277,7 @@ class TridentFxImporter:
                             ) as scope:
                                 payloads = scope.arguments
                                 *operand_values, condition = payloads
-                                conditional = scf.IfOp(
+                                conditional = if_op(
                                     native(condition),
                                     branch_types,
                                     has_else=True,

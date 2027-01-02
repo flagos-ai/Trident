@@ -8,6 +8,7 @@ add_mlir_library(
   DLPackToLLVM
   MLIRRegisterAllDialects
   MLIRRegisterAllExtensions
+  MLIRRegisterAllPasses
   MLIRSCFDialect
   MLIRToLLVMIRTranslationRegistration
   TVMFFIABIDialect
