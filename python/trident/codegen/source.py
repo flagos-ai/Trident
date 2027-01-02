@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import ast
 import inspect
-import os
 import tempfile
 import textwrap
 from collections.abc import Callable

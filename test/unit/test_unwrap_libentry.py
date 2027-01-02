@@ -75,12 +75,7 @@ class UnwrapLibentryTest(unittest.TestCase):
                 globals_["_TEST_LIBENTRY_KERNEL"] = previous
 
     def test_strip_libentry_decorators_from_source(self) -> None:
-        source = (
-            "@libentry()\n"
-            "@triton.jit\n"
-            "def embedding_kernel(x):\n"
-            "    return x\n"
-        )
+        source = "@libentry()\n@triton.jit\ndef embedding_kernel(x):\n    return x\n"
         stripped = strip_libentry_decorators_from_source(source)
         self.assertNotIn("libentry", stripped)
         self.assertIn("@triton.jit", stripped)

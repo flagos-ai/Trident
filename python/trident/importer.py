@@ -163,9 +163,7 @@ def _specialization_guard(text: str) -> ASTCode:
     return code
 
 
-def _match_config_index(
-    configs: Sequence[Any], best_config: Any
-) -> int | None:
+def _match_config_index(configs: Sequence[Any], best_config: Any) -> int | None:
     best = _config_kwargs(best_config)
     for index, config in enumerate(configs):
         if _config_kwargs(config) == best:
@@ -203,11 +201,7 @@ def _meta_key_for_grid_divisor(
 ) -> str | None:
     if not configs or not grids:
         return None
-    keys = [
-        str(key)
-        for key, value in configs[0].kwargs.items()
-        if value == divisor
-    ]
+    keys = [str(key) for key, value in configs[0].kwargs.items() if value == divisor]
     for key in keys:
         matched = True
         for config, grid in zip(configs, grids, strict=False):
@@ -452,11 +446,7 @@ class TridentFxImporter:
     def native_launch_grid(self, grid: Sequence[Any]) -> list[ir.Value]:
         dimensions: list[ir.Value] = []
         for item in grid:
-            if (
-                isinstance(item, tuple)
-                and len(item) == 2
-                and isinstance(item[1], int)
-            ):
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], int):
                 extent, divisor = item
                 extent_value = self.argument(extent)
                 added = arithmetic("add", extent_value, constant(divisor))
@@ -597,9 +587,7 @@ class TridentFxImporter:
         input_paths: Mapping[str, list[int | str]],
     ) -> tvm_ffi.api.FuncOp:
         """Build execution with the original signature and bind FX inputs locally."""
-        self.input_paths = {
-            name: list(path) for name, path in input_paths.items()
-        }
+        self.input_paths = {name: list(path) for name, path in input_paths.items()}
         producers: dict[str, torch.fx.Node] = {
             node.name: node for node in program.graph.nodes
         }
@@ -1073,7 +1061,9 @@ class TridentFxImporter:
                                 else:
                                     best_kwargs = _config_kwargs(best_config)
                                     rebuilt: list[Any] = []
-                                    for dimension_index, dimension in enumerate(grids[0]):
+                                    for dimension_index, dimension in enumerate(
+                                        grids[0]
+                                    ):
                                         operands = _cdiv_operands(dimension)
                                         if operands is None:
                                             rebuilt.append(dimension)
