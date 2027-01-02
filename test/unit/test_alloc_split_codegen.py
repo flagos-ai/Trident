@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -50,6 +52,15 @@ def _zeros_like_decorated(
     return out.fill_(0)
 
 
+_LATE_BOUND_SCALE = 1
+
+
+def _late_bound_add(x):
+    out = torch.empty_like(x)
+    out.copy_(x * _LATE_BOUND_SCALE)
+    return out
+
+
 class AllocSplitCodegenTest(unittest.TestCase):
     def test_split_zeros_like_pattern(self) -> None:
         split = try_alloc_split_codegen(_zeros_like)
@@ -80,6 +91,37 @@ class AllocSplitCodegenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = dump_alloc_split_unavailable("embedding", Path(tmp))
             self.assertEqual(path.read_text(encoding="utf-8"), ALLOC_SPLIT_NA_MARKER)
+
+    def test_skips_split_for_unregistered_dynamic_module(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_path = Path(tmp) / "_unregistered_alloc_split_mod.py"
+            mod_path.write_text(
+                "import torch\n"
+                "def dyn_op(x):\n"
+                "    out = torch.empty_like(x)\n"
+                "    return out.zero_()\n",
+                encoding="utf-8",
+            )
+            mod_name = "_unregistered_alloc_split_mod_not_in_sys_modules"
+            self.assertNotIn(mod_name, sys.modules)
+            spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            self.assertIsNone(try_alloc_split_codegen(mod.dyn_op))
+
+    def test_kernel_fn_shares_live_module_globals(self) -> None:
+        global _LATE_BOUND_SCALE
+        split = try_alloc_split_codegen(_late_bound_add)
+        assert split is not None
+        self.assertIs(split.kernel_fn.__globals__, _late_bound_add.__globals__)
+        prev = _LATE_BOUND_SCALE
+        try:
+            _LATE_BOUND_SCALE = 3
+            x = torch.tensor([1.0, 2.0])
+            torch.testing.assert_close(split.public_fn(x), x * 3)
+        finally:
+            _LATE_BOUND_SCALE = prev
 
 
 if __name__ == "__main__":
