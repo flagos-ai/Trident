@@ -5,32 +5,47 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "trident/ffi/LaunchView.h"
 #include <ATen/DLConvertor.h>
 #include <ATen/core/TensorBody.h>
 #include <ATen/ops/empty_strided.h>
 #include <Python.h> // IWYU pragma: keep
+#include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
 #include <dlpack/dlpack.h>
 #include <new>
 #include <optional>
 #include <pystate.h>
 #include <stdexcept>
+#include <string>
 #include <torch/csrc/Layout.h>
 #include <torch/csrc/MemoryFormat.h>
 #include <torch/csrc/inductor/aoti_torch/c/macros.h>
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
 #include <tvm/ffi/any.h>
+#include <tvm/ffi/container/array.h>
 #if __has_include(<tvm/ffi/base_detail.h>)
 #include <tvm/ffi/base_detail.h>
 #else
 #include <tvm/ffi/base_details.h>
 #endif
 #include <tvm/ffi/c_api.h>
+#include <tvm/ffi/container/map.h>
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/error.h>
+#include <tvm/ffi/function.h>
+#include <tvm/ffi/memory.h>
+#include <tvm/ffi/object.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ffi/type_traits.h>
+#include <utility>
+#include <vector>
 
 // X-Macro: (DLDataTypeCode, bits, aoti_torch_dtype_* function name)
 #define TRIDENT_TVMFFI_DTYPE_PAIR(X)                                           \
@@ -58,9 +73,436 @@
   X(kDLCPU, aoti_torch_device_type_cpu)                                        \
   X(kDLCUDA, aoti_torch_device_type_cuda)
 
+namespace trident::runtime {
+
+namespace {
+std::atomic<int64_t> modulesLoaded{0}, modulesUnloaded{0};
+using UnloadFn = void (*)(void *);
+constexpr int32_t kSupportsCluster = 1;
+} // namespace
+
+class KernelEntryObj : public tvm::ffi::Object {
+public:
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("trident.ffi.KernelEntry", KernelEntryObj,
+                                    tvm::ffi::Object);
+  static constexpr TVMFFISEqHashKind _type_s_eq_hash_kind =
+      kTVMFFISEqHashKindUniqueInstance;
+
+  void *module = nullptr;
+  void *function = nullptr;
+  int32_t device, arch;
+  bool supports_cluster = true;
+  UnloadFn unload_fn = nullptr;
+  void *library = nullptr;
+
+  KernelEntryObj(int32_t device, int32_t arch) : device(device), arch(arch) {}
+
+  ~KernelEntryObj() noexcept {
+    if (unload_fn) {
+      unload_fn(module);
+      ++modulesUnloaded;
+    }
+    if (library)
+      dlclose(library);
+  }
+};
+
+class KernelEntry : public tvm::ffi::ObjectRef {
+public:
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(KernelEntry,
+                                                tvm::ffi::ObjectRef,
+                                                KernelEntryObj);
+  explicit KernelEntry(tvm::ffi::ObjectPtr<KernelEntryObj> entry)
+      : ObjectRef(std::move(entry)) {}
+};
+
+class LaunchRecordObj : public tvm::ffi::Object {
+public:
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("trident.ffi.LaunchRecord", LaunchRecordObj,
+                                    tvm::ffi::Object);
+  static constexpr TVMFFISEqHashKind _type_s_eq_hash_kind =
+      kTVMFFISEqHashKindUniqueInstance;
+
+  KernelEntry kernel;
+  int64_t grid_id, abi_id;
+  int64_t block[3], cluster[3];
+  int64_t shared_bytes, kind;
+  std::vector<uint16_t> slot_map;
+
+  explicit LaunchRecordObj(KernelEntry kernel) : kernel(std::move(kernel)) {}
+
+  bool sameSemanticsAs(const LaunchRecordObj &other) const {
+    return kernel.same_as(other.kernel) &&
+           kernel->device == other.kernel->device &&
+           kernel->arch == other.kernel->arch &&
+           kernel->function == other.kernel->function &&
+           grid_id == other.grid_id && abi_id == other.abi_id &&
+           std::equal(block, block + 3, other.block) &&
+           std::equal(cluster, cluster + 3, other.cluster) &&
+           shared_bytes == other.shared_bytes && kind == other.kind &&
+           slot_map == other.slot_map;
+  }
+};
+
+class LaunchRecord : public tvm::ffi::ObjectRef {
+public:
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(LaunchRecord, tvm::ffi::ObjectRef,
+                                             LaunchRecordObj);
+};
+
+// make_launch_record(kernel, grid_id, abi_id, block, cluster, shared_bytes,
+//                    kind [, slot_map, candidate_count])
+static void makeLaunchRecord(tvm::ffi::PackedArgs args, tvm::ffi::Any *out) {
+  using Array = tvm::ffi::Array<int64_t>;
+  if (args.size() != 7 && args.size() != 9)
+    throw std::invalid_argument("expected 7 or 9 launch record arguments");
+  auto kernel = args[0].cast<KernelEntry>();
+  auto r = tvm::ffi::make_object<LaunchRecordObj>(kernel);
+  r->grid_id = args[1].cast<int64_t>();
+  r->abi_id = args[2].cast<int64_t>();
+  auto block = args[3].cast<Array>(), cluster = args[4].cast<Array>();
+  r->shared_bytes = args[5].cast<int64_t>();
+  r->kind = args[6].cast<int64_t>();
+  if (r->grid_id < 0 || r->abi_id < -1 || block.size() != 3 ||
+      cluster.size() != 3 || r->shared_bytes < 0 ||
+      r->shared_bytes > INT32_MAX || (r->kind != 0 && r->kind != 1) ||
+      (r->abi_id == -1) != (args.size() == 9))
+    throw std::invalid_argument("invalid launch metadata");
+  bool clustered = false;
+  for (int i = 0; i < 3; ++i) {
+    r->block[i] = block[i];
+    r->cluster[i] = cluster[i];
+    if (block[i] <= 0 || block[i] > INT32_MAX || cluster[i] <= 0 ||
+        cluster[i] > INT32_MAX)
+      throw std::invalid_argument("invalid block or cluster dimensions");
+    clustered |= cluster[i] > 1;
+  }
+  if (r->abi_id == -1) {
+    auto slots = args[7].cast<Array>();
+    auto count = args[8].cast<int64_t>();
+    if (count < 0 || count > UINT16_MAX + 1 || slots.size() > UINT16_MAX + 1)
+      throw std::invalid_argument("invalid slot count");
+    for (int64_t index : slots) {
+      if (index < 0 || index >= count)
+        throw std::invalid_argument("invalid launch source slot");
+      r->slot_map.push_back(static_cast<uint16_t>(index));
+    }
+  }
+  if (clustered && !r->kind)
+    throw std::invalid_argument("non-unit cluster requires cluster launch");
+  if (r->kind && !kernel->supports_cluster)
+    throw std::invalid_argument("backend does not support cluster launch");
+  *out = LaunchRecord(std::move(r));
+}
+
+class RouteEntryObj : public tvm::ffi::Object {
+public:
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("trident.ffi.RouteEntry", RouteEntryObj,
+                                    tvm::ffi::Object);
+  static constexpr TVMFFISEqHashKind _type_s_eq_hash_kind =
+      kTVMFFISEqHashKindUniqueInstance;
+
+  static constexpr int32_t kInlineWords = 16;
+  int64_t inline_words[kInlineWords];
+  std::vector<int64_t> heap_words;
+  int32_t count = 0;
+  LaunchRecord record;
+
+  RouteEntryObj(const int64_t *words, int32_t count, LaunchRecord value)
+      : count(count), record(std::move(value)) {
+    if (count <= kInlineWords)
+      std::memcpy(inline_words, words, count * sizeof(*words));
+    else
+      heap_words.assign(words, words + count);
+  }
+
+  bool matches(const int64_t *words, int32_t length) const noexcept {
+    const auto *saved =
+        count <= kInlineWords ? inline_words : heap_words.data();
+    return count == length &&
+           std::memcmp(saved, words, count * sizeof(*words)) == 0;
+  }
+};
+
+class RouteEntry : public tvm::ffi::ObjectRef {
+public:
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(RouteEntry, tvm::ffi::ObjectRef,
+                                                RouteEntryObj);
+
+  RouteEntry(const int64_t *words, int32_t count, LaunchRecord record)
+      : ObjectRef(tvm::ffi::make_object<RouteEntryObj>(words, count,
+                                                       std::move(record))) {}
+};
+
+} // namespace trident::runtime
+
+namespace {
+struct FunctionRouteState {
+  tvm::ffi::Map<int64_t, trident::runtime::RouteEntry> entries;
+  int32_t expected_count = -1;
+};
+
+void clearRoutes(FunctionRouteState &state) {
+  FunctionRouteState old;
+  std::swap(state.entries, old.entries);
+  state.expected_count = -1;
+}
+
+enum class ProbeResult { Empty, Found, Error };
+
+ProbeResult locateSlot(const FunctionRouteState &state, int64_t hash,
+                       const int64_t *words, int32_t count, int64_t &outSlot,
+                       std::optional<trident::runtime::RouteEntry> &outEntry) {
+  uint64_t slot = static_cast<uint64_t>(hash);
+  for (size_t remaining = state.entries.size() + 1; remaining; --remaining) {
+    outSlot = static_cast<int64_t>(slot);
+    auto existing = state.entries.Get(outSlot);
+    if (!existing) {
+      outEntry.reset();
+      return ProbeResult::Empty;
+    }
+    if ((*existing)->matches(words, count)) {
+      outEntry = std::move(existing);
+      return ProbeResult::Found;
+    }
+    slot += 1ULL;
+  }
+  return ProbeResult::Error;
+}
+
+int32_t routeError(const char *kind, const char *message) noexcept {
+  TVMFFIErrorSetRaisedFromCStr(kind, message);
+  return -1;
+}
+} // namespace
+
+// Borrow storage from the packed arguments themselves. Casting to temporary
+// String / Bytes objects would leave dangling pointers for inline values.
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_kernel_args(const TVMFFIAny *binary, const TVMFFIAny *name, void **data,
+                    size_t *size, const char **cstr) noexcept {
+  auto contents = [](const TVMFFIAny *arg, int small,
+                     int heap) -> TVMFFIByteArray {
+    if (arg && arg->type_index == small &&
+        arg->small_str_len < sizeof(arg->v_bytes))
+      return TVMFFISmallBytesGetContentByteArray(arg);
+    if (arg && arg->type_index == heap && arg->v_obj)
+      return *TVMFFIBytesGetByteArrayPtr(arg->v_obj);
+    return {};
+  };
+  auto bytes = contents(binary, kTVMFFISmallBytes, kTVMFFIBytes);
+  auto symbol = contents(name, kTVMFFISmallStr, kTVMFFIStr);
+  if (!data || !size || !cstr || !bytes.data || !bytes.size || !symbol.data ||
+      !symbol.size || std::memchr(symbol.data, 0, symbol.size) ||
+      symbol.data[symbol.size] != 0)
+    return routeError("ValueError", "invalid kernel binary or kernel name");
+  *data = const_cast<char *>(bytes.data);
+  *size = bytes.size;
+  *cstr = symbol.data;
+  return 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_kernel_error(int32_t stage) noexcept {
+  using namespace trident::runtime;
+  if (stage == 1)
+    return routeError("RuntimeError", "mgpuModuleLoad failed");
+  // The loader already released the module after failed symbol resolution.
+  ++modulesLoaded;
+  ++modulesUnloaded;
+  return routeError("RuntimeError", "mgpuModuleGetFunction failed");
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_kernel_entry_create(void *module, void *function, int32_t device,
+                            int32_t arch, int32_t flags, void (*unload)(void *),
+                            TVMFFIAny *out) noexcept {
+  using namespace trident::runtime;
+  ++modulesLoaded;
+  try {
+    if (!module || !function || !unload || !out)
+      throw std::invalid_argument("invalid kernel handles");
+    auto entry = tvm::ffi::make_object<KernelEntryObj>(device, arch);
+    // Replayed records may outlive the Engine that resolved this address.
+    Dl_info info{};
+    if (!dladdr(reinterpret_cast<void *>(unload), &info) || !info.dli_fname ||
+        !(entry->library = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD)))
+      throw std::runtime_error("cannot pin mgpuModuleUnload library");
+    entry->supports_cluster = (flags & kSupportsCluster) != 0;
+    entry->module = module;
+    entry->function = function;
+    entry->unload_fn = unload;
+#if __has_include(<tvm/ffi/base_detail.h>)
+    *out = tvm::ffi::detail::AnyUnsafe::MoveAnyToTVMFFIAny(
+        KernelEntry(std::move(entry)));
+#else
+    *out = tvm::ffi::details::AnyUnsafe::MoveAnyToTVMFFIAny(
+        KernelEntry(std::move(entry)));
+#endif
+    return 0;
+  } catch (const std::exception &error) {
+    // On failure ownership remains with the loader, which immediately unloads.
+    ++modulesUnloaded;
+    return routeError("RuntimeError", error.what());
+  } catch (...) {
+    ++modulesUnloaded;
+    return routeError("RuntimeError", "kernel entry creation failed");
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) void *
+trident_route_create() noexcept {
+  try {
+    return new (std::nothrow) FunctionRouteState();
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) void
+trident_route_destroy(void *raw) noexcept {
+  if (!raw)
+    return;
+  try {
+    delete static_cast<FunctionRouteState *>(raw);
+  } catch (...) {
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_route_clear(void *raw) noexcept {
+  if (!raw)
+    return routeError("RuntimeError", "trident route state is null");
+  try {
+    clearRoutes(*static_cast<FunctionRouteState *>(raw));
+    return 0;
+  } catch (...) {
+    return routeError("RuntimeError", "trident route clear failed");
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_route_install(void *raw, int64_t hash, const int64_t *words,
+                      int32_t count, const TVMFFIAny *recordAny) noexcept {
+  using namespace trident::runtime;
+  if (!raw || !words || count <= 0 || !recordAny)
+    return routeError("RuntimeError",
+                      "invalid arguments to trident_route_install");
+  if (recordAny->type_index != LaunchRecordObj::RuntimeTypeIndex() ||
+      !recordAny->v_obj)
+    return routeError("TypeError",
+                      "trident route install requires a LaunchRecord");
+  try {
+    auto record =
+        tvm::ffi::AnyView::CopyFromTVMFFIAny(*recordAny).cast<LaunchRecord>();
+    auto *state = static_cast<FunctionRouteState *>(raw);
+    if (state->expected_count >= 0 && state->expected_count != count)
+      return routeError("RuntimeError", "trident route key length mismatch");
+    int64_t slot;
+    std::optional<RouteEntry> entry;
+    auto result = locateSlot(*state, hash, words, count, slot, entry);
+    if (result == ProbeResult::Error)
+      return routeError("RuntimeError", "trident route probe failed");
+    if (result == ProbeResult::Found) {
+      if ((*entry)->record->sameSemanticsAs(*record.get()))
+        return 0;
+      entry.reset();
+      clearRoutes(*state);
+      return routeError("RuntimeError", "trident route map conflict for key");
+    }
+    state->entries.Set(slot, RouteEntry(words, count, std::move(record)));
+    state->expected_count = count;
+    return 0;
+  } catch (...) {
+    return routeError("RuntimeError", "trident route install failed");
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_route_lookup(void *raw, int64_t hash, const int64_t *words,
+                     int32_t count, TridentLaunchView *out) noexcept {
+  using namespace trident::runtime;
+  if (out)
+    *out = {};
+  if (!raw || !words || count <= 0 || !out)
+    return routeError("RuntimeError",
+                      "invalid arguments to trident_route_lookup");
+  try {
+    auto *state = static_cast<FunctionRouteState *>(raw);
+    if (state->expected_count >= 0 && state->expected_count != count)
+      return routeError("RuntimeError", "trident route key length mismatch");
+    int64_t slot;
+    std::optional<RouteEntry> entry;
+    auto result = locateSlot(*state, hash, words, count, slot, entry);
+    if (result == ProbeResult::Empty)
+      return 1;
+    if (result == ProbeResult::Error)
+      return routeError("RuntimeError", "trident route probe failed");
+    const auto &r = (*entry)->record;
+    auto *owned = const_cast<RouteEntryObj *>(entry->get());
+    TVMFFIObjectIncRef(owned);
+    *out = {owned,
+            r->kernel->function,
+            r->grid_id,
+            r->abi_id,
+            r->block[0],
+            r->block[1],
+            r->block[2],
+            r->cluster[0],
+            r->cluster[1],
+            r->cluster[2],
+            r->shared_bytes,
+            r->kind,
+            r->kernel->device};
+    return 0;
+  } catch (...) {
+    return routeError("RuntimeError", "trident route lookup failed");
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) void
+trident_route_release(void *owned) noexcept {
+  if (owned)
+    TVMFFIObjectDecRef(owned);
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t
+trident_route_slot_map(void *owned, const uint16_t **slots,
+                       int32_t *count) noexcept {
+  if (!owned || !slots || !count)
+    return routeError("RuntimeError",
+                      "invalid arguments to trident_route_slot_map");
+  auto *entry = static_cast<trident::runtime::RouteEntryObj *>(owned);
+  if (entry->record->abi_id != -1)
+    return routeError("TypeError", "expected indexed launch record");
+  const auto &map = entry->record->slot_map;
+  *slots = map.data();
+  *count = static_cast<int32_t>(map.size());
+  return 0;
+}
+
 TVM_FFI_STATIC_INIT_BLOCK() {
+  using namespace trident::runtime;
   namespace refl = tvm::ffi::reflection;
+  refl::ObjectDef<trident::runtime::RouteEntryObj>();
+  refl::ObjectDef<KernelEntryObj>();
+  refl::ObjectDef<LaunchRecordObj>();
   refl::GlobalDef()
+      .def("trident.runtime.make_fake_kernel_entry",
+           [](int64_t handle, int32_t device, int32_t arch) {
+             if (!handle)
+               throw std::invalid_argument("null fake handle");
+             auto entry = tvm::ffi::make_object<KernelEntryObj>(device, arch);
+             entry->function = reinterpret_cast<void *>(handle);
+             return KernelEntry(std::move(entry));
+           })
+      .def_packed("trident.runtime.make_launch_record", makeLaunchRecord)
+      .def("trident.runtime.kernel_resource_stats",
+           [] {
+             return tvm::ffi::Map<tvm::ffi::String, int64_t>{
+                 {"modules_loaded", modulesLoaded.load()},
+                 {"modules_unloaded", modulesUnloaded.load()}};
+           })
       .def("trident.runtime.tensor_clone",
            [](const tvm::ffi::Tensor &source) -> tvm::ffi::Tensor {
              const at::Tensor source_tensor = at::fromDLPack(source.ToDLPack());

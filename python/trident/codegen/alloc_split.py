@@ -21,6 +21,7 @@ import textwrap
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import FunctionType
 from typing import Any, Final
 
 ALLOC_CALL_WHITELIST: Final[frozenset[tuple[tuple[str, ...], str]]] = frozenset(
@@ -309,13 +310,25 @@ def _compile_function(
     func_def: ast.FunctionDef,
     *,
     globals_: dict[str, Any],
+    share_globals: bool = False,
 ) -> Callable[..., Any]:
     module = ast.Module(body=[func_def], type_ignores=[])
     ast.fix_missing_locations(module)
     code = compile(module, "<trident-codegen>", "exec")
-    namespace: dict[str, Any] = dict(globals_)
+    namespace: dict[str, Any] = {} if share_globals else dict(globals_)
     exec(code, namespace)  # noqa: S102
-    return namespace[func_def.name]
+    fn = namespace[func_def.name]
+    if not share_globals:
+        return fn
+    rebound = FunctionType(
+        fn.__code__,
+        globals_,
+        fn.__name__,
+        fn.__defaults__,
+        fn.__closure__,
+    )
+    rebound.__kwdefaults__ = fn.__kwdefaults__
+    return rebound
 
 
 @dataclass(frozen=True)
@@ -334,6 +347,8 @@ class AllocSplitResult:
 
 def try_alloc_split_codegen(fn: Callable[..., Any]) -> AllocSplitResult | None:
     if not inspect.isfunction(fn) or fn.__closure__:
+        return None
+    if fn.__module__ not in sys.modules:
         return None
     try:
         raw_source = inspect.getsource(fn)
@@ -364,18 +379,21 @@ def try_alloc_split_codegen(fn: Callable[..., Any]) -> AllocSplitResult | None:
         kernel_name=kernel_name,
         kernel_arg_names=kernel_arg_names,
     )
+    dump_public_def = copy.deepcopy(public_def)
+    dump_public_def.decorator_list = copy.deepcopy(func_def.decorator_list)
 
-    public_module = ast.Module(body=[public_def], type_ignores=[])
+    public_module = ast.Module(body=[dump_public_def], type_ignores=[])
     kernel_module = ast.Module(body=[kernel_def], type_ignores=[])
     ast.fix_missing_locations(public_module)
     ast.fix_missing_locations(kernel_module)
     public_source = ast.unparse(public_module) + "\n"
     kernel_source = ast.unparse(kernel_module) + "\n"
 
-    globals_ = dict(fn.__globals__)
-    kernel_fn = _compile_function(kernel_def, globals_=globals_)
-    globals_[kernel_name] = kernel_fn
-    public_fn = _compile_function(public_def, globals_=globals_)
+    kernel_fn = _compile_function(
+        kernel_def, globals_=fn.__globals__, share_globals=True
+    )
+    public_globals = {**fn.__globals__, kernel_name: kernel_fn}
+    public_fn = _compile_function(public_def, globals_=public_globals)
 
     return AllocSplitResult(
         original_name=func_def.name,
@@ -398,6 +416,16 @@ def dump_alloc_split_unavailable(op_name: str, root: Path | None = None) -> Path
     dump_root.mkdir(parents=True, exist_ok=True)
     path = dump_root / f"{op_name}.py"
     path.write_text(ALLOC_SPLIT_NA_MARKER, encoding="utf-8")
+    return path
+
+
+def dump_codegen_source(op_name: str, source: str, root: Path | None = None) -> Path:
+    dump_root = root or codegen_dump_dir()
+    if dump_root is None:
+        raise ValueError("TRIDENT_CODEGEN_DUMP_DIR is not set")
+    dump_root.mkdir(parents=True, exist_ok=True)
+    path = dump_root / f"{op_name}.py"
+    path.write_text(source, encoding="utf-8")
     return path
 
 

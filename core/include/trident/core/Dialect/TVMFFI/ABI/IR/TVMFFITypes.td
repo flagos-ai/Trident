@@ -82,6 +82,9 @@ def TVMFFIABI_ObjectType : TVMFFIABI_Type<"Object", "object">;
 def TVMFFIABI_PackArgumentsType
     : TVMFFIABI_Type<"PackArguments", "pack.arguments">;
 
+// Borrowed module-owned map state, outside the tagged C ABI.
+def TVMFFIABI_RouteMapRefType : TVMFFIABI_Type<"RouteMapRef", "route_map_ref">;
+
 def AnyTVMFFIABIValueType
     : AnyTypeOf<[TVMFFIABI_AnyType, TVMFFIABI_ArrayType, TVMFFIABI_BoolType,
                  TVMFFIABI_DTypeType, TVMFFIABI_DeviceType,

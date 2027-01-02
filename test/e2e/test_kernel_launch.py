@@ -42,14 +42,14 @@ class KernelLaunchTest(unittest.TestCase):
             nonlocal reject_first
             value = torch.zeros(64, device="cuda")
             if reject_first:
-                # Build the first specialization, then make its launch reject every
-                # non-null user-space pointer. This exercises rejection after clone,
-                # independent of Dynamo's earlier argument guards.
+                # Build the first specialization, then make its dynamic launch
+                # reject every non-null user-space pointer. This exercises
+                # rejection after clone, independent of Dynamo's earlier guards.
                 compiled(value)
                 launches: list[ir.Operation] = []
 
                 def collect(operation: ir.Operation) -> ir.WalkResult:
-                    if operation.name == "tvm_ffi_api.kernel_launch":
+                    if operation.name == "tvm_ffi_api.dynamic_kernel_launch":
                         launches.append(operation)
                     return ir.WalkResult.ADVANCE
 

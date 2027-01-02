@@ -115,10 +115,10 @@ func.func @wrong_parent() {
 // -----
 
 module {
-  func.func @invalid_constant_specialization_type(%value: !tvm_ffi_abi.int) {
+  func.func @invalid_constant_specialization_type(%fn: !llvm.ptr, %value: !tvm_ffi_abi.int) {
     %one = arith.constant 1 : i64
     // expected-error@+1 {{constant specialization requires an i1, i64, f64, string, or tuple value}}
-    %result = "tvm_ffi_api.kernel_launch"(%one, %one, %one, %one, %one, %one, %value) <{kernel = @kernel::@entry, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1>, specializations = [#tvm_ffi_api.constant_specialization<value = 1 : i32>]}> : (i64, i64, i64, i64, i64, i64, !tvm_ffi_abi.int) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    %result = "tvm_ffi_api.dynamic_kernel_launch"(%fn, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %value) <{specializations = [#tvm_ffi_api.constant_specialization<value = 1 : i32>]}> : (!llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, !tvm_ffi_abi.int) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none>
     func.return
   }
 }
@@ -126,10 +126,10 @@ module {
 // -----
 
 module {
-  func.func @invalid_specialization_element(%value: !tvm_ffi_abi.int) {
+  func.func @invalid_specialization_element(%fn: !llvm.ptr, %value: !tvm_ffi_abi.int) {
     %one = arith.constant 1 : i64
-    // expected-error@+1 {{'tvm_ffi_api.kernel_launch' op attribute 'specializations' failed to satisfy constraint: array of Triton argument specializations}}
-    %result = "tvm_ffi_api.kernel_launch"(%one, %one, %one, %one, %one, %one, %value) <{kernel = @kernel::@entry, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1>, specializations = [42 : i64]}> : (i64, i64, i64, i64, i64, i64, !tvm_ffi_abi.int) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    // expected-error@+1 {{'tvm_ffi_api.dynamic_kernel_launch' op attribute 'specializations' failed to satisfy constraint: array of Triton argument specializations}}
+    %result = "tvm_ffi_api.dynamic_kernel_launch"(%fn, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %value) <{specializations = [42 : i64]}> : (!llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, !tvm_ffi_abi.int) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none>
     func.return
   }
 }
@@ -137,36 +137,20 @@ module {
 // -----
 
 module {
-  func.func @missing_specialization(%value: !tvm_ffi_abi.int) {
+  func.func @specializations_size(%fn: !llvm.ptr, %tensor: !tvm_ffi_abi.tensor, %value: !tvm_ffi_abi.int) {
     %one = arith.constant 1 : i64
-    // expected-error@+4 {{expected attribute value}}
-    %launch_0 = tvm_ffi_api.kernel_launch @kernel::@entry
-        blocks in (%one, %one, %one) : i64
-        threads in (%one, %one, %one)
-        args (%value : !tvm_ffi_abi.int) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none>
-    func.return
-  }
-}
-
-// -----
-
-module {
-  func.func @specializations_size(%tensor: !tvm_ffi_abi.tensor, %value: !tvm_ffi_abi.int) {
-    %one = arith.constant 1 : i64
-    // expected-error@+1 {{'tvm_ffi_api.kernel_launch' op specializations and kernel operands must have the same size}}
-    %result = "tvm_ffi_api.kernel_launch"(%one, %one, %one, %one, %one, %one, %tensor, %value) <{kernel = @kernel::@entry, operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 2>, specializations = [#tvm_ffi_api.variable_specialization<kind = !llvm.ptr, divisibility = 16>]}> : (i64, i64, i64, i64, i64, i64, !tvm_ffi_abi.tensor, !tvm_ffi_abi.int) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+    // expected-error@+1 {{'tvm_ffi_api.dynamic_kernel_launch' op specializations and kernel operands must have the same size}}
+    %result = "tvm_ffi_api.dynamic_kernel_launch"(%fn, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %tensor, %value) <{specializations = [#tvm_ffi_api.variable_specialization<kind = !llvm.ptr, divisibility = 16>]}> : (!llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, !tvm_ffi_abi.tensor, !tvm_ffi_abi.int) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none>
     func.return
   }
 }
 
 // -----
 module {
-  func.func @invalid_payload() {
+  func.func @invalid_payload(%fn: !llvm.ptr) {
     %one = arith.constant 1 : i64
     // expected-error@+1 {{must return Result<None>}}
-    %launch = tvm_ffi_api.kernel_launch @kernel::@entry
-        blocks in (%one, %one, %one) : i64 threads in (%one, %one, %one)
-        args (%one : i64 #tvm_ffi_api.variable_specialization<kind = i64>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.int>
+    %launch = tvm_ffi_api.dynamic_kernel_launch %fn, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one {specializations = [#tvm_ffi_api.variable_specialization<kind = i64>]} : (!llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> !tvm_ffi_monad.result<!tvm_ffi_abi.int>
     func.return
   }
 }
@@ -255,12 +239,11 @@ func.func @is_unindexed(%input: !tvm_ffi_api.any) -> i1 {
 
 // -----
 
-func.func @native_launch_rejects_semantic_operand(%value: !tvm_ffi_abi.int) {
+func.func @native_launch_rejects_semantic_operand(%fn: !llvm.ptr, %value: !tvm_ffi_abi.int) {
   %one = arith.constant 1 : i64
+  %s = arith.constant 0 : i32
   // expected-error@+1 {{kernel operands must have native integer, float or pointer types}}
-  tvm_ffi_abi.native_kernel_launch @kernel::@entry
-    blocks in (%one, %one, %one) : i64 threads in (%one, %one, %one)
-    args (%value : !tvm_ffi_abi.int)
+  %status = tvm_ffi_abi.dynamic_native_kernel_launch %fn, %one, %one, %one, %one, %one, %one, %one, %one, %one, %s, %one, %one, %value : (!llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i32, i64, i64, !tvm_ffi_abi.int) -> i32
   return
 }
 
@@ -278,4 +261,40 @@ func.func @global_result_result() {
   // expected-error@+1 {{result #0 must be TVM FFI semantic value}}
   %result = tvm_ffi_api.global.call "test.identity"() : () -> !tvm_ffi_monad.result<!tvm_ffi_abi.int>
   return
+}
+
+// -----
+
+#invalid = #tvm_ffi_api.constant_specialization<value = 7 : i64>
+!result = !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+func.func @invalid_indexed(%lease: !llvm.ptr, %fn: !llvm.ptr, %x: i64) -> !result {
+  %one = arith.constant 1 : i64
+  // expected-error@+1 {{indexed slots require physical-only variable specializations}}
+  %r = tvm_ffi_api.dynamic_indexed_kernel_launch %lease, %fn, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %x
+    {specializations = [#invalid]} : (!llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> !result
+  return %r : !result
+}
+
+// -----
+
+#invalid = #tvm_ffi_api.variable_specialization<kind = i64, divisibility = 16>
+!result = !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+func.func @invalid_indexed(%lease: !llvm.ptr, %fn: !llvm.ptr, %x: i64) -> !result {
+  %one = arith.constant 1 : i64
+  // expected-error@+1 {{indexed slots require physical-only variable specializations}}
+  %r = tvm_ffi_api.dynamic_indexed_kernel_launch %lease, %fn, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %x
+    {specializations = [#invalid]} : (!llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> !result
+  return %r : !result
+}
+
+// -----
+
+#narrow = #tvm_ffi_api.variable_specialization<kind = i32>
+!result = !tvm_ffi_monad.result<!tvm_ffi_abi.none>
+func.func @unpacked_indexed_slot(%lease: !llvm.ptr, %fn: !llvm.ptr, %x: i64) -> !result {
+  %one = arith.constant 1 : i64
+  // expected-error@+1 {{indexed integer slot requires a pre-packed operand of type 'i32', got 'i64'}}
+  %r = tvm_ffi_api.dynamic_indexed_kernel_launch %lease, %fn, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %one, %x
+    {specializations = [#narrow]} : (!llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> !result
+  return %r : !result
 }

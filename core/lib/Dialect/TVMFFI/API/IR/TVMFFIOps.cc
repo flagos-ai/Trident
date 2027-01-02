@@ -16,6 +16,7 @@
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
+#include <llvm/ADT/TypeSwitch.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/LLVMIR/LLVMTypes.h>
 #include <mlir/IR/Attributes.h>
@@ -241,67 +242,145 @@ mlir::LogicalResult GetOp::verify() {
                    << tvmFFIType << " to " << resultType;
 }
 
-mlir::ParseResult KernelLaunchOp::parseKernelArguments(
-    mlir::OpAsmParser &parser,
-    llvm::SmallVectorImpl<mlir::OpAsmParser::UnresolvedOperand> &operands,
-    llvm::SmallVectorImpl<mlir::Type> &types,
-    mlir::ArrayAttr &specializations) {
-  llvm::SmallVector<mlir::Attribute> parsedSpecializations;
-
-  do {
-    mlir::OpAsmParser::UnresolvedOperand operand;
-    if (parser.parseOperand(operand) || parser.parseColon()) {
-      return mlir::failure();
-    }
-
-    mlir::Type type;
-    if (parser.parseType(type)) {
-      return mlir::failure();
-    }
-
-    mlir::Attribute specialization;
-    if (parser.parseAttribute(specialization)) {
-      return mlir::failure();
-    }
-    parsedSpecializations.push_back(specialization);
-    operands.push_back(operand);
-    types.push_back(type);
-  } while (mlir::succeeded(parser.parseOptionalComma()));
-
-  specializations =
-      mlir::ArrayAttr::get(parser.getContext(), parsedSpecializations);
+template <typename Op> static mlir::LogicalResult verifyLaunch(Op op) {
+  if (!mlir::isa<abi::NoneType>(
+          mlir::cast<TVMFFIResultTypeInterface>(op.getResult().getType())
+              .getPayloadType())) {
+    return op.emitOpError("must return Result<None>");
+  }
+  if (op.getSpecializations().size() != op.getKernelOperands().size()) {
+    return op.emitOpError(
+        "specializations and kernel operands must have the same size");
+  }
   return mlir::success();
 }
 
-void KernelLaunchOp::printKernelArguments(mlir::OpAsmPrinter &printer,
-                                          mlir::Operation *op [[maybe_unused]],
-                                          mlir::OperandRange operands,
-                                          mlir::TypeRange types,
-                                          mlir::ArrayAttr specializations) {
-  assert(operands.size() == types.size());
-  assert(specializations.size() == operands.size());
-
-  llvm::interleaveComma(llvm::enumerate(llvm::zip(operands, types)),
-                        printer.getStream(), [&](auto indexedOperandAndType) {
-                          auto [index, operandsAndType] = indexedOperandAndType;
-                          auto [operand, type] = operandsAndType;
-                          printer.printOperand(operand);
-                          printer << " : ";
-                          printer.printType(type);
-                          printer << ' ';
-                          printer.printAttribute(specializations[index]);
-                        });
+mlir::LogicalResult DynamicKernelLaunchOp::verify() {
+  return verifyLaunch(*this);
 }
 
-mlir::LogicalResult KernelLaunchOp::verify() {
-  if (!mlir::isa<abi::NoneType>(
-          mlir::cast<TVMFFIResultTypeInterface>(getResult().getType())
-              .getPayloadType())) {
-    return emitOpError("must return Result<None>");
+mlir::LogicalResult DynamicIndexedKernelLaunchOp::verify() {
+  if (mlir::failed(verifyLaunch(*this)))
+    return mlir::failure();
+
+  // The slot map selects pre-packed candidates without evaluating guards.
+  for (auto [attr, operand] :
+       llvm::zip_equal(getSpecializations(), getKernelOperands())) {
+    auto param = mlir::dyn_cast<VariableSpecializationAttr>(attr);
+    if (!param || !param.isPhysicalOnly())
+      return emitOpError(
+          "indexed slots require physical-only variable specializations");
+    auto target = mlir::dyn_cast<mlir::IntegerType>(param.getTargetType());
+    if (target && target.getWidth() > 1 && target.getWidth() < 64 &&
+        operand.getType() != target)
+      return emitOpError(
+                 "indexed integer slot requires a pre-packed operand of type ")
+             << target << ", got " << operand.getType();
   }
-  if (getSpecializations().size() != getKernelOperands().size()) {
-    return emitOpError(
-        "specializations and kernel operands must have the same size");
+  return mlir::success();
+}
+
+mlir::ParseResult TritonDispatchOp::parseDispatchOperandTypes(
+    mlir::OpAsmParser &parser, llvm::SmallVectorImpl<mlir::Type> &types) {
+  if (parser.parseLParen())
+    return mlir::failure();
+  if (mlir::succeeded(parser.parseOptionalRParen()))
+    return mlir::success();
+  do {
+    mlir::Type type;
+    if (parser.parseType(type))
+      return mlir::failure();
+    types.push_back(type);
+  } while (mlir::succeeded(parser.parseOptionalComma()));
+  return parser.parseRParen();
+}
+
+void TritonDispatchOp::printDispatchOperandTypes(mlir::OpAsmPrinter &printer,
+                                                 mlir::Operation *,
+                                                 mlir::TypeRange types) {
+  printer << "(";
+  llvm::interleaveComma(types, printer,
+                        [&](mlir::Type type) { printer.printType(type); });
+  printer << ")";
+}
+
+mlir::LogicalResult TritonDispatchOp::verify() {
+  auto resultType =
+      mlir::dyn_cast<TVMFFIResultTypeInterface>(getResult().getType());
+  if (!resultType || !mlir::isa<abi::NoneType>(resultType.getPayloadType()))
+    return emitOpError("must return Result<None>");
+  auto functionRoute = getFunctionRouteAttr();
+  for (auto field :
+       functionRoute.getFields().getAsRange<ClassificationAttrInterface>()) {
+    int64_t index = field.getOperandIndex();
+    if (static_cast<uint64_t>(index) >= getDispatchOperands().size())
+      return emitOpError("function_route operand_index is out of bounds");
+    mlir::Type type = getDispatchOperands()[index].getType();
+    auto result =
+        llvm::TypeSwitch<ClassificationAttrInterface, mlir::LogicalResult>(
+            field)
+            .Case<SingletonClassificationAttr>(
+                [](auto) { return mlir::success(); })
+            .Case<TensorClassificationAttr>(
+                [&](auto tensor) -> mlir::LogicalResult {
+                  if (mlir::isa<TensorType, abi::TensorType>(type))
+                    return mlir::success();
+                  if (tensor.getIncludeDtype())
+                    return emitOpError("dtype route requires a tensor operand");
+                  if (!mlir::isa<mlir::LLVM::LLVMPointerType>(type))
+                    return emitOpError("tensor classification requires a "
+                                       "tensor or LLVM pointer operand");
+                  return mlir::success();
+                })
+            .Case<IntegerClassificationAttr>([&](auto) -> mlir::LogicalResult {
+              if (!mlir::isa<mlir::IntegerType, abi::IntType, abi::BoolType>(
+                      type))
+                return emitOpError("function_route requires an integer or TVM "
+                                   "FFI int/bool operand");
+              if (auto integer = mlir::dyn_cast<mlir::IntegerType>(type);
+                  integer && integer.getWidth() > 64)
+                return emitOpError("function_route operand integer width must "
+                                   "not exceed 64 bits");
+
+              return mlir::success();
+            })
+            .Default([&](auto) -> mlir::LogicalResult {
+              return emitOpError("unsupported classification");
+            });
+    if (mlir::failed(result))
+      return mlir::failure();
+  }
+  for (mlir::Region &region : getOperation()->getRegions()) {
+    if (!region.hasOneBlock())
+      return emitOpError("each region must contain exactly one block");
+    mlir::Block &block = region.front();
+    if (&region == &getHitRegion()) {
+      auto ptr = mlir::LLVM::LLVMPointerType::get(getContext());
+      auto args = block.getArguments();
+      if (args.size() != 13 || args.front().getType() != ptr ||
+          args[11].getType() != ptr ||
+          !args[12].getType().isSignlessInteger(64) ||
+          !llvm::all_of(args.slice(1, 10), [](mlir::Value arg) {
+            return arg.getType().isSignlessInteger(64);
+          }))
+        return emitOpError("function_route hit requires !llvm.ptr, ten i64 "
+                           "values, a !llvm.ptr lease and an i64 device");
+    } else {
+      if (block.getNumArguments() != functionRoute.getFields().size() + 1 ||
+          !block.getArgument(0).getType().isInteger(1) ||
+          !llvm::all_of(block.getArguments().drop_front(), [](mlir::Value arg) {
+            return arg.getType().isInteger(64);
+          }))
+        return emitOpError("function_route fallback requires i1 followed by "
+                           "one i64 per field");
+    }
+    auto yield = block.empty() ? DispatchYieldOp{}
+                               : mlir::dyn_cast<DispatchYieldOp>(block.back());
+    if (!yield)
+      return emitOpError("each region must terminate with dispatch_yield");
+    if (yield.getValue().getType() != getResult().getType())
+      return emitOpError(
+          "dispatch_yield value type must match the dispatch result");
   }
   return mlir::success();
 }
@@ -368,6 +447,12 @@ mlir::LogicalResult TensorLiteralOp::verify() {
     return emitOpError(
         "requires an integer, boolean, or floating-point element type");
   }
+  return mlir::success();
+}
+
+mlir::LogicalResult RouteInstallRecordOp::verify() {
+  if (getWords().empty())
+    return emitOpError("requires at least one route word");
   return mlir::success();
 }
 

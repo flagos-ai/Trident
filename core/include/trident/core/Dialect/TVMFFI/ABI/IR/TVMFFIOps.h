@@ -12,6 +12,7 @@
 #include "trident/core/Dialect/TVMFFI/ABI/IR/TVMFFITypes.h"
 #include "trident/core/Dialect/TVMFFI/Support/TVMFFIInterfaces.h"
 #include <mlir/Bytecode/BytecodeOpInterface.h>
+#include <mlir/Dialect/LLVMIR/LLVMTypes.h>
 #include <mlir/IR/Builders.h>
 #include <mlir/IR/BuiltinTypes.h>
 #include <mlir/IR/Dialect.h>

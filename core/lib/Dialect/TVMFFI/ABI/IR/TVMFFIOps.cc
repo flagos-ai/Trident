@@ -38,6 +38,12 @@
 
 namespace trident::tvm_ffi::abi {
 
+mlir::LogicalResult FunctionRouteGetOp::verify() {
+  if (getSite().empty())
+    return emitOpError("requires a non-empty site");
+  return mlir::success();
+}
+
 mlir::Block *DeferOp::addEntryBlock(mlir::OpBuilder &builder) {
   if (mlir::Block *entry = getEntryBlock()) {
     return entry;
@@ -272,15 +278,23 @@ mlir::LogicalResult GetOp::verify() {
                    << tvmFFIType << " to " << resultType;
 }
 
-mlir::LogicalResult NativeKernelLaunchOp::verify() {
-  for (mlir::Type const type : getKernelOperands().getTypes()) {
+template <typename Op> static mlir::LogicalResult verifyNativeLaunch(Op op) {
+  for (mlir::Type const type : op.getKernelOperands().getTypes()) {
     if (!mlir::isa<mlir::IntegerType, mlir::FloatType,
                    mlir::LLVM::LLVMPointerType>(type)) {
-      return emitOpError(
+      return op.emitOpError(
           "kernel operands must have native integer, float or pointer types");
     }
   }
   return mlir::success();
+}
+
+mlir::LogicalResult DynamicNativeKernelLaunchOp::verify() {
+  return verifyNativeLaunch(*this);
+}
+
+mlir::LogicalResult DynamicIndexedNativeKernelLaunchOp::verify() {
+  return verifyNativeLaunch(*this);
 }
 
 mlir::LogicalResult CallOp::verify() {
@@ -391,6 +405,18 @@ mlir::LogicalResult ToOp::verify() {
   }
   return emitOpError("unsupported native-to-TVM FFI conversion from ")
          << nativeType << " to " << resultType;
+}
+
+mlir::LogicalResult RouteInstallRecordOp::verify() {
+  if (getWords().empty())
+    return emitOpError("requires at least one route word");
+  return mlir::success();
+}
+
+mlir::LogicalResult RouteLookupOp::verify() {
+  if (getWords().empty())
+    return emitOpError("requires at least one route word");
+  return mlir::success();
 }
 
 } // namespace trident::tvm_ffi::abi

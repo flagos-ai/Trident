@@ -21,12 +21,14 @@ add_mlir_conversion_library(
   LINK_LIBS
   PUBLIC
   ConversionUtils
+  MLIRArithToLLVM
   MLIRControlFlowTransforms
   MLIRFuncDialect
   MLIRLLVMCommonConversion
   MLIRLLVMDialect
   MLIRPass
   MLIRSCFDialect
+  MLIRUBToLLVM
   TVMFFIABIDialect)
 
 target_link_libraries(TVMFFIABIToLLVM PUBLIC ${TORCH_LIBRARIES})

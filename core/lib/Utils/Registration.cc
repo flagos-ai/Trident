@@ -9,7 +9,6 @@
 #include "trident/core/Conversion/DLPackToLLVM/DLPackToLLVM.h"
 #include "trident/core/Conversion/Pipeline/Pipeline.h"
 #include "trident/core/Conversion/TVMFFIABIToFunc/TVMFFIABIToFunc.h"
-#include "trident/core/Conversion/TVMFFIABIToGPU/TVMFFIABIToGPU.h"
 #include "trident/core/Conversion/TVMFFIABIToLLVM/TVMFFIABIToLLVM.h"
 #include "trident/core/Conversion/TVMFFIAPIToABI/TVMFFIAPIToABI.h"
 #include "trident/core/Dialect/DLPack/IR/DLPackDialect.h"
@@ -52,9 +51,6 @@ void trident::conversion::registerAllPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return trident::conversion::createConvertTVMFFIABIToFunc();
-  });
-  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
-    return trident::conversion::createConvertTVMFFIABIToGPU();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return trident::conversion::createConvertTVMFFIABIToLLVM();

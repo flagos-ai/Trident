@@ -42,22 +42,6 @@ func.func @pack_unpack(%integer: !tvm_ffi_abi.int, %boolean: !tvm_ffi_abi.bool, 
 
 // -----
 
-// CHECK-LABEL: func.func @kernel_specializations(
-// CHECK-SAME: %[[TENSOR:[a-zA-Z0-9_]+]]: !tvm_ffi_abi.tensor, %[[SIZE:[a-zA-Z0-9_]+]]: !tvm_ffi_abi.int) {
-// CHECK: tvm_ffi_api.kernel_launch @kernel::@entry
-// CHECK-SAME: args(%[[TENSOR]] : !tvm_ffi_abi.tensor #tvm_ffi_api.variable_specialization<kind = !llvm.ptr, divisibility = 16>, %[[SIZE]] : !tvm_ffi_abi.int #tvm_ffi_api.constant_specialization<value = 4 : i64>)
-func.func @kernel_specializations(%tensor: !tvm_ffi_abi.tensor,
-    %size: !tvm_ffi_abi.int) {
-  %one = arith.constant 1 : i64
-  %launch_0 = tvm_ffi_api.kernel_launch @kernel::@entry
-      blocks in (%one, %one, %one) : i64
-      threads in (%one, %one, %one)
-      args (%tensor : !tvm_ffi_abi.tensor #tvm_ffi_api.variable_specialization<kind = !llvm.ptr, divisibility = 16>, %size : !tvm_ffi_abi.int #tvm_ffi_api.constant_specialization<value = 4 : i64>) -> !tvm_ffi_monad.result<!tvm_ffi_abi.none>
-  func.return
-}
-
-// -----
-
 // CHECK-LABEL: func.func @function_call() -> !tvm_ffi_abi.array {
 // CHECK-NEXT: [[ARRAY_FUNC:%[a-zA-Z0-9_]+]] = tvm_ffi_api.function.get_global "ffi.Array" : !tvm_ffi_abi.function
 // CHECK-NEXT: [[ARRAY_RESULT:%[a-zA-Z0-9_]+]] = tvm_ffi_api.function.call [[ARRAY_FUNC]] : !tvm_ffi_abi.function() : () -> !tvm_ffi_abi.array

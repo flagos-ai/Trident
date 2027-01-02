@@ -1,6 +1,7 @@
 // Part of the Trident project, under the MIT License.
 // SPDX-License-Identifier: MIT
 
+include "mlir/Dialect/LLVMIR/LLVMOpBase.td"
 include "trident/core/Dialect/TVMFFI/API/IR/TVMFFIOpBase.td"
 
 class TVMFFIAPI_TensorIndexedMetadataOp<string mnemonic>
@@ -250,70 +251,39 @@ def TVMFFIAPI_KernelOperandType
     : AnyTypeOf<[AnyTVMFFISemanticType, F64, I1, I64],
                 "TVM FFI value or native scalar accepted by a Triton launch">;
 
-def TVMFFIAPI_KernelLaunchOp
-    : TVMFFIAPI_Op<
-          "kernel_launch", [AttrSizedOperandSegments,
-                            AllTypesMatch<["gridSizeX", "gridSizeY",
-                                           "gridSizeZ", "blockSizeX",
-                                           "blockSizeY", "blockSizeZ"]>]> {
-  let summary = "Launch a compiled kernel entry point";
-  // clang-format off
-  let description = [{
-    Returns Result<None>: success after launching, failure on specialization
-    rejection without launching. Failure does not set a runtime error. The
-    caller propagates rejection through Results and handles it at its boundary.
-    Success does not imply asynchronous GPU execution has completed.
+def TVMFFIAPI_DispatchYieldOp
+    : TVMFFIAPI_Op<"dispatch_yield", [Pure, ReturnLike, Terminator,
+                                      HasParent<"TritonDispatchOp">]> {
+  let arguments = (ins TVMFFI_ResultType:$value);
+  let results = (outs);
+  let assemblyFormat = "$value attr-dict `:` type($value)";
+}
 
-    Models launching a compiled kernel symbol with explicit grid/block sizes.
-    Operands use TVM FFI semantic values or native scalars. Each operand's
-    specialization attribute defines its runtime precondition. Constant
-    specializations are guard-only, while variable specializations are passed
-    to the compiled Triton kernel.
-
-    Optionally supports cluster-level parallelism via `clusterSizeX`,
-    `clusterSizeY`, and `clusterSizeZ` arguments. When present, the kernel
-    is launched with the specified thread-block cluster size. This feature
-    is exclusive to certain architectures (e.g. NVIDIA Hopper and later).
-}];
-  // clang-format on
-
-  let arguments = (ins SymbolRefAttr:$kernel, I64:$gridSizeX, I64:$gridSizeY,
-      I64:$gridSizeZ, I64:$blockSizeX, I64:$blockSizeY, I64:$blockSizeZ,
-      Optional<I64>:$clusterSizeX, Optional<I64>:$clusterSizeY,
-      Optional<I64>:$clusterSizeZ, Optional<I32>:$dynamicSharedMemorySize,
-      Variadic<TVMFFIAPI_KernelOperandType>:$kernelOperands,
-      TVMFFIAPI_KernelSpecializationArrayAttr:$specializations);
+def TVMFFIAPI_TritonDispatchOp : TVMFFIAPI_Op<"triton_dispatch"> {
+  let summary =
+      "Dispatch through a function route with fallback and hit regions";
+  let arguments = (ins Variadic<AnyTypeOf<[TVMFFIAPI_KernelOperandType,
+                                           AnyInteger]>>:$dispatchOperands,
+      TVMFFIAPI_FunctionRouteAttr:$functionRoute);
   let results = (outs TVMFFI_ResultType:$result);
+  let regions = (region SizedRegion<1>:$fallbackRegion,
+      SizedRegion<1>:$hitRegion);
   let hasVerifier = 1;
   // clang-format off
-let extraClassDeclaration = [{
-    /// Returns true if cluster size is specified.
-    bool hasClusterSize();
-    static ::mlir::ParseResult parseKernelArguments(
+  let extraClassDeclaration = [{
+    static ::mlir::ParseResult parseDispatchOperandTypes(
         ::mlir::OpAsmParser &parser,
-        ::llvm::SmallVectorImpl<::mlir::OpAsmParser::UnresolvedOperand> &operands,
-        ::llvm::SmallVectorImpl<::mlir::Type> &types,
-        ::mlir::ArrayAttr &specializations);
-    static void printKernelArguments(
-        ::mlir::OpAsmPrinter &printer,
-        ::mlir::Operation *op [[maybe_unused]],
-        ::mlir::OperandRange operands, ::mlir::TypeRange types,
-        ::mlir::ArrayAttr specializations);
+        ::llvm::SmallVectorImpl<::mlir::Type> &types);
+    static void printDispatchOperandTypes(::mlir::OpAsmPrinter &printer,
+                                          ::mlir::Operation *op,
+                                          ::mlir::TypeRange types);
   }];
   // clang-format on
-  // clang-format off
   let assemblyFormat = [{
-    $kernel
-    (`clusters` `in` `(` $clusterSizeX^ `,` $clusterSizeY `,` $clusterSizeZ `)`)?
-    `blocks` `in` `(` $gridSizeX `,` $gridSizeY `,` $gridSizeZ `)`
-    `:` type($gridSizeX)
-    `threads` `in` `(` $blockSizeX `,` $blockSizeY `,` $blockSizeZ `)`
-    (`dynamic_shared_memory_size` $dynamicSharedMemorySize^)?
-    `args` `(` custom<KernelArguments>($kernelOperands, type($kernelOperands), $specializations) `)`
-    `->` type($result)
-    prop-dict attr-dict
-}];
-  // clang-format on
+    `(` $dispatchOperands `)` `:` custom<DispatchOperandTypes>(type($dispatchOperands))
+    `function_route` `=` $functionRoute
+    `->` type($result) `regions` $fallbackRegion `,` $hitRegion attr-dict
+  }];
 }
 
 def TVMFFIAPI_PackCallOp : TVMFFIAPI_Op<"pack.call"> {
@@ -535,4 +505,58 @@ def TVMFFIAPI_UpcastOp
   let results = (outs AnyTVMFFIAnyABIType:$result);
   let assemblyFormat = "$value `:` type($value) `->` type($result) attr-dict";
   let hasFolder = 1;
+}
+
+def TVMFFIAPI_RouteClearOp : TVMFFIAPI_Op<"route.clear"> {
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map);
+  let results = (outs I32:$status);
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+}
+
+def TVMFFIAPI_DynamicKernelLaunchOp : TVMFFIAPI_Op<"dynamic_kernel_launch"> {
+  let summary = "Launch a borrowed kernel handle";
+  let arguments = (ins LLVM_AnyPointer:$function, I64:$gridSizeX,
+      I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX, I64:$blockSizeY,
+      I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY, I64:$clusterSizeZ,
+      I64:$dynamicSharedMemorySize, I64:$launchKind, I64:$expectedDevice,
+      Variadic<AnyType>:$kernelOperands,
+      TVMFFIAPI_KernelSpecializationArrayAttr:$specializations);
+  let results = (outs TVMFFI_ResultType:$result);
+  let hasVerifier = 1;
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+}
+
+def TVMFFIAPI_DynamicIndexedKernelLaunchOp
+    : TVMFFIAPI_Op<"dynamic_indexed_kernel_launch"> {
+  let summary =
+      "Launch a borrowed kernel handle using the leased source-slot map";
+  let arguments = (ins LLVM_AnyPointer:$lease, LLVM_AnyPointer:$function,
+      I64:$gridSizeX, I64:$gridSizeY, I64:$gridSizeZ, I64:$blockSizeX,
+      I64:$blockSizeY, I64:$blockSizeZ, I64:$clusterSizeX, I64:$clusterSizeY,
+      I64:$clusterSizeZ, I64:$dynamicSharedMemorySize, I64:$launchKind,
+      I64:$expectedDevice, Variadic<AnyType>:$kernelOperands,
+      TVMFFIAPI_KernelSpecializationArrayAttr:$specializations);
+  let results = (outs TVMFFI_ResultType:$result);
+  let hasVerifier = 1;
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+}
+
+def TVMFFIAPI_LoadKernelEntryOp : TVMFFIAPI_Op<"load_kernel_entry"> {
+  let arguments = (ins TVMFFIAPI_AnyValue:$binary, TVMFFIAPI_AnyValue:$name,
+      I64:$device, I64:$arch);
+  let results = (outs I32:$status, TVMFFIAPI_AnyValue:$entry);
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
+}
+
+def TVMFFIAPI_RouteInstallRecordOp : TVMFFIAPI_Op<"route.install_record"> {
+  let arguments = (ins TVMFFIABI_RouteMapRefType:$map, I64:$hash,
+      TVMFFIAPI_AnyValue:$record, Variadic<I64>:$words);
+  let results = (outs I32:$status);
+  let hasVerifier = 1;
+  let assemblyFormat =
+      "operands attr-dict `:` functional-type(operands, results)";
 }
